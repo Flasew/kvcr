@@ -90,7 +90,7 @@ class _InvalidationHandler:
             with state.lock:
                 for key, record in marked:
                     record.pending_invalidation = True
-                    state.index.pop(key, None)
+                    state.withdraw(key)
         return tuple(key for key, _ in marked)
 
     def reopen(self, keys: Collection[BlockKey]) -> None:

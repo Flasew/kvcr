@@ -529,6 +529,74 @@ class _KVCRCore:
             and len(residency.slots) == len(residency.key_layout)
         )
 
+    def query_ready(
+        self,
+        keys: Collection[BlockKey],
+        request_id: str,
+        *,
+        timeout_ms: int = 5000,
+    ) -> list[tuple[QueryStatus, CacheTier | None]]:
+        if not isinstance(request_id, str) or not request_id:
+            raise ValueError("query_ready requires a nonempty request_id")
+        if type(timeout_ms) is not int or not 0 < timeout_ms <= 5000:
+            raise ValueError("query_ready timeout_ms must be an integer in [1, 5000]")
+        keys = tuple(keys)
+        if len(keys) > 65536 or any(
+            not isinstance(k, bytes) or not 0 < len(k) <= 4096 for k in keys
+        ):
+            raise ValueError("query_ready keys exceed bounded byte-key contract")
+        with self._state_lock:
+            # Only complete local Guard blocks and confirmed remote Guard
+            # publications qualify. No delivery selections or reader claims.
+            layout = tuple(name for name, _ in self.pool_layouts)
+            result: list[tuple[QueryStatus, CacheTier | None]] = []
+            remote: list[BlockKey] = []
+            positions = []
+            for key in keys:
+                record = self._block_record_map.get(key)
+                residency = record.local_dram if record is not None else None
+                if record is not None and record.pending_invalidation:
+                    result.append(_MISS)
+                elif (
+                    residency is not None
+                    and not residency.retire_on_release
+                    and residency.key_layout == layout
+                    and residency.layout == layout
+                    and self._has_complete_local(key)
+                ):
+                    result.append(_LOCAL_HIT)
+                elif (
+                    residency is not None and residency.state is _LocalDramState.FILLING
+                ):
+                    result.append(_LOCAL_FETCHING)
+                else:
+                    positions.append(len(result))
+                    remote.append(key)
+                    result.append(_MISS)
+            if remote:
+                statuses = self._remote_fw_dram.query_ready(
+                    remote, request_id, timeout_ms
+                )
+                for position, status in zip(positions, statuses):
+                    result[position] = status
+            return result
+
+    def query_ready_observations(
+        self,
+        keys: Collection[BlockKey],
+        request_id: str,
+    ) -> list[dict | None]:
+        with self._state_lock:
+            keys = tuple(keys)
+            observations = self._remote_fw_dram.query_ready_observations(
+                keys, request_id
+            )
+            for i, key in enumerate(keys):
+                record = self._block_record_map.get(key)
+                if record is not None and record.pending_invalidation:
+                    observations[i] = None
+            return observations
+
     # TODO(kvcr-g3): Prefer REMOTE_G2 over G3 in query/fetch/deliver once one
     # operation can fall back between both sources.
     def query(
