@@ -61,6 +61,8 @@ set -eu
 export D35_RECEIPTS="$(mktemp -d)"
 mkdir "$D35_RECEIPTS/src"
 git archive HEAD src/kvcr examples/guard_direct | tar -x -C "$D35_RECEIPTS/src"
+export POD_IP="${POD_IP:?}"
+export VLLM_USE_RUST_FRONTEND=0 VLLM_ENGINE_READY_TIMEOUT_S=5400
 export D35_FAMILY=glm53 D35_ROLE=agg D35_N196=prefetch
 export D35_HOST="${POD_IP:?}" D35_N196_PEER="${PEER_IP:?}" D35_REPLICA="${REPLICA:?}"
 export D35_PORT=17771 DIRECT_RANK_NICS=1 DIRECT_SKIP_READY=1
