@@ -12,7 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 NODES = (0, 0, 1, 1)
-BUDGET = 100 * 2**30
+GIB = 2**30
 PCI = re.compile(r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]")
 
 
@@ -150,7 +150,9 @@ def start(command, env, sock, budget, terminate):
         json.loads((sock.parent / f"pci-{r}.json").read_text()) for r in range(4)
     ]
     if (
-        budget != BUDGET
+        type(budget) is not int
+        or budget % GIB
+        or not GIB <= budget <= 160 * GIB
         or [(t["rank"], t["node"]) for t in topology] != list(enumerate(NODES))
         or len({t[k] for t in topology for k in ("gpu", "nic")}) != 8
         or command[command.index("--guard-count") + 1] != "4"

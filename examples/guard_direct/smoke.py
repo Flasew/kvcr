@@ -22,6 +22,7 @@ def exercise(rank, barrier, transfer, after_store=None):
 
     torch.cuda.set_device(rank)
     from gd35.connector import KVCRDirectGuardConnector
+    from gd35.ownership import owner
     from gd35.protocol import DirectSpec
     from vllm.config.kv_transfer import KVTransferConfig
     from vllm.v1.kv_offload.base import (
@@ -51,6 +52,17 @@ def exercise(rank, barrier, transfer, after_store=None):
     if cfg.kv_connector != KVCRDirectGuardConnector.__name__:
         raise ValueError("Wrong connector")
     sizes = block_sizes()
+    single = cfg.kv_connector_extra_config.get("direct_mla_single", False)
+    bench = os.environ.get("DIRECT_BENCH") == "1"
+    if (single or bench) and len(sizes) != 1:
+        raise ValueError("Use VLLM_KV_CACHE_LAYOUT=BLHNC for packed MLA")
+    count = 8 if single else 2
+    if bench:
+        count = int(os.environ.get("DIRECT_BENCH_BLOCKS", "1562"))
+        if not 512 <= count <= (8986 if single else 2452):
+            raise ValueError("Benchmark exceeds the tested 8 GiB per-rank range")
+    src_rows = list(range(1, count + 1))
+    dst_rows = list(range(count + 1, count * 2 + 1))
     config = OffloadingConfig(
         groups=(OffloadingGroupConfig(64, tuple(map(str, range(len(sizes)))), 0),),
         worker_kv_bytes_per_block=sum(sizes),
@@ -67,10 +79,13 @@ def exercise(rank, barrier, transfer, after_store=None):
     if not spec.build_metric_definitions(spec.extra_config) or spec.replicated_layout:
         raise ValueError("Unexpected metric or replicated layout")
     device = torch.device(f"cuda:{rank}")
-    layers = [torch.zeros([16, n], dtype=torch.int8, device=device) for n in sizes]
-    torch.manual_seed(64000 + rank)
+    layers = [
+        torch.zeros([max(16, 2 * count + 1), n], dtype=torch.int8, device=device)
+        for n in sizes
+    ]
+    torch.manual_seed(64000 if single or bench else 64000 + rank)
     for layer in layers:
-        for row in [1, 3]:
+        for row in src_rows:
             layer[row].random_(-128, 128)
     caches = CanonicalKVCaches(
         [CanonicalKVCacheTensor(layer, n) for layer, n in zip(layers, sizes)],
@@ -94,9 +109,16 @@ def exercise(rank, barrier, transfer, after_store=None):
             ]
         ],
     )
-    keys = tuple(
-        make_offload_key(hashlib.sha256(bytes([i])).digest(), 0) for i in [1, 3]
-    )
+
+    def test_key(i):
+        digest = hashlib.sha256(i.to_bytes(4, "big")).digest()
+        if single and not bench:
+            # Exercise every ordered reader/owner pair in the small test.
+            digest = bytes([i % 4]) + digest[1:]
+        return make_offload_key(digest, 0)
+
+    keys = tuple(test_key(i) for i in range(count))
+    stored = sum(owner(k) == rank for k in keys) if single else count
 
     def ptrs(rows):
         return resolve_device_pointers(GPULoadStoreSpec(rows, [len(rows)], [0]), caches)
@@ -104,14 +126,14 @@ def exercise(rank, barrier, transfer, after_store=None):
     worker = spec.get_worker(caches)
     manager = spec.get_manager() if rank == 0 else None
 
-    def expect_success(job_id):
+    def expect_success(job_id, expected):
         worker.wait({job_id})
         results = worker.get_finished()
         if len(results) != 1 or (
             results[0].job_id,
             results[0].success,
             results[0].transfer_size,
-        ) != (job_id, True, len(keys) * sum(sizes)):
+        ) != (job_id, True, expected * sum(sizes)):
             raise RuntimeError(f"TP{rank} failed job {job_id}: {results}")
 
     def drain_scheduler():
@@ -133,10 +155,14 @@ def exercise(rank, barrier, transfer, after_store=None):
             # vLLM can retire a completed prompt before its last transfer acks.
             manager.on_request_finished(put)
             drain_scheduler()
+        torch.cuda.synchronize()
         barrier.wait()
-        if not worker.submit_store(1, ptrs([1, 3]), store):
+        begin = time.monotonic_ns()
+        if not worker.submit_store(1, ptrs(src_rows), store):
             raise RuntimeError("Store refused")
-        expect_success(1)
+        expect_success(1, stored)
+        if bench:
+            sample(rank, "store", 0, stored, begin)
         if after_store is not None:
             after_store(rank, config.extra_config, keys)
         barrier.wait()
@@ -173,20 +199,88 @@ def exercise(rank, barrier, transfer, after_store=None):
             print(
                 "DIRECT_QUORUM",
                 len(load.keys),
-                "confirmed hits on all four ranks",
+                "confirmed owners" if single else "confirmed hits on all four ranks",
                 flush=True,
             )
-        barrier.wait()
-        if not worker.submit_load(2, load, ptrs([2, 4])):
-            raise RuntimeError("Load refused")
-        expect_success(2)
-        torch.cuda.synchronize()
-        for i, layer in enumerate(layers):
-            for src, dst in [(1, 2), (3, 4)]:
-                if not torch.equal(layer[src], layer[dst]):
-                    raise RuntimeError(
-                        f"TP{rank} layer {i}, row {dst} failed byte check"
+        for iteration in range(11 if bench else 1):
+            if bench:
+                # A skipped or stale transfer must fail the byte check.
+                layers[0][count + 1 :].zero_()
+                torch.cuda.synchronize()
+            barrier.wait()
+            begin = time.monotonic_ns()
+            if not worker.submit_load(2 + iteration, load, ptrs(dst_rows)):
+                raise RuntimeError("Load refused")
+            expect_success(2 + iteration, stored)
+            if bench:
+                sample(rank, "load", iteration, stored, begin)
+            torch.cuda.synchronize()
+            for i, layer in enumerate(layers):
+                if bench:
+                    ok = torch.equal(layer[1 : count + 1], layer[count + 1 :])
+                else:
+                    ok = all(
+                        torch.equal(layer[src], layer[dst])
+                        for src, dst in zip(src_rows, dst_rows, strict=True)
                     )
+                if not ok:
+                    raise RuntimeError(
+                        f"TP{rank} layer {i}, trial {iteration} failed byte check"
+                    )
+        if bench:
+            # Keep the same store resident. Measure short prefixes separately
+            # to expose fixed per-load overhead as well as sustained throughput.
+            job_id = 13
+            for n in (1, 16, 128, 512):
+                piece = DirectSpec(keys[:n], get.req_id)
+                owned = sum(owner(k) == rank for k in piece.keys) if single else n
+                dst = layers[0][count + 1 : count + 1 + n]
+                for iteration in range(11):
+                    dst.zero_()
+                    torch.cuda.synchronize()
+                    barrier.wait()
+                    begin = time.monotonic_ns()
+                    worker.submit_load(job_id, piece, ptrs(dst_rows[:n]))
+                    expect_success(job_id, owned)
+                    sample(rank, f"load_{n}", iteration, owned, begin)
+                    if not torch.equal(layers[0][1 : n + 1], dst):
+                        raise RuntimeError(f"TP{rank} prefix of {n} rows failed")
+                    job_id += 1
+        if single and not bench:
+            # A store for just one key leaves three ranks with no work.
+            # Their vLLM completion must still be emitted, with zero bytes.
+            one = DirectSpec(keys[:1], put.req_id)
+            worker.submit_store(3, ptrs(src_rows[:1]), one)
+            expect_success(3, int(owner(keys[0]) == rank))
+            # Four loads issued together, each with three empty ranks. Vary
+            # destination slots by rank to catch a global page-ID assumption.
+            slots = {i: dst_rows[(i + rank + 1) % count] for i in range(4)}
+            for i, slot in slots.items():
+                sub = DirectSpec((keys[i],), get.req_id)
+                if not worker.submit_load(4 + i, sub, ptrs([slot])):
+                    raise RuntimeError("Concurrent load refused")
+            worker.wait(set(range(4, 8)))
+            results = {r.job_id: r for r in worker.get_finished()}
+            for i, slot in slots.items():
+                result = results[4 + i]
+                if (
+                    not result.success
+                    or result.transfer_size != sum(sizes) * int(owner(keys[i]) == rank)
+                    or not torch.equal(layers[0][src_rows[i]], layers[0][slot])
+                ):
+                    raise RuntimeError(f"Bad concurrent single-owner load {result}")
+            # A post-query eviction on one owner must fail the load on every rank.
+            missing = DirectSpec((test_key(count + 3),), get.req_id)
+            worker.submit_load(8, missing, ptrs([dst_rows[0]]))
+            worker.wait({8})
+            [result] = worker.get_finished()
+            if (
+                result.success
+                or result.failed_keys != missing.keys
+                or result.failed_block_ids != (dst_rows[0],)
+            ):
+                raise RuntimeError(f"Missing owner did not fail closed {result}")
+            print("DIRECT_MISSING_OWNER_VERIFIED", rank, flush=True)
         print("DIRECT_BYTES_VERIFIED", rank, len(keys) * sum(sizes), flush=True)
         barrier.wait()
         if manager:
@@ -196,6 +290,25 @@ def exercise(rank, barrier, transfer, after_store=None):
         if manager:
             manager.shutdown()
         worker.shutdown()
+
+
+def sample(rank, kind, iteration, count, start_ns):
+    end_ns = time.monotonic_ns()
+    print(
+        "DIRECT_SAMPLE",
+        json.dumps(
+            {
+                "rank": rank,
+                "kind": kind,
+                "iteration": iteration,
+                "blocks": count,
+                "bytes": count * sum(block_sizes()),
+                "start_ns": start_ns,
+                "end_ns": end_ns,
+            }
+        ),
+        flush=True,
+    )
 
 
 def main(*, after_store=None):

@@ -15,7 +15,7 @@ and smoke test work without the environment variables below.
    to the four source ranks over nonblocking PUSH sockets. Matching ranks
    copy missing blocks to the destination Guard in host memory. A dropped
    send leaves the demand path intact.
-3. The scheduler can use recent all-rank publications and initiate an early
+3. The scheduler can use recent publications from every required owner and initiate an early
    local metadata query. A pending transfer or a partial publication is
    insufficient. A remote observation must match its rank and epoch.
    Withdrawal, a failed load or exceeding the 12,000-key inventory bound
@@ -23,20 +23,20 @@ and smoke test work without the environment variables below.
 4. The connector can flag a plausible read for vLLM's asynchronous queue
    even when compute is full. vLLM decides whether to admit it and assigns
    GPU blocks. Actual load completion and failure handling still apply.
-5. The local transfer adapter pins one 100 GiB Guard mapping per rank.
+5. The local transfer adapter pins one Guard mapping (100 GiB by default) per rank.
    It submits vLLM `swap_blocks_batch` operations on dedicated CUDA streams
    while retaining KVCR's claims until completion. An ambiguous launch or
    poll failure requires the stream to quiesce. Peer traffic uses NIXL
-   over UCX RC, one NIC per rank. There is no GPU-to-GPU forwarding.
+   over UCX RC, one NIC per rank. The default mode keeps one host copy per rank.
 
 ## Required environment
 
 Use two dedicated GB200 hosts on an isolated trusted network. The listeners
 do not authenticate peers. Each needs two NUMA nodes, ranks 0–1 on node 0
-and 2–3 on node 1, matching mlx5_0 through mlx5_3 devices, more than 400 GiB
-of free shared memory, permission to pin the pools and inspect placement,
+and 2–3 on node 1, matching mlx5_0 through mlx5_3 devices, free shared
+memory for all four pools, permission to pin the pools and inspect placement,
 and the CPU sets below. Verify these first. The placement checks reject
-unexpected layouts. Each rank has a separate copy of the replicated KV.
+unexpected layouts.
 
 The tested environment used vLLM 0.35.0 with the offloading and hint
 interfaces, NIXL 1.5.2, msgspec 0.23.0, pyzmq 27.3.0 and a separate Dynamo
@@ -44,6 +44,129 @@ interfaces, NIXL 1.5.2, msgspec 0.23.0, pyzmq 27.3.0 and a separate Dynamo
 the KVCR core and example. The external Dynamo build, worker discovery,
 model and replay client are separate prerequisites. A generic vLLM server
 alone will receive no peer advice. This adapter depends on private APIs.
+
+## Store one copy per replica
+
+For certified replicated MLA only, enable the following on **both** workers
+before invoking the supervisor. This example gives each TP4 replica 32 GiB
+of host capacity and allows ordinary eviction.
+
+```bash
+export DIRECT_MLA_SINGLE=1 DIRECT_POOL_GIB_PER_RANK=8
+export D35_FAST=0 D35_EARLY=0 D35_READY=0
+```
+
+These values override the corresponding defaults in the launch example.
+Use the three fast options only with the 100 GiB per-rank profile and a
+working set that fits. The worker reports the actual page geometry in
+`DIRECT_POOLS`. Set the frontend's logical `pool_blocks` to four times
+`minimum_blocks` for a single-copy replica, or to `minimum_blocks` for a
+replicated one. This is nominal capacity. Check per-rank occupancy under
+`vllm:kvcr_state` because the busiest owner can evict first.
+
+The scheduler partitions queries and touches by the low two bits of the
+first offload hash byte. It reconstructs request order and checks the
+owner’s endpoint and epoch for each peer proof. Independent Prefetch
+still sends control messages to four ranks because vLLM's router hashes
+omit the owner byte. A rank can resolve only the keys it owns. Count
+transferred pages separately from hint acknowledgments.
+
+The owner reads a page using KVCR `deliver`. A local NCCL all-gather
+distributes the bytes to all TP ranks. This extra GPU traffic and scratch
+space are the cost of eliminating the other three host reads. The connector
+submits all restores for a step, then waits for those exchanges before
+model execution can start another collective. Stores stay asynchronous.
+Every GPU participates even if it has no rows. Any owner miss invalidates
+the load on all ranks. See [single-copy MLA](README.md#single-copy-mla-on-one-tp4-host)
+for the scratch budget and the standalone hardware smoke test.
+
+## Publish ephemeral host residency to the worker index
+
+Set `DIRECT_WORKER_EVENTS=1` on both workers for the pinned Dynamo 1.9
+aggregate peer plugin with host-aware scoring. Enable router KV events
+and set the desired host-cache hit weight. Keep the default event topics.
+Use this only with the supervisor's private pools, a single 64-token
+group, no other host tier and no cache reattachment. Start a fresh
+namespace for each new pair.
+
+The GLM-5.3 pressure run used the following settings. The Bash variables
+apply to the worker example below. Change its GPU cache limit to
+10,737,418,240 bytes, its step budget to 16,384 tokens, and omit the
+optional `--max-num-inflight-kv-loads` override for the FCFS comparison.
+
+```bash
+export DIRECT_MLA_SINGLE=1 DIRECT_POOL_GIB_PER_RANK=8 DIRECT_WORKER_EVENTS=1
+export D35_FAST=0 D35_EARLY=0 D35_READY=0
+```
+
+On the frontend pass `--router-kv-events --router-host-cache-hit-weight 0.95`.
+Under `worker_selection.aggregated` keep the `kvcr-peer-fetch` hints
+and configure the following selector. Each worker has 9,952 nominal
+blocks for a 3,452,528-byte page at this budget.
+
+```yaml
+type: dynamo-default-cost-fn
+parameters:
+  overlap_score_credit: 1.0
+  overlap_score_credit_decay: 0.0
+  host_cache_hit_weight: 0.95
+  disk_cache_hit_weight: 0.25
+  prefill_load_scale: 4.0
+  decode_active_request_weight: 0.0
+  shared_cache_multiplier: 0.0
+  router_temperature: 0.0
+```
+
+For verification enable `aggregate_booking_trace` on the paired plugin.
+Check the control address on each booking, `host_pinned_blocks` on
+worker selections and the transfer counters.
+The receiving replica logs the request and the independent sends in
+`observer.jsonl`. Its remote-fetch counters show physical progress.
+For successful direct loads, sum the bytes across all rank jobs, divide
+by the actual page size and compare with external-hit tokens divided by
+64. The expected ratio is one in single-copy mode and four in the
+original mode. GPU exchange traffic is separate.
+
+One store or withdrawal describes a single physical block. The connector
+publishes it in the two representations required by the readers. The
+peer plugin keeps the Guard pool bit on the hash, while the worker index
+accepts the CPU event with framework ownership. The latter filters out
+the KVCR-owned event and can report `unsupported_ownership` for it.
+Neither representation creates another copy. Project only complete local
+CPU events after vLLM metadata resolution. A clear, remote event or
+unidentified store cannot manufacture a worker hit.
+
+## Optional state-agent visibility
+
+Use this alternative for separate cache-owner indexing. It is mutually
+exclusive with `DIRECT_WORKER_EVENTS=1`. In this Dynamo revision the
+state agent exposes the cache-owner endpoint separately. The aggregate
+peer plugin requires a worker control endpoint, so a state-agent run
+can score host hits while emitting **zero** peer hints. Inspect
+`aggregate-kv-booking` for a non-null control address before comparing
+hint performance.
+
+The peer hint plugin and the Dynamo selector have separate views of KV.
+To publish host state to the selector, run a Dynamo KV state agent for
+the same namespace and discovery service (`python3 -m dynamo.kv_state_agent
+--max-slots 2`). Enable router KV events and choose a host-cache hit
+weight on the frontend. Configure one unique DP0 owner per worker in
+`KVA_STATE_AGENT` using Dynamo's cache owner format. Choose one domain for both workers
+and a distinct ID for each worker. The following example uses the format
+`<32 hex>:<32 hex>/<16 hex>/<32 hex>` for `OWNER_ID`.
+
+```bash
+export KVA_STATE_AGENT="$(printf '{"raw_advertise_host":"%s","cache_owner_ids":{"0":"%s"}}' "$POD_IP" "$OWNER_ID")"
+```
+
+The supervisor sets the worker's event topic to the first 16 hex digits
+of SHA-256 of the UTF-8 owner ID. Set the corresponding peer subscriber to
+that topic. A real Guard READY event can precede vLLM’s attribution of the block to a request. The
+connector recovers metadata using exact offload keys in live request
+contexts. It drops unidentified placeholder stores and counts them as
+`unresolved` in `DIRECT_EVENT_METADATA`. Removals still propagate. Audit
+the agent’s owner health and the frontend’s `host_pinned_blocks` field
+alongside actual external-hit tokens.
 
 ## Start each worker
 
@@ -66,7 +189,8 @@ export VLLM_USE_RUST_FRONTEND=0 VLLM_ENGINE_READY_TIMEOUT_S=5400
 export D35_FAMILY=glm53 D35_ROLE=agg D35_N196=prefetch
 export D35_HOST="${POD_IP:?}" D35_N196_PEER="${PEER_IP:?}" D35_REPLICA="${REPLICA:?}"
 export D35_PORT=17771 DIRECT_RANK_NICS=1 DIRECT_SKIP_READY=1
-export D35_FAST=1 D35_EARLY=1 D35_READY=1 D35_PLACE=1 D35_LOCAL_BATCH=1
+export D35_FAST="${D35_FAST:-1}" D35_EARLY="${D35_EARLY:-1}" D35_READY="${D35_READY:-1}"
+export D35_PLACE=1 D35_LOCAL_BATCH=1
 export CUDA_VISIBLE_DEVICES=0,1,2,3 VLLM_KV_CACHE_LAYOUT=BLHNC
 export VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES=1 PYTHONHASHSEED=0
 export UCX_TLS=rc,cuda_copy UCX_RCACHE_MAX_UNRELEASED=1024
@@ -87,7 +211,7 @@ Use the Dynamo frontend in KV mode with the default worker cost function.
 Configure its aggregate `kvcr-peer-fetch` plugin for two workers named
 `replica0` and `replica1`, each with its own host IP and base control port
 17771, 64 tokens per block, minimum 1 and maximum 512 blocks, and
-`aggregate_fetch: fetch`. ZMQ event ports are 29907 and 29908 with topics
+`aggregate_fetch: fetch`. ZMQ event ports are 29907 and 29908 with default topics
 `kvcr-replica0` and `kvcr-replica1`. The benchmark used a logical router
 `pool_blocks` setting of 1024. This is separate from the physical pool size.
 
@@ -108,7 +232,7 @@ Set `VLLM_SOURCE_ROOT` to the directory containing the pinned vLLM package.
 These checks use stand-ins for hardware.
 
 ```bash
-for test in offline store aggregate local_batch transport_stub; do
+for test in offline store aggregate local_batch single_peer single_fence state_agent transport_stub; do
     python3 "examples/guard_direct/check_${test}.py" || exit 1
 done
 ```

@@ -10,7 +10,8 @@ from vllm.v1.kv_offload.base import OffloadingSpec
 from .hint_scope import validate_hint_block_size
 from .metrics import metric_definitions
 
-GUARD_POOL_BYTES = (1 if os.getenv("DIRECT_SMOKE") == "1" else 100) * 1024**3
+GIB = 1024**3
+GUARD_POOL_BYTES = (1 if os.getenv("DIRECT_SMOKE") == "1" else 100) * GIB
 
 
 class KVCRDirectGuardSpec(OffloadingSpec):
@@ -43,13 +44,26 @@ class KVCRDirectGuardSpec(OffloadingSpec):
             )
         if self.extra_config.get("cpu_bytes_to_use", 0) != 0:
             raise ValueError("direct Guard requires zero CPU primary bytes")
-        if (
-            self.extra_config.get("guard_pool_bytes", GUARD_POOL_BYTES)
-            != GUARD_POOL_BYTES
-        ):
-            raise ValueError(
-                "GLM Guard requires a 100 GiB independent Guard pool per TP rank"
-            )
+        budget = self.extra_config.get("guard_pool_bytes", GUARD_POOL_BYTES)
+        if type(budget) is not int or budget % GIB or not GIB <= budget <= 160 * GIB:
+            raise ValueError("Guard budget per TP rank must be 1 to 160 whole GiB")
+        single = self.extra_config.get("direct_mla_single", False)
+        if type(single) is not bool:
+            raise ValueError("direct_mla_single must be a boolean")
+        if single:
+            # Leave spec.replicated_layout false. vLLM otherwise suppresses
+            # submit_store on ranks 1-3, which also own rows in this layout.
+            validate_hint_block_size(config, required=True)
+            if (
+                config.replicated_layout is not True
+                or parallel.local_world_size != 4
+                or parallel.rank not in range(4)
+                or self.tokens_per_block != (64,)
+            ):
+                raise ValueError(
+                    "Single-copy Guard requires replicated MLA on local TP4 "
+                    "with one 64-token group"
+                )
         for name in ("guard_socket_path", "compatibility_digest"):
             if (
                 not isinstance(self.extra_config.get(name), str)

@@ -18,11 +18,34 @@ class KVCRDirectGuardConnector(OffloadingConnector):
         # extensible KV segment with a single physical allocation.
         return KVCacheAccess.REGISTERS
 
+    def take_events(self):
+        extra = self._kv_transfer_config.kv_connector_extra_config
+        worker_events = extra.get("direct_worker_events", False)
+        if not worker_events and not extra.get("dynamo_state_agent"):
+            return super().take_events()
+        from .state_agent import take_events, worker_projection
+
+        events = take_events(self.scheduler)
+        return worker_projection(events) if worker_events else events
+
     def update_connector_output(self, connector_output):
         assert self.connector_scheduler is not None
         for request_id in connector_output.failed_recving or ():
             self.connector_scheduler.manager.mark_load_failure(request_id)
         super().update_connector_output(connector_output)
+
+    def start_load_kv(self, forward_context, **kwargs) -> None:
+        # Submit the whole step first so the ranks can pipeline Guard reads
+        # with redistribution. The private TP fanout and model collectives
+        # must not be launched in conflicting orders across the four GPUs.
+        super().start_load_kv(forward_context, **kwargs)
+        jobs = self._connector_metadata.load_jobs
+        if jobs:
+            worker = self.connector_worker.worker
+            if worker.actor.single:
+                # wait retains completed results for vLLM's normal drain,
+                # including failed page IDs. Leave stores asynchronous.
+                worker.wait(set(jobs))
 
     def may_load_async(self, request):
         """Queue plausible native reads even when the prefill budget is full.

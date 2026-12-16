@@ -248,4 +248,10 @@ def install(actor, client):
     ):
         raise ValueError("Unexpected local CUDA batch deployment")
     device = actor.layout.device_index
-    _Batch(client, device, _Cuda(device), rank, 100 * 2**30)
+    _Batch(
+        client,
+        device,
+        _Cuda(device),
+        rank,
+        actor.config.extra_config["guard_pool_bytes"],
+    )

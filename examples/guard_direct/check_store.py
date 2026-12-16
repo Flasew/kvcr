@@ -6,8 +6,9 @@
 import os
 import sys
 import unittest
+from concurrent.futures import Future
 from types import SimpleNamespace as NS
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 # Load vLLM interfaces with CPU stand-ins for CUDA and NIXL first.
 import check_transport_stub
@@ -16,12 +17,16 @@ import msgspec
 # isort: split
 from _kvcr_test_utils import FakeBytesControl
 from gd35.hint_scope import HintScope
+from gd35.jobs import IOJob
+from gd35.layout import PackedLayout
 from gd35.manager import DirectGuardManager
 from gd35.metrics import STORE_OFFERED, STORE_SKIPPED, STORE_UNSETTLED
+from gd35.ownership import owner
 from gd35.protocol import Response
+from gd35.spec import KVCRDirectGuardSpec
 from gd35.tp import RankQuorum
 from gd35.worker import DIRECT_TRANSPORT, DirectIOActor, Keys, prepare_direct_transport
-from run import config_for
+from run import GIB, config_for, pool_budget
 from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
 from vllm.v1.kv_offload.base import ReqContext, StoreTrigger, make_offload_key
 
@@ -286,6 +291,240 @@ class StoreTests(unittest.TestCase):
                             p["effective"]["libc"]["UCX_NET_DEVICES"],
                             f"mlx5_{rank * split}:1",
                         )
+
+
+class SingleCopyTests(unittest.TestCase):
+    def setUp(self):
+        with patch.dict(os.environ, DIRECT_MLA_SINGLE="1", DIRECT_SKIP_READY="1"):
+            extra = config_for("s", "h", 160 * GIB)["kv_connector_extra_config"]
+        self.cfg = NS(
+            extra_config=extra,
+            enable_kv_cache_events=False,
+            replicated_layout=True,
+            canonical_layout=False,
+            worker_kv_bytes_per_block=64,
+            parallel=NS(
+                world_size=4,
+                local_world_size=4,
+                tp_size=4,
+                rank=1,
+                pp_size=1,
+                pcp_size=1,
+                dcp_size=1,
+                data_parallel_size=1,
+            ),
+            cache=NS(tokens_per_hash=32, blocks_per_chunk=1),
+            groups=(NS(group_id=0, tokens_per_block=64),),
+        )
+        # Delay different ranks independently without network or worker threads.
+        with patch("gd35.tp.MetadataClient") as factory:
+            factory.side_effect = [Mock() for _ in range(4)]
+            self.q = RankQuorum(self.cfg, max_pending=8)
+        for client in self.q.clients:
+            client.request.side_effect = iter(range(8))
+            client.drain.return_value = []
+        self.keys = [make_offload_key(bytes([i]) * 8, 0) for i in (2, 0, 6, 3, 1)]
+
+    def test_launch_options(self):
+        with patch.dict(os.environ, clear=True):
+            self.assertEqual(pool_budget(smoke=False), 100 * GIB)
+            self.assertFalse(
+                config_for("s", "h", GIB)["kv_connector_extra_config"][
+                    "direct_mla_single"
+                ]
+            )
+            os.environ["DIRECT_POOL_GIB_PER_RANK"] = "160"
+            self.assertEqual(pool_budget(smoke=False), 160 * GIB)
+            self.assertEqual(pool_budget(smoke=True), GIB)
+            for bad in ("-1", "0", "1.5", "161"):
+                os.environ["DIRECT_POOL_GIB_PER_RANK"] = bad
+                with self.assertRaises(ValueError):
+                    pool_budget(smoke=False)
+            os.environ["DIRECT_MLA_SINGLE"] = "false"
+            with self.assertRaises(ValueError):
+                config_for("s", "h", GIB)
+
+    def test_spec_keeps_all_ranks_writing(self):
+        self.assertIs(KVCRDirectGuardSpec(self.cfg).replicated_layout, False)
+        for target, attr, value in [
+            (self.cfg, "replicated_layout", False),
+            (self.cfg.parallel, "local_world_size", 2),
+            (self.cfg.parallel, "rank", 4),
+            (self.cfg, "groups", self.cfg.groups * 2),
+            (self.cfg, "canonical_layout", True),
+            (self.cfg.cache, "tokens_per_hash", 48),
+        ]:
+            with (
+                self.subTest(attr=attr),
+                patch.object(target, attr, value),
+                self.assertRaises(ValueError),
+            ):
+                KVCRDirectGuardSpec(self.cfg)
+        with (
+            patch.dict(self.cfg.extra_config, direct_mla_single=1),
+            self.assertRaises(ValueError),
+        ):
+            KVCRDirectGuardSpec(self.cfg)
+
+    def test_packed_pages_only(self):
+        tensor = check_transport_stub.Tensor((8, 64), "cuda:1", "int8")
+        ref = NS(tensor_idx=0, page_size_bytes=64, mapping=None)
+        caches = NS(tensors=[NS(tensor=tensor)], group_data_refs=[[ref]])
+        self.assertEqual(PackedLayout(self.cfg, caches).page_bytes, 64)
+        with patch.object(ref, "page_size_bytes", 32), self.assertRaises(ValueError):
+            PackedLayout(self.cfg, caches)
+        caches.group_data_refs[0].append(ref)
+        with self.assertRaises(ValueError):
+            PackedLayout(self.cfg, caches)
+
+    def test_exchange_order_and_release(self):
+        # Two rank-2 keys span separate native batches. The later batch
+        # finishes first. The first also has a hazard on a peer-owned row.
+        cfg = NS(
+            extra_config={"direct_mla_single": True, "direct_keys_per_operation": 1},
+            parallel=NS(rank=2),
+        )
+        actor = DirectIOActor(cfg, NS(labels=("p0",)), visibility=Mock())
+        actor.fanout = Mock()
+        actor.client = Mock()
+        actor.client.poll_completed.return_value = []
+        futures = [Future(), Future(), Future()]
+        actor.executor = Mock()
+        actor.executor.submit.side_effect = futures
+        ready = Mock()
+        ready.query.return_value = False
+        a, b, c, d, _ = self.keys
+        job = IOJob(
+            1,
+            "load",
+            "r",
+            {a: 1, c: 3},
+            ready,
+            None,
+            64,
+            full_mapping={a: 1, b: 2, c: 3},
+        )
+        for handle, key in enumerate((a, c)):
+            job.add_operation(handle, [key])
+        actor.incoming.put(job)
+        actor.incoming.put(
+            IOJob(2, "load", "s", {}, ready, None, 64, full_mapping={d: 4})
+        )
+        actor._ingest()
+        actor.hazards.active[7] = {2}
+        job.complete(1, {c: NS(success=True)})
+        actor._poll()
+        ready.query.return_value = True
+        actor._poll()
+        job.complete(0, {a: NS(success=True)})
+        actor._poll()
+        actor.executor.submit.assert_not_called()
+        actor.hazards.active.clear()
+        actor._poll()
+        self.assertEqual(
+            [(c.args[1], c.args[2]) for c in actor.executor.submit.call_args_list],
+            [(1, {b: 2, a: 1}), (1, {c: 3}), (2, {d: 4})],
+        )
+        self.assertTrue(actor.completed.empty())
+        futures[0].set_result(True)
+        actor._poll()
+        self.assertTrue(actor.completed.empty())
+        futures[1].set_result(False)
+        futures[2].set_result(True)
+        with patch("builtins.print"):
+            actor._poll()
+        failed = actor.completed.get_nowait()
+        self.assertFalse(failed.success)
+        self.assertEqual(failed.failed_block_ids, (1, 2, 3))
+        self.assertEqual(failed.transfer_size, 128)
+        empty = actor.completed.get_nowait()
+        self.assertTrue(empty.success)
+        self.assertEqual(empty.transfer_size, 0)
+        self.assertFalse(actor.jobs)
+
+    def test_query_and_touch_order(self):
+        keys = self.keys
+        self.assertEqual([owner(k) for k in keys], [2, 0, 2, 3, 1])
+        self.q.request("query", "q", keys)
+        self.q.request("touch", "q", keys[:3])
+        expected = [
+            ["HIT", "LOCAL_G2"],
+            ["MISS", None],
+            ["FETCHING", "LOCAL_G2"],
+            ["MISS", None],
+            ["HIT", "LOCAL_G2"],
+        ]
+        for rank, idx in enumerate(([1], [4], [0, 2], [3])):
+            client = self.q.clients[rank]
+            calls = client.request.call_args_list
+            self.assertEqual(calls[0].args, ("query", "q", [keys[i] for i in idx]))
+            part = [keys[i] for i in idx if i < 3]
+            self.assertEqual(calls[1].args, ("touch", "q", part) if part else ("poll",))
+            response = Response(
+                id=0,
+                statuses=[expected[i] for i in idx],
+                observations=[None] * len(idx),
+            )
+            client.drain.side_effect = (
+                [[], [response], [Response(id=1)]]
+                if rank == 2
+                else [[response, Response(id=1)], [], []]
+            )
+        self.assertEqual(self.q.drain(), [])
+        self.assertEqual(self.q.drain()[0].statuses, expected)
+        self.assertEqual(list(self.q.pending), [1])
+        self.assertEqual(self.q.drain()[0].statuses, [])
+        self.assertFalse(self.q.pending)
+        self.q.request("query", "one", keys[:1])
+        for rank, client in enumerate(self.q.clients):
+            call = client.request.call_args.args
+            self.assertEqual(
+                call, ("query", "one", keys[:1]) if rank == 2 else ("poll",)
+            )
+            client.drain.side_effect = [
+                [Response(id=2, statuses=expected[:1] if rank == 2 else [])]
+            ]
+        self.assertEqual(self.q.drain()[0].statuses, expected[:1])
+
+    def test_owner_ready_and_withdrawal(self):
+        manager = DirectGuardManager(self.cfg, client=self.q)
+        ctx = ReqContext("r")
+        manager.on_new_request(ctx)
+        key = self.keys[0]
+        for removed in (False, True):
+            rid = self.q.request("poll")
+            for rank, client in enumerate(self.q.clients):
+                event = dict(tier="LOCAL_G2", keys=[key], removed=removed)
+                client.drain.side_effect = [
+                    [Response(id=rid, events=[event] if rank == 2 else [])],
+                    [],
+                ]
+            manager._drain()
+            self.assertEqual(key in manager._local_ready, not removed)
+            out = manager.prepare_store([key], ctx, trigger=StoreTrigger.ON_COMPUTE)
+            self.assertEqual(out.keys_to_store, [key] if removed else [])
+
+    def test_reject_wrong_owner_and_bad_replies(self):
+        key = self.keys[0]
+        for bad in (b"", b"abcd", make_offload_key(b"K", 1)):
+            with self.assertRaises(ValueError):
+                self.q.request("query", "q", [bad])
+        for client in self.q.clients:
+            client.request.assert_not_called()
+        replies = [Response(id=0) for _ in range(4)]
+        for event in (
+            dict(tier="LOCAL_G2", keys=[key], removed=False),
+            dict(tier="REMOTE_G2", keys=[self.keys[1]], removed=False),
+            dict(tier="LOCAL_G2", keys=[self.keys[1]], removed=1),
+        ):
+            replies[0].events = [event]
+            with self.assertRaisesRegex(ValueError, "inventory"):
+                self.q._merge(replies)
+        replies[0].events = []
+        for pair in ([], [["HIT", "REMOTE_G2"]], [["HIT"]], [["MISS", "LOCAL_G2"]]):
+            replies[2].statuses = pair
+            with self.assertRaisesRegex(ValueError, "status"):
+                self.q._merge(replies, bytes([2]))
 
 
 if __name__ == "__main__":

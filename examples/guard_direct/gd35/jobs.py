@@ -4,6 +4,8 @@
 """Per-key API completion is distinct from safe GPU reservation release."""
 
 import time
+from collections import deque
+from concurrent.futures import Future
 from dataclasses import dataclass, field
 
 
@@ -36,6 +38,10 @@ class IOJob:
     successful: set = field(default_factory=set)
     failed: set = field(default_factory=set)
     unsent: list = field(init=False)
+    full_mapping: dict | None = None
+    stripes: deque[dict] = field(default_factory=deque)
+    exchanges: list[Future] = field(default_factory=list)
+    exchange_failed: bool = False
 
     def __post_init__(self):
         self.pending_keys = set(self.mapping)
@@ -65,20 +71,20 @@ class IOJob:
         return (
             not self.pending_keys
             and not self.batches
-            and not hazards.blocks(self.mapping.values())
+            and not hazards.blocks((self.full_mapping or self.mapping).values())
         )
 
     def result(self):
         if self.pending_keys or self.batches:
             raise RuntimeError("GPU job is still in flight")
+        rows = self.full_mapping or self.mapping
+        failed = set(rows) if self.exchange_failed else self.failed
         return DirectResult(
             self.job_id,
-            not self.failed,
+            not failed,
             len(self.successful) * self.page_bytes,
             (time.monotonic_ns() - self.submitted_ns) / 1e9,
             self.kind,
-            tuple(sorted({self.mapping[k] for k in self.failed}))
-            if self.kind == "load"
-            else (),
-            tuple(k for k in self.mapping if k in self.failed),
+            tuple(sorted({rows[k] for k in failed})) if self.kind == "load" else (),
+            tuple(k for k in rows if k in failed),
         )

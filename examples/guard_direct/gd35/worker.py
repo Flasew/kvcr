@@ -17,6 +17,7 @@ import time
 import traceback
 import uuid
 from collections import OrderedDict, deque
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -25,10 +26,12 @@ import zmq
 from vllm.v1.kv_offload.base import OffloadingWorker, get_offload_block_hash
 
 from .distributed import rank_hint
+from .fanout import Fanout
 from .hazards import GPUHazards
 from .hint_scope import external_hash
 from .jobs import DirectResult, IOJob
 from .layout import PackedLayout
+from .ownership import owner, stripes
 from .visibility import GPUVisibility
 
 # Failed close cannot let Python free buffers still reachable by native DMA.
@@ -119,6 +122,10 @@ class DirectIOActor(threading.Thread):
         self.device_setup = device_setup
         self.endpoint = endpoint
         self.jobs = OrderedDict()
+        self.single = config.extra_config.get("direct_mla_single", False)
+        self.load_order = deque()
+        self.executor = None
+        self.fanout = None
         self.operation_jobs = {}
         self.inventory = []
         self.pending_stats = {}
@@ -131,6 +138,7 @@ class DirectIOActor(threading.Thread):
         self.chunk_limit = int(
             config.extra_config.get("direct_keys_per_operation", 256)
         )
+        self.stripe_limit = min(self.chunk_limit, 64)
         if not 1 <= self.chunk_limit <= 4096:
             raise ValueError("Invalid direct keys-per-operation bound")
 
@@ -312,8 +320,10 @@ class DirectIOActor(threading.Thread):
                 "router_hint_block_size"
             ),
             metadata_endpoint=self.endpoint,
+            direct_mla_single=self.single,
             data_paths=["GPU->own Guard", "own Guard->GPU"]
-            + (["peer Guard->GPU"] if "d35_family" in self.config.extra_config else []),
+            + (["peer Guard->GPU"] if "d35_family" in self.config.extra_config else [])
+            + (["GPU->TP peers (NCCL)"] if self.single else []),
             visibility=self.visibility.proof(),
             adapter_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         )
@@ -322,6 +332,8 @@ class DirectIOActor(threading.Thread):
             json.dumps(
                 dict(
                     rank=rank,
+                    pid=os.getpid(),
+                    direct_mla_single=self.single,
                     pools=len(self.layout.regions),
                     group_ids=proof["group_ids"],
                     transfer_label=self.layout.labels[0],
@@ -363,6 +375,16 @@ class DirectIOActor(threading.Thread):
             for name, values in stats._values.items():
                 kind = stats._types[name]
                 for labels, value in values.items():
+                    # Sharded pools have different occupancy. Without a rank
+                    # label the last scheduler gauge update masks the others.
+                    if (
+                        self.single
+                        and kind == "gauge"
+                        and name.split(":")[-1] == "kvcr_state"
+                        and len(labels) == 1
+                        and labels[0].startswith("local_g2_")
+                    ):
+                        labels = (f"{labels[0]}:rank{self.config.parallel.rank}",)
                     key = (name, kind, labels)
                     if kind == "counter":
                         self.pending_stats[key] = self.pending_stats.get(key, 0) + value
@@ -441,6 +463,9 @@ class DirectIOActor(threading.Thread):
             if job.job_id in self.jobs:
                 raise ValueError("Duplicate live direct GPU job")
             self.jobs[job.job_id] = job
+            if job.full_mapping is not None:
+                self.load_order.append(job.job_id)
+                job.stripes.extend(stripes(job.full_mapping, self.stripe_limit))
 
     def _launch(self):
         from kvcr.types import MemoryRef
@@ -464,7 +489,10 @@ class DirectIOActor(threading.Thread):
                     self._submit_hint(
                         rank_hint(job.hint, self.config.parallel.rank), job.request_id
                     )
-            keys = job.unsent[: self.chunk_limit]
+            limit = (
+                self.stripe_limit if job.full_mapping is not None else self.chunk_limit
+            )
+            keys = job.unsent[:limit]
             refs = {
                 key: [
                     MemoryRef(
@@ -486,6 +514,34 @@ class DirectIOActor(threading.Thread):
             self.operation_jobs[handle] = job
             self.jobs.move_to_end(job.job_id)
 
+    def _advance_exchanges(self):
+        # Native completions may arrive out of order. One executor per rank
+        # issues collectives in scheduler order while Guard reads later rows.
+        while self.load_order:
+            job = self.jobs[self.load_order[0]]
+            if not job.ready_event.query():
+                return
+            while job.stripes:
+                stripe = job.stripes[0]
+                if not job.pending_keys.isdisjoint(stripe) or self.hazards.blocks(
+                    stripe.values()
+                ):
+                    return
+                self.visibility.complete_reads()
+                job.stripes.popleft()
+                job.exchanges.append(
+                    self.executor.submit(
+                        self.fanout.exchange,
+                        job.job_id,
+                        stripe,
+                        bool(job.failed),
+                        len(job.full_mapping),
+                    )
+                )
+            # Avoid an extra poll interval on short restores.
+            job.exchanges[-1].add_done_callback(lambda _: self.wakeup.set())
+            self.load_order.popleft()
+
     def _poll(self):
         # KVCR delivers uncertain/quiesced callbacks before returning entries.
         for handle, entries in self.client.poll_completed():
@@ -495,10 +551,16 @@ class DirectIOActor(threading.Thread):
             job.complete(handle, entries)
             if handle not in job.batches:
                 del self.operation_jobs[handle]
+        self._advance_exchanges()
         for job_id, job in list(self.jobs.items()):
             if not job.releasable(self.hazards):
                 continue
-            if job.kind == "load":
+            if job.full_mapping is not None:
+                if job.stripes or not all(f.done() for f in job.exchanges):
+                    continue
+                results = [f.result() for f in job.exchanges]
+                job.exchange_failed = not all(results)
+            elif job.kind == "load":
                 self.visibility.complete_reads()
             result = job.result()
             print(
@@ -511,6 +573,7 @@ class DirectIOActor(threading.Thread):
                         requested=len(job.mapping),
                         successful=len(job.successful),
                         failed=len(job.failed),
+                        exchange_failed=job.exchange_failed,
                         bytes=result.transfer_size,
                         seconds=result.transfer_time,
                         submit_ns=job.submitted_ns,
@@ -545,6 +608,11 @@ class DirectIOActor(threading.Thread):
                 if self.client_factory
                 else self._create_client()
             )
+            if self.single:
+                self.fanout = Fanout(self.config.parallel.rank, self.layout)
+                self.executor = ThreadPoolExecutor(
+                    max_workers=1, thread_name_prefix="mla"
+                )
             if self.endpoint is None:
                 from .protocol import metadata_endpoint
 
@@ -575,8 +643,12 @@ class DirectIOActor(threading.Thread):
             self.error = traceback.format_exc()
             self.ready.set()
         finally:
+            if self.executor is not None:
+                self.executor.shutdown(wait=True, cancel_futures=True)
             if self.client is not None:
                 try:
+                    if self.fanout is not None:
+                        self.fanout.close()
                     self.client.close()
                     self.quiescent = True
                 except BaseException:
@@ -617,6 +689,14 @@ class DirectGuardWorker(OffloadingWorker):
         if job_id in self._active or job_id in self._finished:
             raise ValueError("Duplicate direct GPU job ID")
         mapping = self.layout.map_indices(spec.keys, gpu_spec)
+        full_mapping = None
+        if self.actor.single:
+            rank = self.config.parallel.rank
+            if kind == "load":
+                if len(set(mapping.values())) != len(mapping):
+                    raise ValueError("Duplicate GPU destination in replicated MLA load")
+                full_mapping = mapping
+            mapping = {k: row for k, row in mapping.items() if owner(k) == rank}
         ready = torch.cuda.Event()
         ready.record(torch.cuda.current_stream(self.layout.device_index))
         job = IOJob(
@@ -627,6 +707,7 @@ class DirectGuardWorker(OffloadingWorker):
             ready,
             getattr(spec, "hint", None),
             self.layout.page_bytes,
+            full_mapping=full_mapping,
         )
         self.actor.incoming.put(job, timeout=5)
         self._active.add(job_id)
@@ -658,12 +739,19 @@ class DirectGuardWorker(OffloadingWorker):
     def wait(self, job_ids):
         deadline = time.monotonic() + 600
         while self._active & job_ids:
-            self._drain()
+            self._check()
             if time.monotonic() > deadline:
                 raise TimeoutError(
                     "GPU reuse fence still waits for direct KVCR completion/quiescence"
                 )
-            time.sleep(0.0005)
+            # The actor puts all completions on this queue. Wake on the
+            # result itself, with a bounded wait to recheck thread failures.
+            try:
+                result = self.actor.completed.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            self._active.remove(result.job_id)
+            self._finished[result.job_id] = result
 
     def shutdown(self):
         self.actor.stop_requested.set()

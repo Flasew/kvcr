@@ -1,13 +1,22 @@
 # SPDX-License-Identifier: Apache-2.0
 """Extra TP4 routing and READY checks for the pinned GLM Direct Guard worker."""
 
+import hashlib
 import json
+import re
 from copy import deepcopy
 from ipaddress import IPv4Address
 from urllib.parse import urlsplit
 
 RANKS = 4
 FAMILIES = {"glm53": (64, (0,)), "muse": (64, (0,))}
+_READY_STATUSES = {
+    ("MISS", None),
+    ("HIT", "LOCAL_G2"),
+    ("FETCHING", "LOCAL_G2"),
+    ("FETCHABLE", "REMOTE_G2"),
+    ("FETCHING", "REMOTE_G2"),
+}
 
 
 def geometry(env):
@@ -35,8 +44,35 @@ def verify_geometry(config):
         raise ValueError("D35 requires enabled, self-describing KV cache events")
 
 
+def _state_agent(env):
+    if raw := env.get("KVA_STATE_AGENT"):
+        state = json.loads(raw)
+        if (
+            not isinstance(state, dict)
+            or state.get("raw_advertise_host") != env["D35_HOST"]
+        ):
+            raise ValueError("The state agent must advertise this worker's host")
+        owners = state.get("cache_owner_ids")
+        if (
+            not isinstance(owners, dict)
+            or set(owners) != {"0"}
+            or not isinstance(owners["0"], str)
+            or not re.fullmatch(
+                r"[0-9a-f]{32}:[0-9a-f]{32}/[0-9a-f]{16}/[0-9a-f]{32}", owners["0"]
+            )
+        ):
+            raise ValueError("Expected one canonical DP0 state-agent owner")
+        return state
+    return None
+
+
 def event_command(command, env):
     """Preserve a supplied publisher or use the measured study's ZMQ topics."""
+    state = _state_agent(env)
+    topic = None
+    if state:
+        owner = state["cache_owner_ids"]["0"]
+        topic = hashlib.sha256(owner.encode()).hexdigest()[:16]
     command = list(command)
     args = [
         i
@@ -58,7 +94,7 @@ def event_command(command, env):
             enable_kv_cache_events=True,
             publisher="zmq",
             endpoint=f"tcp://*:{29907 + slot}",
-            topic=f"kvcr-{name}",
+            topic=topic or f"kvcr-{name}",
         )
         command += ["--kv-events-config", json.dumps(config)]
     if not (
@@ -68,6 +104,8 @@ def event_command(command, env):
         and config.get("endpoint", "").startswith("tcp://")
     ):
         raise ValueError("D35 needs a named, enabled TCP ZMQ KV event publisher")
+    if topic and config["topic"] != topic:
+        raise ValueError("KV event topic differs from the DP0 state-agent owner")
     base = int(env.get("D35_PORT", "17771"))
     if int(config["endpoint"].rsplit(":", 1)[1]) in range(base, base + RANKS):
         raise ValueError("KV event publisher overlaps Guard control ports")
@@ -96,6 +134,8 @@ def configure(config, env):
     endpoint(f"tcp://{host}:{port}", 0)
     guard = deepcopy(config)
     extra = guard["kv_connector_extra_config"]
+    if extra.get("direct_mla_single", False) is not _single(env):
+        raise ValueError("Guard ownership differs from the launch configuration")
     if not (
         extra["direct_rank_nics"]
         and extra["direct_skip_ready"]
@@ -123,6 +163,21 @@ def configure(config, env):
             control_ports=[port],
         )
     ]
+    # One physical owner per worker. Keep the service descriptor at DP
+    # granularity even when four Guard rank endpoints serve the worker.
+    state = _state_agent(env)
+    projection = env.get("DIRECT_WORKER_EVENTS", "0")
+    if projection not in ("0", "1"):
+        raise ValueError("DIRECT_WORKER_EVENTS must be 0 or 1")
+    if projection == "1":
+        if state or group != 0 or width != 64 or not extra.get("guard_socket_path"):
+            raise ValueError("Worker events require private TP4 Guard without an agent")
+        extra["direct_worker_events"] = True
+    if state:
+        extra["dynamo_state_agent"] = state
+        extra["secondary_tiers"][0]["kvcr_service_socket_path"] = extra[
+            "guard_socket_path"
+        ]
     if role != "agg":
         raise ValueError("Expected an aggregate replica")
     return guard
@@ -149,6 +204,39 @@ def rank_hint(hint, rank):
     }
 
 
+def merge_single(merged, replies, order):
+    """Reassemble striped query replies, retaining only the owner's remote proof.
+
+    Each rank receives a disjoint subsequence. Idle ranks acknowledge a poll
+    for IPC sequencing, but supply no votes or proofs for other ranks' keys.
+    """
+    if len(replies) != RANKS or any(rank not in range(RANKS) for rank in order):
+        raise ValueError("Expected TP4 owner routing")
+    for rank, reply in enumerate(replies):
+        if len(reply.statuses) != order.count(rank):
+            raise ValueError("Guard owner status count mismatch")
+        if reply.observations and len(reply.observations) != len(reply.statuses):
+            raise ValueError("proof count differs from owner status count")
+    positions = [0] * RANKS
+    for rank in order:
+        reply = replies[rank]
+        index = positions[rank]
+        positions[rank] += 1
+        status = reply.statuses[index]
+        if tuple(status) not in _READY_STATUSES:
+            raise ValueError("unexpected Guard owner READY status")
+        proof = None
+        if status[0] == "FETCHABLE":
+            observed = reply.observations[index] if reply.observations else None
+            if observed is None:
+                status = ["MISS", None]  # Expired between query and observation.
+            else:
+                proof = {"remote": {str(rank): observed}}
+        merged.statuses.append(status)
+        merged.observations.append(proof)
+    return merged
+
+
 def merge(merged, replies):
     """Require every rank before proposing either a local or remote hit."""
     if len(replies) != RANKS:
@@ -160,14 +248,7 @@ def merge(merged, replies):
         observations.append(reply.observations or [None] * len(reply.statuses))
     for index, row in enumerate(zip(*(r.statuses for r in replies), strict=True)):
         pairs = set(map(tuple, row))
-        valid = {
-            ("MISS", None),
-            ("HIT", "LOCAL_G2"),
-            ("FETCHING", "LOCAL_G2"),
-            ("FETCHABLE", "REMOTE_G2"),
-            ("FETCHING", "REMOTE_G2"),
-        }
-        if not pairs <= valid:
+        if not pairs <= _READY_STATUSES:
             raise ValueError("unexpected Guard READY status")
         proof = None
         if ("MISS", None) in pairs:
@@ -251,8 +332,15 @@ def fingerprint(terms):
     ).hexdigest()
 
 
-def compatibility(command, env):
-    """Hash shared model and format terms only. No role, paths or KV capacity."""
+def _single(env):
+    value = env.get("DIRECT_MLA_SINGLE", "0")
+    if value not in ("0", "1"):
+        raise ValueError("DIRECT_MLA_SINGLE must be 0 or 1")
+    return value == "1"
+
+
+def compatibility(command, env, *, pool_bytes=None):
+    """Keep the legacy digest stable and isolate striped pools from replicated peers."""
     from pathlib import Path
 
     def arg(name, default=None):
@@ -268,6 +356,11 @@ def compatibility(command, env):
         raise ValueError(f"D35 expected --model to name the pinned {family} snapshot")
     if int(arg("--block-size", width)) != width:
         raise ValueError("D35 --block-size differs from router block size")
+    storage = {}
+    if _single(env):
+        if type(pool_bytes) is not int or pool_bytes <= 0:
+            raise ValueError("Expected the single-copy Guard pool size per rank")
+        storage = dict(mla_owner="first-hash-byte-mod4-v1", pool_bytes=pool_bytes)
     return fingerprint(
         dict(
             model=model.name,
@@ -284,6 +377,7 @@ def compatibility(command, env):
             attention_config=arg("--attention-config"),
             hash_algo=arg("--prefix-caching-hash-algo", "auto"),
             speculative=arg("--speculative-config"),
+            **storage,
         )
     )
 

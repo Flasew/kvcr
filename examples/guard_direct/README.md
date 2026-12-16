@@ -31,7 +31,8 @@ Verify that the four local devices match the mapping below with
 `nvidia-smi topo -m` and `ibdev2netdev`. Check free space with
 `df -h /dev/shm`. The model-free test uses 1 GiB of Guard per rank.
 Full serving needs 400 GiB plus space for journals and framework overhead.
-Replicated MLA data occupies four copies, giving about 100 GiB of distinct KV.
+By default, replicated MLA occupies four copies, giving about 100 GiB of
+distinct KV. The optional single-copy mode below stores each key once.
 This example assumes TP4, 64-token blocks, one KV cache group and local
 Guard ownership. See [the aggregate profile](AGGREGATE.md) for an opt-in two-host setup.
 
@@ -58,11 +59,79 @@ acceptance of 3.61 tokens. This changes generation behavior. Use the
 lower-level wrapper for custom settings and avoid synthetic acceptance when
 evaluating output quality.
 
+## Single-copy MLA on one TP4 host
+
+Set `DIRECT_MLA_SINGLE=1` to assign each offload key to one of the four
+Guard pools. The default is 0. This requires vLLM to certify a replicated
+MLA layout, four local TP ranks, one packed tensor and 64-token blocks.
+Never use this for sharded KV. The adapter checks the layout and trusts
+vLLM's replication flag. It does not compare GPU contents during serving.
+
+```bash
+export VLLM_KV_CACHE_LAYOUT=BLHNC
+DIRECT_MLA_SINGLE=1 python3 examples/guard_direct/run.py --smoke
+for mode in 0 1 1 0; do
+  DIRECT_MLA_SINGLE=$mode python3 examples/guard_direct/run.py --bench
+done
+DIRECT_MLA_SINGLE=1 bash examples/guard_direct/launch_packed.sh /path/to/GLM-5.3-NVFP4
+```
+
+The owner is the low two bits of the first hash byte. Only that rank deposits,
+publishes, withdraws, checks and reads this key. All four workers still take
+part in the scheduler's completion protocol. On restore each owner reads its
+rows from local Guard through its own NIC. A separate NCCL group distributes
+the rows to the other three GPUs while the next Guard batch runs. Each batch
+has up to 64 rows per owner. The communicator and 40 packed rows of scratch
+(about 134 MiB per GPU here) are initialized at startup. Budget additional
+memory for NCCL itself. The tested PyTorch build is 2.14.0+cu132.
+
+All ranks must submit loads in the same order. Before each exchange the
+ranks compare the job ID, key counts, ordered key digest and row length.
+Destination page IDs can differ across ranks. The worker holds each load
+until Guard and the CUDA stream finish. An owner miss invalidates the whole
+load on every rank so vLLM can recompute. A mismatched schedule or a broken
+collective stops the worker.
+
+Serving still reserves 100 GiB per rank by default. The four pools now hold
+up to roughly 400 GiB of distinct KV, subject to skew and allocation
+overhead. To reduce the reservation set `DIRECT_POOL_GIB_PER_RANK` to a
+whole number of GiB from 1 through 160. Check the most loaded owner for
+evictions before shrinking pools. The supervisor isolates the layout with a
+separate compatibility digest. A `kv.no_retain` hint alone would leave peer
+readers without a copy of their rows. This mode routes reads to the owner
+and exchanges the restored rows explicitly.
+
+The model-free smoke checks concurrent single-key loads with different
+page IDs and an intentional missing key. Expect four
+`DIRECT_MISSING_OWNER_VERIFIED` records and `DIRECT_SMOKE_PASS`. The benchmark
+reserves 8 GiB per rank and generates identical synthetic GLM-shaped rows.
+It deposits 1,562 rows, verifies the READY inventory and duplicate filter,
+then restores 1,562, 1, 16, 128 and 512 rows. Each size has one initial
+trial and ten repeats. Each GPU clears the destination before timing and
+compares the restored bytes after timing.
+
+For each `DIRECT_SAMPLE` kind and iteration, subtract the earliest
+`start_ns` from the latest `end_ns` across the four ranks. Sum `bytes` for
+the accepted Guard payload. This excludes GPU peer traffic, padding
+between unequal NCCL batches and protocol overhead. The elapsed time
+includes pointer construction, submission, transfers and completion.
+The model is absent, so this test cannot establish serving latency.
+
+Set `DIRECT_BENCH_BLOCKS` to vary the initial load from 512 through 2,452
+rows in either mode. For a capacity check, single-copy mode also accepts up
+to 8,986 rows (575,104 tokens). This needs about 59 GiB of GPU memory per rank
+for the two test tensors. With the fixed test keys, the busiest owner gets
+2,285 rows. The four-copy path can hold only 2,452 distinct rows at this budget.
+
+```bash
+VLLM_KV_CACHE_LAYOUT=BLHNC DIRECT_MLA_SINGLE=1 DIRECT_BENCH_BLOCKS=8986   python3 examples/guard_direct/run.py --bench
+```
+
 ## How the fixes work
 
 | Setting | Behavior |
 | --- | --- |
-| `DIRECT_SKIP_READY=1` | Before building GPU descriptors, drop store keys that are already READY on all four ranks. Preserve source order. Forward requests conservatively during outstanding writes and inventory refresh. |
+| `DIRECT_SKIP_READY=1` | Before building GPU descriptors, drop store keys that are already READY on all required owners. Preserve source order. Forward requests conservatively during outstanding writes and inventory refresh. |
 | `DIRECT_RANK_NICS=1` | Select `mlx5_0:1` through `mlx5_3:1` in TP rank order before starting each worker's NIXL agent. Keep one RMA rail per worker. |
 | `VLLM_KV_CACHE_LAYOUT=BLHNC` | Pack all 101 MLA and indexer page references into a single 3,503,040-byte block for this model with MTP. |
 
@@ -78,8 +147,8 @@ its default NIC. Monitor the scheduler counters
 `vllm:kvcr_direct_store_offered_keys_total`,
 `vllm:kvcr_direct_store_skipped_keys_total` and
 `vllm:kvcr_direct_store_unsettled_keys_total`. A skipped deposit is a
-metadata optimization. A subsequent read still requires the four-rank
-quorum and the usual GPU completion checks.
+metadata optimization. A subsequent read still requires owner confirmation
+and the usual GPU completion checks.
 
 ## Source selection and hints
 
@@ -116,4 +185,5 @@ python3 examples/guard_direct/check_offline.py
 python3 examples/guard_direct/check_store.py
 python3 examples/guard_direct/check_transport_stub.py
 VLLM_KV_CACHE_LAYOUT=BLHNC python3 examples/guard_direct/check_transport_stub.py
+DIRECT_MLA_SINGLE=1 VLLM_KV_CACHE_LAYOUT=BLHNC python3 examples/guard_direct/check_transport_stub.py
 ```

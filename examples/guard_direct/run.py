@@ -35,11 +35,20 @@ def source_digest():
     return digest.hexdigest()
 
 
-def enabled(name):
-    value = os.environ.get(name, "1")
+def enabled(name, default="1"):
+    value = os.environ.get(name, default)
     if value not in {"0", "1"}:
         raise ValueError(f"{name} must be 0 or 1")
     return value == "1"
+
+
+def pool_budget(*, smoke):
+    if smoke:
+        return GIB
+    gib = os.environ.get("DIRECT_POOL_GIB_PER_RANK", "100")
+    if not (gib.isascii() and gib.isdecimal() and 1 <= int(gib) <= 160):
+        raise ValueError("DIRECT_POOL_GIB_PER_RANK must be an integer in [1, 160]")
+    return int(gib) * GIB
 
 
 def config_for(sock, digest, budget):
@@ -60,6 +69,7 @@ def config_for(sock, digest, budget):
             "control_ports": list(range(17771, 17771 + RANKS)),
             "control_advertise_host": "127.0.0.1",
             "metadata_inventory_gate": True,
+            "direct_mla_single": enabled("DIRECT_MLA_SINGLE", "0"),
             "direct_skip_ready": enabled("DIRECT_SKIP_READY"),
             "direct_rank_nics": enabled("DIRECT_RANK_NICS"),
             "metadata_max_keys_per_request": 524288,
@@ -164,7 +174,8 @@ def terminate(process):
 
 
 def main():
-    smoke = sys.argv[1:] == ["--smoke"]
+    bench = sys.argv[1:] == ["--bench"]
+    smoke = bench or sys.argv[1:] == ["--smoke"]
     if smoke:
         command = [sys.executable, str(HERE / "smoke.py")]
     elif len(sys.argv) > 2 and sys.argv[1] == "--":
@@ -173,7 +184,7 @@ def main():
             raise SystemExit("direct/run.py provides --kv-transfer-config")
     else:
         raise SystemExit(
-            "usage: run.py --smoke | -- python -m "
+            "usage: run.py --smoke | --bench | -- python -m "
             "vllm.entrypoints.openai.api_server --model ..."
         )
     from packaging.specifiers import SpecifierSet
@@ -209,8 +220,10 @@ def main():
         (root / "pools").mkdir()
         (root / "rpc").mkdir()
         sock = root / "guard.sock"
+        budget = 8 * GIB if bench else pool_budget(smoke=smoke)
+        storage = [budget, enabled("DIRECT_MLA_SINGLE", "0")]
         digest = hashlib.sha256(
-            json.dumps([sources, DIRECT_SHA, command]).encode()
+            json.dumps([sources, DIRECT_SHA, command, storage]).encode()
         ).hexdigest()
         paired = not smoke and "D35_N196" in os.environ
         if paired:
@@ -218,8 +231,7 @@ def main():
                 raise ValueError("Independent TP4 hints require aggregate workers")
             from gd35.distributed import compatibility
 
-            digest = compatibility(command, os.environ)
-        budget = (1 if smoke else 100) * GIB
+            digest = compatibility(command, os.environ, pool_bytes=budget)
         config = config_for(sock, digest, budget)
         if paired:
             from gd35.distributed import configure, event_command
@@ -243,6 +255,7 @@ def main():
                 )
             ),
             DIRECT_RUN_DIR=directory,
+            DIRECT_BENCH="1" if bench else "0",
             KVCR_DIRECT_META_DIR=str(root / "rpc"),
             KVCR_NVTX_LEVEL="off",
             VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES="1",
