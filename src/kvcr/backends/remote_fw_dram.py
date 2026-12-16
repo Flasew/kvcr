@@ -995,6 +995,13 @@ class _RemoteFWDram:
         except Exception:
             return
 
+    def _record_source(self, endpoint: str, incarnation: str) -> None:
+        # Callers reading READY proofs must see the identity update and its
+        # invalidations together. Native peer state stays owned by progress.
+        with self._ready_queries.lock:
+            self._ready_queries.native_ack(endpoint, incarnation)
+            self._dangling_ops.sources[endpoint] = incarnation
+
     def _handle_write_refused(
         self, progress: _KVCRProgress, payload: _WriteRefused
     ) -> None:
@@ -1011,8 +1018,10 @@ class _RemoteFWDram:
         # Refresh the generation for future writes, not already in-flight ones.
         # A delayed refusal must not evict a generation learned after this op.
         refused_incarnation = op.source_incarnation
-        if self._dangling_ops.sources.get(endpoint) == refused_incarnation:
-            self._dangling_ops.sources.pop(endpoint, None)
+        with self._ready_queries.lock:
+            self._ready_queries.native_refusal(endpoint, refused_incarnation)
+            if self._dangling_ops.sources.get(endpoint) == refused_incarnation:
+                self._dangling_ops.sources.pop(endpoint, None)
         incarnation = payload.sender_incarnation
         if (
             payload.reason
@@ -1046,7 +1055,7 @@ class _RemoteFWDram:
             return
         incarnation = payload.sender_incarnation
         if incarnation:
-            self._dangling_ops.sources[source_endpoint] = incarnation
+            self._record_source(source_endpoint, incarnation)
             handle = payload.op_handle
             if handle is not None:
                 op = progress._in_flight_ops.get(("target", handle))

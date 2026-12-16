@@ -155,7 +155,11 @@ class ReadyQueries:
 
     def _current(self, request: _Request, observation: _Observation) -> bool:
         metadata = observation.metadata
-        if metadata is None or metadata.get("source_incarnation") is None:
+        if metadata is None:
+            return True
+        if metadata["request_generation"] != request.generation:
+            return False
+        if metadata.get("source_incarnation") is None:
             return True
         return self._peer(request.endpoint) == (
             metadata["source_incarnation"],
@@ -174,8 +178,35 @@ class ReadyQueries:
             and native != native_at_observation
             and native != incarnation
         ):
+            self.peers.pop(endpoint, None)
             return native, 0
         return incarnation, epoch
+
+    def native_ack(self, endpoint: str, incarnation: str) -> None:
+        """Called under lock before progress updates the native source map."""
+        if self._peer(endpoint)[0] != incarnation:
+            self._reset_peer(endpoint)
+
+    def native_refusal(self, endpoint: str, refused: str | None) -> None:
+        """Fence a refused source without losing a later peer's confirmation."""
+        if self._peer(endpoint)[0] == refused or (
+            refused is None and endpoint not in self.backend._dangling_ops.sources
+        ):
+            self._reset_peer(endpoint)
+
+    def _reset_peer(self, endpoint: str) -> None:
+        # Rotate per-request generations instead of scanning every key. Even a
+        # later return to the same incarnation must provide fresh proof.
+        self.peers.pop(endpoint, None)
+        for request in self.requests.values():
+            if request.endpoint == endpoint:
+                request.generation = uuid.uuid4().hex
+        for probe in self.active.values():
+            if probe.endpoint == endpoint:
+                probe.generation = self.requests[probe.request_id].generation
+                probe.incarnation = None
+                probe.epoch = 0
+                probe.retry_at = 0  # Preserve the original admission deadline.
 
     def _remember_peer(self, endpoint: str, incarnation: str, epoch: int) -> None:
         # Bound metadata-only peer knowledge by live requests. Never grow native
@@ -370,6 +401,9 @@ class ReadyQueries:
                 if len(self.active) >= CONCURRENT:
                     break
                 p = self.queued.popleft()
+                # Queued probes have never been on the wire. A native peer
+                # transition may have rotated their generation since admission.
+                p.generation = self.requests[p.request_id].generation
                 self.active[p.probe_id] = p
             now = self._now()
             for probe_id, p in tuple(self.active.items()):
@@ -432,7 +466,8 @@ class ReadyQueries:
         # peer, changes a route, or acknowledges a native write.
         for endpoint, payload in outgoing:
             try:
-                control.send(endpoint, msgspec.msgpack.encode(payload))
+                send = getattr(control, "send_observation", control.send)
+                send(endpoint, msgspec.msgpack.encode(payload))
             except Exception:
                 logger.debug("KVCR READY send failed to %s", endpoint, exc_info=True)
         return work

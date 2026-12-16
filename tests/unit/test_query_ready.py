@@ -22,8 +22,15 @@ from _kvcr_test_utils import (
 )
 
 from kvcr.backends.local_dram_pools import _LocalDramState
-from kvcr.backends.ready_query import ReadyQueries
-from kvcr.backends.remote_ops import _CONTROL_DECODER
+from kvcr.backends.remote_fw_dram import _RemoteFWDram
+from kvcr.backends.remote_ops import (
+    _CONTROL_DECODER,
+    _TargetMetadataAck,
+    _TargetPullOp,
+    _TargetPullState,
+    _WriteProbeAck,
+    _WriteRefused,
+)
 from kvcr.config import LocalDramOptions, RemoteFWDramOptions
 from kvcr.types import CacheTier, QueryStatus, RegionDescriptor
 
@@ -126,27 +133,27 @@ def test_probe_does_not_need_source_caller_or_take_any_native_ownership():
 def helper():
     clock = [100.0]
     messages = []
-    dangling = SimpleNamespace(
-        sources={"tcp://source:1": "inc"}, incarnation="target", source_writes={}
-    )
     control = SimpleNamespace(
         endpoint="tcp://target:1",
         send=lambda endpoint, raw: (
             messages.append((endpoint, msgspec.msgpack.decode(raw))) or True
         ),
     )
-    backend = SimpleNamespace(
-        _kvcr=SimpleNamespace(
-            _clock=lambda: clock[0],
-            pool_layouts=[("", 16)],
-            _progress=SimpleNamespace(_signal_wake=lambda: None),
-            config=SimpleNamespace(operation_timeout_ms=1000),
-        ),
-        _dangling_ops=dangling,
-        _control=control,
+    core = SimpleNamespace(
+        _clock=lambda: clock[0],
+        pool_layouts=[("", 16)],
+        _progress=SimpleNamespace(_signal_wake=lambda: None),
+        config=SimpleNamespace(operation_timeout_ms=1000, enable_telemetry=False),
+        framework_control=control,
+        _request_pin_callback=None,
+        _poll_pin_results_callback=None,
+        _release_pin_callback=None,
+        _cancel_pin_request_callback=None,
     )
+    backend = _RemoteFWDram(core, RemoteFWDramOptions())
+    backend._dangling_ops.sources["tcp://source:1"] = "inc"
     return (
-        ReadyQueries(backend),
+        backend._ready_queries,
         backend,
         clock,
         messages,
@@ -696,3 +703,153 @@ def test_invalid_key_batches_do_not_reach_progress(keys):
         target.query_ready(keys, "req")
     assert not right.sent
     assert not target._core._remote_fw_dram._ready_queries.requests
+
+
+def native_pull(backend, progress, incarnation):
+    progress._in_flight_ops = {
+        ("target", 7): _TargetPullOp(
+            op_id=("target", 7),
+            keys=frozenset([b"a"]),
+            started_at=100,
+            deadline=110,
+            state=_TargetPullState.WAITING_WRITE_DONE,
+            local_fill=False,
+            remote_ctrl_ep="tcp://source:1",
+            source_incarnation=incarnation,
+            _backend=backend,
+        )
+    }
+
+
+@pytest.mark.parametrize("ack", ["new", "same", "death", "none"])
+def test_native_refusal_cannot_restore_superseded_probe_proof(ack):
+    q, backend, clock, messages, progress = helper()
+    endpoint = "tcp://source:1"
+    native = backend._dangling_ops
+    native.sources.clear()
+    q.query([b"a"], "r", endpoint, 5000)
+    q.poll(progress)
+    receive(q, response(messages[-1][1], state="stale"))
+    q.poll(progress)
+    receive(q, response(messages[-1][1]))
+    q.poll(progress)
+    assert q.observations([b"a"], "r")[0]["source_incarnation"] == "inc"
+
+    q.query([b"pending"], "r", endpoint, 100)
+    q.poll(progress)
+    delayed = messages[-1][1]
+    current = "replacement" if ack in ("new", "death") else "inc"
+    if ack == "death":
+        native_pull(backend, progress, "inc")
+        native.handle_probe_ack(
+            progress,
+            _WriteProbeAck(
+                op_handle=7,
+                terminal=False,
+                sender_control_endpoint=endpoint,
+                sender_incarnation=current,
+                dead_incarnation="inc",
+            ),
+        )
+    elif ack != "none":
+        backend._handle_target_metadata_ack(
+            progress,
+            _TargetMetadataAck(
+                sender_control_endpoint=endpoint, sender_incarnation=current
+            ),
+        )
+    if current != "inc":
+        assert q.observations([b"a"], "r") == [None]
+    # A different write now loses the native identity. Neither a cached proof
+    # nor a late reply from the first source can authorize the next read.
+    native_pull(backend, progress, current)
+    backend._handle_write_refused(
+        progress,
+        _WriteRefused(
+            op_handle=7,
+            reason="source_restarted",
+            sender_control_endpoint=endpoint,
+            sender_incarnation="next",
+        ),
+    )
+    assert endpoint not in native.sources
+    assert q.observations([b"a"], "r") == [None]
+    receive(q, response(delayed))
+    clock[0] += 0.01
+    q.poll(progress)
+    assert q.observations([b"pending"], "r") == [None]
+    wire = messages[-1][1]
+    assert wire["deadline"] == delayed["deadline"]
+    assert wire["request_generation"] != delayed["request_generation"]
+    assert wire["source_incarnation"] is None
+    # Even if discovery observes the same source again, the old reply's
+    # identity, keys, and deadline match. Only its generation is stale.
+    receive(q, response(wire, state="stale"))
+    q.poll(progress)
+    fresh = messages[-1][1]
+    assert fresh["source_incarnation"] == delayed["source_incarnation"]
+    receive(q, response(delayed))
+    q.poll(progress)
+    assert q.observations([b"pending"], "r") == [None]
+    receive(q, response(fresh))
+    q.poll(progress)
+    assert q.observations([b"pending"], "r")[0]["status"] == "FETCHABLE"
+    assert q.query([b"a"], "r", endpoint, 5000) == [
+        (QueryStatus.FETCHING, CacheTier.REMOTE_G2)
+    ]
+
+
+def test_delayed_native_refusal_does_not_erase_a_newer_confirmation():
+    q, backend, clock, messages, progress = helper()
+    endpoint = "tcp://source:1"
+    q.query([b"a"], "r", endpoint, 5000)
+    q.poll(progress)
+    receive(q, response(messages[-1][1]))
+    q.poll(progress)
+    native_pull(backend, progress, "obsolete")
+    backend._handle_write_refused(
+        progress,
+        _WriteRefused(
+            op_handle=7,
+            reason="source_restarted",
+            sender_control_endpoint=endpoint,
+            sender_incarnation="inc",
+        ),
+    )
+    assert q.observations([b"a"], "r")[0]["source_incarnation"] == "inc"
+    assert backend._dangling_ops.sources[endpoint] == "inc"
+
+
+def test_native_ack_rebinds_queued_probe_on_original_deadline():
+    q, backend, clock, messages, progress = helper()
+    endpoint = "tcp://source:1"
+    q.query([b"pending"], "r", endpoint, 100)
+    original = q.requests["r"].generation
+    clock[0] += 0.05
+    backend._handle_target_metadata_ack(
+        progress,
+        _TargetMetadataAck(
+            sender_control_endpoint=endpoint, sender_incarnation="replacement"
+        ),
+    )
+    q.poll(progress)
+    wire = messages[-1][1]
+    assert wire["source_incarnation"] == "replacement"
+    assert wire["request_generation"] != original
+    assert wire["deadline"] == 100.1
+    receive(q, response(wire, sender_incarnation="replacement"))
+    q.poll(progress)
+    assert q.observations([b"pending"], "r")[0]["source_incarnation"] == "replacement"
+
+
+def test_observations_use_a_separate_transport_when_available():
+    q, backend, clock, messages, progress = helper()
+    control = backend._control
+    control.send_observation = control.send
+    control.send = lambda *args: pytest.fail("READY used native traffic socket")
+    q.query([b"a"], "r", "tcp://source:1", 100)
+    q.poll(progress)
+    assert messages[-1][1]["type"] == "ready_probe"
+    receive(q, messages[-1][1])
+    q.poll(progress)
+    assert messages[-1][1]["type"] == "ready_probe_reply"
