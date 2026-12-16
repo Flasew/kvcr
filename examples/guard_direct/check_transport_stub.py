@@ -20,8 +20,10 @@ import threading
 from pathlib import Path
 from types import SimpleNamespace as S
 
+import msgspec
 import numpy as np
 import smoke
+import zmq
 from run import GIB, config_for, pool_sizes
 
 
@@ -55,13 +57,7 @@ sys.modules["nixl"] = S(
 )
 from _kvcr_test_utils import FakeNixlAgent, free_port
 
-import kvcr.control_channels
-from kvcr.kvcr_service import _KVCRService, _parse_pool_sizes_gb
-
-channel = kvcr.control_channels.ZmqPeerControlChannel
-kvcr.control_channels.ZmqPeerControlChannel = lambda _, *args: channel(
-    "127.0.0.1", *args
-)
+from kvcr.service.server import _KVCRService, _parse_pool_sizes_gb
 
 
 class Row:
@@ -119,7 +115,8 @@ sys.modules["vllm.config"] = S(VllmConfig=object, KVTransferConfig=S)
 sys.modules["vllm.config.kv_transfer"] = S(KVTransferConfig=S)
 logging.Logger.warning_once = logging.Logger.warning
 sys.modules["vllm.logger"] = S(init_logger=logging.getLogger)
-sys.modules["vllm.v1.kv_hints"] = S(KvHintsEnvelope=dict)
+real_module("vllm.v1.kv_hints.protocol")
+sys.modules["vllm.v1.kv_hints"] = sys.modules["vllm.v1.kv_hints.protocol"]
 sys.modules["vllm.utils.math_utils"] = S(cdiv=lambda n, d: (n + d - 1) // d)
 sys.modules["vllm.v1.core.kv_cache_utils"] = S(
     BlockHash=bytes, maybe_convert_block_hash=bytes
@@ -141,6 +138,51 @@ from gd35.visibility import GPUVisibility
 from gd35.worker import DIRECT_TRANSPORT
 
 GPUVisibility.for_device = lambda device: GPUVisibility(100, 1, None)
+
+
+def check_prefetch(rank, extra, keys):
+    """Address a source rank over its real control socket, outside any request."""
+    source = f"tcp://127.0.0.1:{extra['control_ports'][rank]}"
+    key = keys[rank % len(keys)]
+    # The router sees only the low 64 bits before vLLM's four-byte group ID.
+    block_hash = int.from_bytes(key[-12:-4], "big")
+    ctx = zmq.Context.instance()
+    with ctx.socket(zmq.PULL) as destination, ctx.socket(zmq.PUSH) as router:
+        destination.linger = router.linger = 0
+        port = destination.bind_to_random_port("tcp://127.0.0.1")
+        router.connect(source)
+        envelope = dict(
+            protocol_version="0.1",
+            message_id=f"tp-{rank}",
+            actions=[
+                dict(
+                    action_id="prefetch",
+                    action_type="kv.prefetch",
+                    action_version="1.0",
+                    payload=dict(
+                        destination_control_endpoint=f"tcp://127.0.0.1:{port}",
+                        block_hashes=[block_hash],
+                    ),
+                )
+            ],
+        )
+        router.send(msgspec.msgpack.encode(envelope))
+        if not destination.poll(5000):
+            raise TimeoutError(f"TP{rank} did not resolve independent prefetch")
+        reply = msgspec.msgpack.decode(destination.recv())
+    [group] = reply["groups"]
+    if (
+        reply["type"] != "keys_to_fetch"
+        or reply["sender_control_endpoint"] != source
+        or reply["message_id"] != envelope["message_id"]
+        or reply["action_id"] != "prefetch"
+        or reply["move"]
+        or group["keys"] != [key]
+        or group["block_hashes"] != [block_hash]
+        or group["sizes"] != smoke.block_sizes()
+    ):
+        raise AssertionError(f"Wrong TP{rank} prefetch plan: {reply!r}")
+    print("DIRECT_PREFETCH_RESOLVED", rank, flush=True)
 
 
 if __name__ == "__main__":
@@ -166,7 +208,7 @@ if __name__ == "__main__":
         try:
             (root / "guard-ready").touch()
             sys.argv = [__file__, "--kv-transfer-config", json.dumps(config)]
-            smoke.main()
+            smoke.main(after_store=check_prefetch)
         finally:
             service.shutdown()
             server_thread.join(5)

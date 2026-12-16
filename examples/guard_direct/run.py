@@ -17,10 +17,20 @@ from decimal import Decimal
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-KVCR_SHA = "0cc2cc94b987cadce6c65eb000b61f425ab1ee7a"
 DIRECT_SHA = "239b61aae8ab62114a8543891c769ca6f0d664e0"
 GIB = 2**30
 RANKS = 4
+
+
+def source_digest():
+    # The launcher also runs from an unpacked source tree without Git metadata.
+    root = HERE.parents[1]
+    digest = hashlib.sha256()
+    for directory in (root / "src" / "kvcr", HERE / "gd35"):
+        for path in sorted(directory.rglob("*.py")):
+            digest.update(str(path.relative_to(root)).encode() + b"\0")
+            digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
 
 
 def enabled(name):
@@ -42,8 +52,6 @@ def config_for(sock, digest, budget):
             "cpu_bytes_to_use": 0,
             "guard_pool_bytes": budget,
             "router_hint_block_size": 64,
-            "guard_only_sources": True,
-            "guard_only_source_proof": True,
             "opportunistic_query": False,
             "guard_socket_path": str(sock),
             "compatibility_digest": digest,
@@ -97,9 +105,10 @@ def start_guard(root, env, sock, digest, budget, plans):
     )
     command = [
         sys.executable,
-        "-c",
-        "from kvcr import progress, kvcr_service; "
-        "progress._STARTUP_TIMEOUT_SECONDS=900; kvcr_service.main()",
+        "-m",
+        "kvcr.service.server",
+        "--startup-timeout-seconds",
+        "900",
         "--socket-path",
         str(sock),
         "--pool-dir",
@@ -172,9 +181,12 @@ def main():
         "pyzmq": ">=25,<28",
     }
     versions = {key: importlib.metadata.version(key) for key in requirements}
+    sources = source_digest()
     print(
         "DIRECT_VERSIONS",
-        json.dumps({**versions, "kvcr": KVCR_SHA, "guard_direct_base": DIRECT_SHA}),
+        json.dumps(
+            {**versions, "source_sha256": sources, "guard_direct_base": DIRECT_SHA}
+        ),
         flush=True,
     )
     for key, value in versions.items():
@@ -194,7 +206,7 @@ def main():
         (root / "rpc").mkdir()
         sock = root / "guard.sock"
         digest = hashlib.sha256(
-            json.dumps([KVCR_SHA, DIRECT_SHA, command]).encode()
+            json.dumps([sources, DIRECT_SHA, command]).encode()
         ).hexdigest()
         budget = (1 if smoke else 100) * GIB
         config = config_for(sock, digest, budget)
@@ -213,6 +225,7 @@ def main():
             DIRECT_RUN_DIR=directory,
             KVCR_DIRECT_META_DIR=str(root / "rpc"),
             KVCR_NVTX_LEVEL="off",
+            VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES="1",
             NIXL_UCX_SGL_ENABLE="1",
             UCX_NET_DEVICES="mlx5_0:1",
             UCX_TLS="rc,cuda_copy",

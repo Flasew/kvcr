@@ -11,15 +11,66 @@ from unittest.mock import patch
 
 # Load vLLM interfaces with CPU stand-ins for CUDA and NIXL first.
 import check_transport_stub
+import msgspec
 
 # isort: split
+from _kvcr_test_utils import FakeBytesControl
+from gd35.hint_scope import HintScope
 from gd35.manager import DirectGuardManager
 from gd35.metrics import STORE_OFFERED, STORE_SKIPPED, STORE_UNSETTLED
 from gd35.protocol import Response
 from gd35.tp import RankQuorum
-from gd35.worker import DIRECT_TRANSPORT, prepare_direct_transport
+from gd35.worker import DIRECT_TRANSPORT, DirectIOActor, Keys, prepare_direct_transport
 from run import config_for
-from vllm.v1.kv_offload.base import ReqContext, StoreTrigger
+from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
+from vllm.v1.kv_offload.base import ReqContext, StoreTrigger, make_offload_key
+
+from kvcr import KVCR, KVCRBindings
+from kvcr.config import KVCRBackendConfigs, KVCRConfig, RemoteFWDramOptions
+from kvcr.types import CacheTier, QueryStatus
+
+
+class HintTests(unittest.TestCase):
+    def test_fetch_advice_round_trip(self):
+        client = KVCR(
+            KVCRConfig(
+                nixl_agent_name="target", pool_layouts=[("", 16)], nixl_listen_port=0
+            ),
+            KVCRBindings(framework_control=FakeBytesControl(), key_adapter=Keys()),
+            KVCRBackendConfigs(
+                remote_fw_dram=RemoteFWDramOptions(
+                    opportunistic_query=False, eager_ctrl_connect=False
+                )
+            ),
+        )
+        self.addCleanup(client.close)
+        cfg = NS(
+            extra_config=dict(router_hint_block_size=64),
+            groups=[NS(group_id=7, tokens_per_block=64)],
+            cache=NS(blocks_per_chunk=1, tokens_per_hash=64),
+        )
+        key = make_offload_key(bytes.fromhex("deadbeeffedcba9876543210"), 7)
+        block_hash = 0xFEDCBA9876543210
+        self.assertEqual(Keys.encode_to_router(key), block_hash)
+        for action in ("kv.fetch", "kv.evict_on_fetch"):
+            with self.subTest(action=action):
+                payload = dict(
+                    source_control_endpoint="tcp://source:1", block_hashes=[block_hash]
+                )
+                hint = KvHintsEnvelope(
+                    "0.1", "m", [KvHintAction("a", action, "1.0", payload)]
+                )
+                scope = HintScope.create(cfg, msgspec.to_builtins(hint), 16)
+                scope.observe(key, 64)
+                normalized, *_ = scope.flush()
+                self.assertTrue(scope.allows(key))
+                DirectIOActor._submit_hint(NS(client=client), normalized, "r")
+                self.assertEqual(
+                    client.query([key], "r"),
+                    [(QueryStatus.FETCHABLE, CacheTier.REMOTE_G2)],
+                )
+                client.discard_hint("r")
+                self.assertEqual(client.query([key], "r"), [(QueryStatus.MISS, None)])
 
 
 class Inbox:

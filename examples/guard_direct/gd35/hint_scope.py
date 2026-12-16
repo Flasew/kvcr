@@ -58,7 +58,10 @@ class HintScope:
     @classmethod
     def create(cls, config, hint, limit):
         for index, action in enumerate(hint.get("actions", ())):
-            if isinstance(action, dict) and action.get("action_type") == "kv.fetch":
+            if isinstance(action, dict) and action.get("action_type") in (
+                "kv.fetch",
+                "kv.evict_on_fetch",
+            ):
                 return cls(config, hint, index, limit)
         return None  # Other advisory envelope types retain their old behavior.
 
@@ -77,7 +80,7 @@ class HintScope:
             or not hashes
             or any(type(h) is not int or not 0 <= h < 1 << 64 for h in hashes)
         ):
-            raise ValueError("invalid kv.fetch scope")
+            raise ValueError("invalid request fetch scope")
         if len(hashes) > limit:
             raise BufferError("direct hint parent bound exceeded")
         self.original = deepcopy(hint)

@@ -17,7 +17,7 @@ def block_sizes():
     return [41984] * 78 + [8448] * 21
 
 
-def exercise(rank, barrier, transfer):
+def exercise(rank, barrier, transfer, after_store=None):
     import torch
 
     torch.cuda.set_device(rank)
@@ -137,6 +137,8 @@ def exercise(rank, barrier, transfer):
         if not worker.submit_store(1, ptrs([1, 3]), store):
             raise RuntimeError("Store refused")
         expect_success(1)
+        if after_store is not None:
+            after_store(rank, config.extra_config, keys)
         barrier.wait()
         load = DirectSpec(keys, get.req_id)
         if manager:
@@ -196,13 +198,14 @@ def exercise(rank, barrier, transfer):
         worker.shutdown()
 
 
-def main():
+def main(*, after_store=None):
     assert sys.argv[1] == "--kv-transfer-config"
     cfg = json.loads(sys.argv[2])
     context = multiprocessing.get_context("spawn")
     barrier = context.Barrier(4, timeout=300)
     workers = [
-        context.Process(target=exercise, args=(r, barrier, cfg)) for r in range(4)
+        context.Process(target=exercise, args=(r, barrier, cfg, after_store))
+        for r in range(4)
     ]
     for worker in workers:
         worker.start()

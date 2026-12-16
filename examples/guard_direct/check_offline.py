@@ -24,7 +24,7 @@ from gd35.protocol import Response
 from gd35.tp import RankQuorum
 from run import GIB, pool_sizes
 
-from kvcr.kvcr_service import _parse_pool_sizes_gb
+from kvcr.service.server import _parse_pool_sizes_gb
 
 for path in list((HERE / "gd35").glob("*.py")) + [HERE / "run.py", HERE / "smoke.py"]:
     compile(path.read_bytes(), str(path), "exec")

@@ -23,9 +23,6 @@ STORE_UNSETTLED = "vllm:kvcr_direct_store_unsettled_keys"
 def metric_definitions(extra_config):
     if not extra_config.get("enable_telemetry", False):
         return {}
-    # Reuse _kvcr_metric_definitions from the pinned adapter verbatim in value.
-    # Do not import that module: its native MemDescriptor API was removed in
-    # the custom KVCR snapshot. CPU tests compare against the actual helper.
     return {
         "vllm:kvcr_duration_seconds": OffloadingHistogramMetadata(
             documentation="KVCR operation and stage duration in seconds.",
@@ -43,9 +40,9 @@ def metric_definitions(extra_config):
             documentation="Current KVCR metadata and operation counts.",
             labelnames=("resource",),
         ),
-        "vllm:kvcr_guard_source_events": OffloadingCounterMetadata(
-            documentation="Guard-only source residency, claim and callback events.",
-            labelnames=("event",),
+        "vllm:kvcr_unserved_blocks": OffloadingCounterMetadata(
+            documentation="KV blocks a remote KVCR operation could not serve.",
+            labelnames=("scope", "reason"),
         ),
         METADATA_QUERIES: OffloadingCounterMetadata(
             documentation="Batched scheduler metadata queries submitted to the worker."

@@ -22,9 +22,10 @@ from typing import Any
 
 import msgspec
 import zmq
-from vllm.v1.kv_offload.base import OffloadingWorker
+from vllm.v1.kv_offload.base import OffloadingWorker, get_offload_block_hash
 
 from .hazards import GPUHazards
+from .hint_scope import external_hash
 from .jobs import DirectResult, IOJob
 from .layout import PackedLayout
 from .visibility import GPUVisibility
@@ -81,6 +82,14 @@ def prepare_direct_transport(rank, agent, *, rank_nics=False):
     )
 
 
+class Keys:
+    """Match vLLM's integer event hash, excluding the four-byte group ID."""
+
+    @staticmethod
+    def encode_to_router(key: bytes) -> int:
+        return external_hash(get_offload_block_hash(key))
+
+
 class DirectIOActor(threading.Thread):
     def __init__(
         self,
@@ -116,7 +125,6 @@ class DirectIOActor(threading.Thread):
         self.finished_requests = OrderedDict()
         self.agent = "KVCR-DIRECT-" + uuid.uuid4().hex
         self.hazards = GPUHazards(self.agent, self.layout.labels)
-        self.forbidden_pin_calls = 0
         self.last_stats = 0.0
         self._load_streak = 0
         self.chunk_limit = int(
@@ -125,35 +133,30 @@ class DirectIOActor(threading.Thread):
         if not 1 <= self.chunk_limit <= 4096:
             raise ValueError("Invalid direct keys-per-operation bound")
 
-    def _event(self, record, *, binary=False):
-        from kvcr import compact_telemetry
-
-        capture = compact_telemetry.writer()
-        if capture:
-            record = dict(agent=self.agent, **record)
-            (capture.journal if binary else capture.emit)(record)
-
-    def _forbidden_pin(self, *args):
-        self.forbidden_pin_calls += 1
-        self._event(dict(event="forbidden_source_pin", guard_only_sources=True))
-        raise RuntimeError("Direct Guard forbids framework source pin callbacks")
-
     def _resilience(self, error):
         from kvcr.types import TransferError
 
         if not isinstance(error, TransferError):
             raise error
         self.hazards.observe(error)
-        self._event(
-            dict(
-                event="direct_gpu_hazard",
-                op_handle=error.op_handle,
-                state=error.state,
-                held_gpu_blocks=len(set().union(*self.hazards.active.values()))
-                if self.hazards.active
-                else 0,
-            )
+        print(
+            "DIRECT_GPU_HAZARD",
+            json.dumps(
+                dict(
+                    rank=self.config.parallel.rank,
+                    op_handle=error.op_handle,
+                    state=error.state,
+                    active=len(self.hazards.active),
+                )
+            ),
+            flush=True,
         )
+
+    def _submit_hint(self, hint, request_id):
+        from kvcr.hints.hint_types import KvHintsEnvelope
+
+        envelope = msgspec.convert(hint, type=KvHintsEnvelope)
+        self.client.submit_hint(envelope, request_id)
 
     def _create_client(self):
         # Each TP rank owns a separate process. Set its device before KVCR
@@ -163,13 +166,13 @@ class DirectIOActor(threading.Thread):
         self.transport_proof = prepare_direct_transport(
             rank, self.agent, rank_nics=extra.get("direct_rank_nics", False)
         )
-        from kvcr import KVCR, KVCRBindings, control_channels
+        from kvcr import KVCR, KVCRBindings
+        from kvcr.runtime import control_channels
 
         control_channels._TIMEOUT_SECONDS = 1200
         from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
             OffloadingConnectorStats,
         )
-        from vllm.v1.core.kv_cache_utils import BlockHash, maybe_convert_block_hash
 
         from kvcr.config import (
             KVCRBackendConfigs,
@@ -177,20 +180,11 @@ class DirectIOActor(threading.Thread):
             KVCRGuardConfig,
             RemoteFWDramOptions,
         )
-        from kvcr.control_channels import ZmqPeerControlChannel
         from kvcr.types import CacheTier, RegionDescriptor
 
         ports = extra.get("control_ports", list(range(17771, 17779)))
-        self.control = ZmqPeerControlChannel(
-            "0.0.0.0", ports[rank], extra.get("control_advertise_host", "127.0.0.1")
-        )
-
-        class Keys:
-            def encode(self, key):
-                return bytes(key)
-
-            def decode(self, key):
-                return maybe_convert_block_hash(BlockHash(key[:-4]))
+        host = extra.get("control_advertise_host", "127.0.0.1")
+        self.control = control_channels.ZmqPeerControlChannel(host, ports[rank], host)
 
         def inventory(event):
             if event.tier is not CacheTier.LOCAL_G2:
@@ -210,10 +204,6 @@ class DirectIOActor(threading.Thread):
                 startup_timeout_seconds=900,
             ),
             KVCRBindings(
-                request_pin=self._forbidden_pin,
-                poll_pin_results=lambda: (),
-                release_pin=self._forbidden_pin,
-                cancel_pin_request=self._forbidden_pin,
                 framework_control=self.control,
                 key_adapter=Keys(),
                 inventory_sink=inventory,
@@ -223,8 +213,6 @@ class DirectIOActor(threading.Thread):
             KVCRBackendConfigs(
                 framework_regions=[RegionDescriptor(**r) for r in self.layout.regions],
                 remote_fw_dram=RemoteFWDramOptions(
-                    guard_only_sources=True,
-                    guard_only_source_proof=True,
                     opportunistic_query=False,
                     eager_ctrl_connect=False,
                 ),
@@ -277,25 +265,22 @@ class DirectIOActor(threading.Thread):
             raise RuntimeError("Direct confirmed READY query APIs are not available")
         core = self.client._core
         rank = self.config.parallel.rank
-        options = core._remote_fw_dram._options
-        if (
-            options.guard_only_sources is not True
-            or options.guard_only_source_proof is not True
-            or options.opportunistic_query is not False
-        ):
-            raise RuntimeError("Direct source flags are not active")
+        remote = core._remote_fw_dram
+        if remote._framework_pinning or remote._options.opportunistic_query:
+            raise RuntimeError("Direct requires Guard sources and confirmed queries")
         proof = dict(
             rank=rank,
             pid=os.getpid(),
             agent=self.agent,
             transport=self.transport_proof,
-            guard_only_sources=True,
-            guard_only_source_proof=True,
+            framework_pinning=remote._framework_pinning,
             remote_query_mode="source_confirmed_ready",
             opportunistic_query=False,
             primary_inventory_published=False,
             primary_host_data_bytes=0,
-            guard_pool_bytes=sum(pool[1] for pool in core._local_dram._pools.values()),
+            guard_pool_bytes=sum(
+                length for _, length, _ in core._local_dram._pools._regions.values()
+            ),
             framework_region_mem_types=["VRAM"],
             direct_gpu_guard=True,
             gpu_regions=self.layout.regions,
@@ -305,7 +290,6 @@ class DirectIOActor(threading.Thread):
             router_hint_block_size=self.config.extra_config.get(
                 "router_hint_block_size"
             ),
-            source_pin_callback_calls=self.forbidden_pin_calls,
             metadata_endpoint=self.endpoint,
             data_paths=["GPU->own Guard", "own Guard->GPU"],
             visibility=self.visibility.proof(),
@@ -320,6 +304,7 @@ class DirectIOActor(threading.Thread):
                     page_bytes=self.layout.page_bytes,
                     guard_pool_bytes=proof["guard_pool_bytes"],
                     primary_host_data_bytes=0,
+                    framework_pinning=remote._framework_pinning,
                     visibility=proof["visibility"],
                     transport=self.transport_proof["effective"],
                     nixl_initialized=self.transport_proof["nixl_initialized"],
@@ -395,7 +380,7 @@ class DirectIOActor(threading.Thread):
                         message["keys"], request
                     )
                 elif kind == "hint":
-                    self.client.submit_hint(message["hint"], request)
+                    self._submit_hint(message["hint"], request)
                 elif kind == "finish":
                     self.finished_requests[request] = None
                     while len(self.finished_requests) > 4096:
@@ -430,18 +415,6 @@ class DirectIOActor(threading.Thread):
             if job.job_id in self.jobs:
                 raise ValueError("Duplicate live direct GPU job")
             self.jobs[job.job_id] = job
-            self._event(
-                dict(
-                    event="direct_gpu_submit",
-                    job_id=job.job_id,
-                    kind=job.kind,
-                    request_id=job.request_id,
-                    keys=list(job.mapping),
-                    gpu_indices=list(job.mapping.values()),
-                    framework_host_data_bytes=0,
-                ),
-                binary=True,
-            )
 
     def _launch(self):
         from kvcr.types import MemoryRef
@@ -462,7 +435,7 @@ class DirectIOActor(threading.Thread):
                     continue
                 job.ready_ns = time.monotonic_ns()
                 if job.hint is not None:
-                    self.client.submit_hint(job.hint, job.request_id)
+                    self._submit_hint(job.hint, job.request_id)
             keys = job.unsent[: self.chunk_limit]
             refs = {
                 key: [
@@ -483,17 +456,6 @@ class DirectIOActor(threading.Thread):
             job.add_operation(handle, keys)
             del job.unsent[: len(keys)]
             self.operation_jobs[handle] = job
-            self._event(
-                dict(
-                    event="direct_gpu_api",
-                    job_id=job.job_id,
-                    kind=job.kind,
-                    op_handle=handle,
-                    keys=keys,
-                    gpu_indices=[job.mapping[k] for k in keys],
-                ),
-                binary=True,
-            )
             self.jobs.move_to_end(job.job_id)
 
     def _poll(self):
@@ -511,48 +473,6 @@ class DirectIOActor(threading.Thread):
             if job.kind == "load":
                 self.visibility.complete_reads()
             result = job.result()
-            self._event(
-                dict(
-                    event="direct_gpu_terminal",
-                    job_id=job_id,
-                    kind=job.kind,
-                    request_id=job.request_id,
-                    requested_blocks=len(job.mapping),
-                    successful_blocks=len(job.successful),
-                    failed_blocks=len(job.failed),
-                    successful_key_bytes=result.transfer_size,
-                    bytes_scope=(
-                        "Successful API key payload; "
-                        "resident PUT may not issue DMA; "
-                        "native samples are separate"
-                    ),
-                    seconds=result.transfer_time,
-                    submit_ns=job.submitted_ns,
-                    cuda_ready_ns=job.ready_ns,
-                    first_api_ns=job.first_api_ns,
-                    last_api_ns=job.last_api_ns,
-                    cleanup_complete_ns=time.monotonic_ns(),
-                    gpu_hazards=0,
-                    framework_host_data_bytes=0,
-                )
-            )
-            self._event(
-                dict(
-                    event="direct_gpu_result",
-                    job_id=job_id,
-                    kind=job.kind,
-                    request_id=job.request_id,
-                    keys=list(job.mapping),
-                    gpu_indices=list(job.mapping.values()),
-                    successful_indices=[
-                        i for i, k in enumerate(job.mapping) if k in job.successful
-                    ],
-                    failed_indices=[
-                        i for i, k in enumerate(job.mapping) if k in job.failed
-                    ],
-                ),
-                binary=True,
-            )
             print(
                 "DIRECT_JOB",
                 json.dumps(
@@ -565,6 +485,11 @@ class DirectIOActor(threading.Thread):
                         failed=len(job.failed),
                         bytes=result.transfer_size,
                         seconds=result.transfer_time,
+                        submit_ns=job.submitted_ns,
+                        cuda_ready_ns=job.ready_ns,
+                        first_api_ns=job.first_api_ns,
+                        last_api_ns=job.last_api_ns,
+                        cleanup_complete_ns=time.monotonic_ns(),
                     )
                 ),
                 flush=True,

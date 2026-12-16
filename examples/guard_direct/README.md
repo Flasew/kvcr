@@ -10,19 +10,22 @@ through NIXL. It allocates zero bytes for a vLLM CPU primary. Each of four TP
 workers owns its own Guard and GPU registrations on one host.
 
 The adapter ports the [Guard-direct connector](https://github.com/hxieustc/vllm/tree/239b61aae8ab62114a8543891c769ca6f0d664e0/vllm/distributed/kv_transfer/kv_connector/v1/kvcr/guard_direct)
-to vLLM 0.35.0 and the GLM-5.3 TP4 layout. It uses this checkout's
-[src/kvcr](../../src/kvcr) at the tested [KVCR base](https://github.com/ai-dynamo/kvcr/commit/0cc2cc94b987cadce6c65eb000b61f425ab1ee7a).
-The launcher puts the checkout and the plugin on the child processes' Python
-path. No vLLM source patch is required.
+to vLLM 0.35.0 and the GLM-5.3 TP4 layout. The launcher puts this checkout's
+[src/kvcr](../../src/kvcr) and the plugin on the child processes' Python path.
+It starts `kvcr.service.server` and prints a digest of both Python source trees
+in `DIRECT_VERSIONS.source_sha256`. Use a checkout with native independent
+hints and the `query_ready` and `query_ready_observations` APIs. The original
+[KVCR base](https://github.com/ai-dynamo/kvcr/commit/0cc2cc94b987cadce6c65eb000b61f425ab1ee7a)
+predates this port.
 
 ## Run on a dedicated development host
 
 Use four idle GB200 GPUs, one local RDMA device per GPU and a trusted,
-isolated network. The benchmark API listens on loopback. The worker
-control sockets bind on all interfaces on ports 17771 through 17774.
-The tested ARM64 environment used vLLM 0.35.0, NIXL 1.5.2, msgspec 0.23.0,
-pyzmq 27.3.0, NumPy and libatomic. The wrapper accepts NIXL 1.5.x and uses
-the source checkout directly. The base package metadata pins NIXL 1.5.0.
+isolated network. The benchmark API and worker control sockets listen on
+loopback. Worker control ports run from 17771 through 17774 in TP rank order.
+The original ARM64 environment used vLLM 0.35.0, NIXL 1.5.2, msgspec 0.23.0,
+pyzmq 27.3.0, NumPy and libatomic. The wrapper requires `packaging` and
+accepts `nixl>=1.5,<1.6`, `msgspec>=0.21,<1` and `pyzmq>=25,<28`.
 
 Verify that the four local devices match the mapping below with
 `nvidia-smi topo -m` and `ibdev2netdev`. Check free space with
@@ -78,6 +81,23 @@ its default NIC. Monitor the scheduler counters
 metadata optimization. A subsequent read still requires the four-rank
 quorum and the usual GPU completion checks.
 
+## Source selection and hints
+
+Each worker registers GPU memory for its own deposits and loads. It omits
+framework pin callbacks, so remote reads can only use Guard blocks. The old
+`guard_only_sources` and `guard_only_source_proof` flags are obsolete.
+Verify `framework_pinning=false` and `primary_host_data_bytes=0` in each
+`DIRECT_READY` record. `DIRECT_JOB` records include completion timestamps.
+
+The wrapper sets `VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES=1`. Each rank removes
+the vLLM group ID from the offload key and uses the low 64 bits of the
+big-endian block hash. A router can send an independent `kv.prefetch` envelope
+to each source rank's existing control socket with a matching destination
+rank's endpoint. The source resolves the hashes and sends a plan to the
+destination. Only a successful transfer makes the destination copy READY.
+The standalone TP4 scheduler accepts local requests only. Distributed
+request routing and per-rank endpoint selection require a separate router.
+
 ## CPU checks
 
 These standalone scripts use test doubles for GPU and NIXL operations.
@@ -85,6 +105,11 @@ They need Python, NumPy, msgspec, pyzmq, libatomic and loopback sockets.
 The store and transport checks load vLLM 0.35.0 interfaces from the
 installed package or from `VLLM_SOURCE_ROOT`, the directory containing
 the `vllm/` package. Run each in its own Python process.
+The transport check sends a native MessagePack `kv.prefetch` on each
+source socket and verifies the outgoing plan at a mock destination. Expect
+four `DIRECT_PREFETCH_RESOLVED` records. The store/load byte comparison uses
+the local Guard. These checks do not measure GPU throughput or cross-host
+transfer completion.
 
 ```bash
 python3 examples/guard_direct/check_offline.py
