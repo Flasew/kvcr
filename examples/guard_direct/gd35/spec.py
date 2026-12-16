@@ -20,6 +20,9 @@ class KVCRDirectGuardSpec(OffloadingSpec):
 
     def __init__(self, config):
         super().__init__(config)
+        from .distributed import verify_geometry
+
+        verify_geometry(config)
         validate_hint_block_size(config)
         parallel = config.parallel
         if (

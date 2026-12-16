@@ -2,6 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Quorum for the local four-rank direct Guard. No transfer bytes pass here."""
 
+from time import monotonic
+
+from .distributed import merge, rank_hint
 from .protocol import MetadataClient, Response
 
 
@@ -13,18 +16,33 @@ class RankQuorum:
             for rank in range(config.parallel.world_size)
         ]
         self.pending = {}
+        self._fast_sent = None
+        self.paired = "d35_family" in config.extra_config
         self.owners = {}
         self.full_mask = (1 << len(self.clients)) - 1
 
     def request(self, kind, request_id="", keys=(), hint=None):
-        if hint is not None or kind == "hint":
+        if not self.paired and (hint is not None or kind == "hint"):
             raise ValueError("Standalone direct Guard serves local requests only")
+        if (kind == "hint") != (hint is not None):
+            raise ValueError("missing or unexpected hint")
         if len(self.pending) >= self.max_pending:
             raise BufferError("TP metadata window is full")
-        ids = [client.request(kind, request_id, keys) for client in self.clients]
+        hints = [
+            rank_hint(hint, rank) if hint is not None else None
+            for rank in range(len(self.clients))
+        ]
+        if self._fast_sent is not None:
+            sent = monotonic()
+        ids = [
+            client.request(kind, request_id, keys, per_rank)
+            for client, per_rank in zip(self.clients, hints, strict=True)
+        ]
         if len(set(ids)) != 1:
             raise RuntimeError("Direct metadata rank sequence diverged")
         self.pending[ids[0]] = {}
+        if self._fast_sent is not None:
+            self._fast_sent[ids[0]] = sent
         return ids[0]
 
     def flush(self):
@@ -62,19 +80,7 @@ class RankQuorum:
                 return merged
             merged.stats.extend(reply.stats)
         merged.events = self._events(replies)
-        for statuses in zip(*(reply.statuses for reply in replies), strict=True):
-            if all(pair == ["HIT", "LOCAL_G2"] for pair in statuses):
-                merged.statuses.append(["HIT", "LOCAL_G2"])
-            elif any(pair[0] == "MISS" for pair in statuses):
-                merged.statuses.append(["MISS", None])
-            elif all(
-                pair[0] in ("HIT", "FETCHING") and pair[1] == "LOCAL_G2"
-                for pair in statuses
-            ):
-                merged.statuses.append(["FETCHING", "LOCAL_G2"])
-            else:
-                raise ValueError("Received non-local Guard metadata in TP4 mode")
-        return merged
+        return merge(merged, replies)
 
     def drain(self):
         for rank, client in enumerate(self.clients):

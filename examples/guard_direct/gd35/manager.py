@@ -24,6 +24,7 @@ from vllm.v1.kv_offload.base import (
 )
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
+from .distributed import deadline
 from .hint_scope import HintScope, validate_hint_block_size
 from .metrics import (
     METADATA_KEYS,
@@ -57,8 +58,19 @@ class _RequestState:
     hint_scope: HintScope | None = None
     load_failed: bool = False
     observations_expire_at: float = 0.0
+    rank_identities: dict = field(default_factory=dict)
     remote_identity: tuple | None = None
     remote_observed_at: float = -1.0
+    fast_granted: set = field(default_factory=set)
+    fast_keys: int = 0
+    ready_eligible: bool = False
+    ready_sent: bool = False
+    ready_keys: int = 0
+    ready_cutoffs: int = 0
+    ready_refresh: int = 0
+    ready_loads: int = 0
+    fast_expired: int = 0
+    early: object = None
 
 
 class DirectGuardManager(OffloadingManager):
@@ -108,6 +120,17 @@ class DirectGuardManager(OffloadingManager):
         self._active_stores = 0
         self._store_poll_id: int | None = None
         self._closed = False
+        from .fast_local import FastInventory
+        from .sender import Sender
+
+        self._fast_local = FastInventory(self, RankQuorum)
+        from .early_local import EarlyLocal
+
+        self._early = EarlyLocal(self)
+        from .ready_local import PublishedLocal
+
+        self._ready = PublishedLocal(self)
+        self._sender = Sender() if "d35_family" in extra else None
 
     def _state(self, request_id: str) -> _RequestState:
         if self._closed:
@@ -138,6 +161,10 @@ class DirectGuardManager(OffloadingManager):
             hint = msgspec.to_builtins(req_context.kv_hints)
             scope = HintScope.create(self.config, hint, self._max_keys)
             state.hint, state.hint_scope = hint, scope
+            if self._ready.out is not None:
+                self._ready.register(self, state)
+            if self._sender is not None:
+                self._sender.on_hint(req_context.req_id, hint)
             state.hint_pending = True
 
     def _expire_observations(self, state):
@@ -147,12 +174,20 @@ class DirectGuardManager(OffloadingManager):
         if state.statuses and self._clock() >= state.observations_expire_at:
             keys = tuple(state.statuses)
             state.statuses.clear()
+            state.fast_granted.clear()
             state.observations_expire_at = 0.0
             self._forget_unused(state, keys)
 
     def _remote_observation_deadline(
         self, state, proof, status, expires_at, current_keys
     ):
+        if self._sender is None:
+            return self._shard_deadline(state, proof, status, expires_at, current_keys)
+        return deadline(
+            self._shard_deadline, state, proof, status, expires_at, current_keys
+        )
+
+    def _shard_deadline(self, state, proof, status, expires_at, current_keys):
         # Both clocks are the same target host's monotonic clock. Never use a
         # remote host timestamp or restart a lifetime when IPC replies drain.
         if proof is None:
@@ -227,6 +262,8 @@ class DirectGuardManager(OffloadingManager):
 
     def lookup(self, key, req_context):
         state = self._state(req_context.req_id)
+        if state.early is not None and state.early.first_lookup is None:
+            state.early.first_lookup = self._clock()
         if state.load_failed:
             return LookupResult.MISS
         if key in state.misses:
@@ -239,6 +276,14 @@ class DirectGuardManager(OffloadingManager):
             return LookupResult.MISS
         if state.hint_scope is not None:
             state.hint_scope.observe(key, req_context.get_offload_key_position(key))
+        if state.early is not None and self._early.book(self, state, key, req_context):
+            return LookupResult.HIT
+        if self._fast_local.enabled and self._fast_local.book(self, state, key):
+            return LookupResult.HIT
+        if state.ready_eligible:
+            decision = self._ready.decide(self, state, key)
+            if decision is not None:
+                return LookupResult.HIT if decision else LookupResult.MISS
         observed = state.statuses.get(key)
         if observed is not None:
             status, _ = observed
@@ -259,6 +304,8 @@ class DirectGuardManager(OffloadingManager):
                 raise BufferError("direct metadata key bound exceeded")
             state.known.add(key)
             state.queued[key] = None
+        if state.early is not None:
+            state.early.deferred = True
         return LookupResult.RETRY
 
     def get_load_source(self, key, req_context):
@@ -296,6 +343,7 @@ class DirectGuardManager(OffloadingManager):
         state = self._requests.get(request_id)
         if state is None or state.load_failed:
             return
+        self._fast_local.disable(self, "load_failed")
         state.load_failed = True
         state.deferred_requery.clear()
         state.statuses.clear()
@@ -307,8 +355,11 @@ class DirectGuardManager(OffloadingManager):
             self._stats.increase_counter(RECEIVE_FAILURES)
 
     def on_new_request(self, req_context):
+        new = req_context.req_id not in self._requests
         state = self._state(req_context.req_id)
         self._ensure_hint(state, req_context)
+        if new:
+            self._early.admit(self, state, req_context)
         return RequestOffloadingContext()
 
     def prepare_load(self, keys, req_context):
@@ -326,7 +377,8 @@ class DirectGuardManager(OffloadingManager):
                     raise ValueError(
                         "load key lacks verified hint scope or local READY"
                     )
-        return DirectSpec(keys, req_context.req_id, state.hint)
+        hint = self._ready.load_hint(self, state, keys)
+        return DirectSpec(keys, req_context.req_id, hint)
 
     def get_hint_scope_attestation(self, request_id):
         state = self._requests.get(request_id)
@@ -342,6 +394,8 @@ class DirectGuardManager(OffloadingManager):
         # No CPU chunk allocation, no framework eviction, no staging-batch flag.
         keys = list(keys)
         offered = len(keys)
+        if self._ready.out is not None:
+            self._ready.track(self, self._ready.stores, keys)
         unsettled = False
         if self._skip_ready:
             # In this local-only adapter stores can evict existing entries.
@@ -422,11 +476,19 @@ class DirectGuardManager(OffloadingManager):
             and req_context.req_id not in self._finishes
         ):
             raise BufferError("direct finish queue bound exceeded")
-        self._requests.pop(req_context.req_id, None)
+        finished = self._requests.pop(req_context.req_id, None)
+        self._fast_local.finish(req_context.req_id, finished)
+        self._ready.finish(req_context.req_id, finished)
+        self._early.finish(req_context.req_id, finished)
         self._finishes[req_context.req_id] = None
 
     def _drain(self):
         for response in self._client.drain():
+            sent = None
+            if self._fast_local.enabled:
+                sent = self._client._fast_sent.pop(response.id, None)
+                if response.error is not None:
+                    self._fast_local.disable(self, "worker_error")
             self._controls.discard(response.id)
             if response.id == self._poll_id:
                 self._poll_id = None
@@ -500,6 +562,10 @@ class DirectGuardManager(OffloadingManager):
                                 else valid_until
                             )
                             state.statuses[key] = (status, tier)
+                            if self._ready.out is not None:
+                                self._ready.refresh(
+                                    self, state, key, (status, tier), sent, valid_until
+                                )
                         state.known.add(key)
             if query is not None:
                 for key in keys:
@@ -530,6 +596,20 @@ class DirectGuardManager(OffloadingManager):
                         self._forget_unused(state, keys)
                 elif self._inventory_gate and tier == "LOCAL_G2":
                     self._local_ready.update(keys)
+                self._fast_local.update(self, event, sent)
+                if (
+                    self._sender is not None
+                    and self.config.enable_kv_cache_events
+                    and event["removed"]
+                ):
+                    self._events.append(
+                        OffloadingEvent(
+                            keys=list(keys),
+                            medium=Medium.CPU,
+                            removed=True,
+                            metadata_only=True,
+                        )
+                    )
                 if self.config.enable_kv_cache_events:
                     self._events.append(
                         OffloadingEvent(
@@ -540,6 +620,7 @@ class DirectGuardManager(OffloadingManager):
                             removal_expected=True,
                         )
                     )
+            self._early.receive(self, response, sent)
             if self._telemetry:
                 add_rows(self._stats, response.stats)
             if response.error is not None:
@@ -582,11 +663,14 @@ class DirectGuardManager(OffloadingManager):
                             "KVCR_HINT_SCOPE %s",
                             msgspec.json.encode(state.hint_scope.proof).decode(),
                         )
+                if state.ready_eligible:
+                    self._ready.dispatch(self, state)
                 if state.hint_pending:
                     self._controls.add(
                         self._client.request("hint", request_id, hint=state.hint)
                     )
                     state.hint_pending = False
+                    state.ready_sent = True
                 if state.queued:
                     keys = tuple(islice(state.queued, self._query_batch_keys))
                     expires_at = self._clock() + self._status_ttl
@@ -651,6 +735,11 @@ class DirectGuardManager(OffloadingManager):
         if not self._closed:
             self._closed = True
             self._client.close()
+            if self._sender is not None:
+                self._sender.close()
+            self._fast_local.close()
+            self._ready.close()
+            self._early.close()
             self._requests.clear()
             self._queries.clear()
             self._controls.clear()

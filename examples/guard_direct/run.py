@@ -16,6 +16,8 @@ import time
 from decimal import Decimal
 from pathlib import Path
 
+from gd35 import place
+
 HERE = Path(__file__).resolve().parent
 DIRECT_SHA = "239b61aae8ab62114a8543891c769ca6f0d664e0"
 GIB = 2**30
@@ -120,6 +122,8 @@ def start_guard(root, env, sock, digest, budget, plans):
         "--compatibility-digest",
         digest,
     ]
+    if place.enabled(env):
+        return place.start(command, env, sock, budget, terminate)
     numa = ["numactl", "--interleave=all"]
     if shutil.which(numa[0]) and subprocess.run([*numa, "true"]).returncode == 0:
         command = numa + command
@@ -208,8 +212,24 @@ def main():
         digest = hashlib.sha256(
             json.dumps([sources, DIRECT_SHA, command]).encode()
         ).hexdigest()
+        paired = not smoke and "D35_N196" in os.environ
+        if paired:
+            if os.environ.get("D35_ROLE") != "agg":
+                raise ValueError("Independent TP4 hints require aggregate workers")
+            from gd35.distributed import compatibility
+
+            digest = compatibility(command, os.environ)
         budget = (1 if smoke else 100) * GIB
         config = config_for(sock, digest, budget)
+        if paired:
+            from gd35.distributed import configure, event_command
+
+            config = configure(config, os.environ)
+            command, events = event_command(command, os.environ)
+            print("DIRECT_EVENTS", json.dumps(events), flush=True)
+            os.environ.update(
+                VLLM_KV_CACHE_LAYOUT="BLHNC", VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES="1"
+            )
         print("DIRECT_CONFIG", json.dumps(config), flush=True)
         command += ["--kv-transfer-config", json.dumps(config)]
         env = os.environ.copy()
@@ -240,6 +260,9 @@ def main():
             UCX_REG_NONBLOCK_FALLBACK="n",
         )
         if smoke:
+            for key in list(env):
+                if key.startswith("D35_"):
+                    del env[key]
             env["DIRECT_SMOKE"] = "1"
         else:
             env.pop("DIRECT_SMOKE", None)
@@ -257,15 +280,17 @@ def main():
                 if guard is not None:
                     if guard.poll() is not None:
                         raise RuntimeError(f"Guard exited with {guard.returncode}")
-                    if sock.is_socket() and not (root / "guard-ready").exists():
+                    if not (root / "guard-ready").exists() and place.ready(guard, sock):
                         (root / "guard-ready").touch()
                 if time.monotonic() > deadline and (smoke or guard is None):
                     raise TimeoutError("Timed out waiting for TP4 Guard")
                 time.sleep(0.1 if guard is None else 0.25)
             return 0
         finally:
-            terminate(worker)
-            terminate(guard)
+            try:
+                terminate(worker)
+            finally:
+                place.stop(guard, terminate)
 
 
 if __name__ == "__main__":

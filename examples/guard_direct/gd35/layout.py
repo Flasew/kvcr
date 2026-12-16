@@ -57,6 +57,9 @@ class PackedLayout:
                     label=f"p{i}",
                 )
             )
+        from .distributed import label_regions
+
+        label_regions(config, self.regions)
         self.labels = tuple(r["label"] for r in self.regions)
         self.pool_layouts = [(r["label"], r["size"]) for r in self.regions]
         self.page_bytes = sum(r["size"] for r in self.regions)
@@ -71,6 +74,9 @@ class PackedLayout:
         # The supervisor starts the service only after all four geometries agree.
         rank = config.parallel.rank
         root = Path(os.environ["DIRECT_RUN_DIR"])
+        from .place import attest
+
+        attest(root, rank, self.device_index)
         path = root / f"regions-{rank}.json"
         temporary = path.with_suffix(f".{os.getpid()}.tmp")
         temporary.write_text(json.dumps(self.pool_layouts))

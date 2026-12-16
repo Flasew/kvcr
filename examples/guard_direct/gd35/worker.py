@@ -24,6 +24,7 @@ import msgspec
 import zmq
 from vllm.v1.kv_offload.base import OffloadingWorker, get_offload_block_hash
 
+from .distributed import rank_hint
 from .hazards import GPUHazards
 from .hint_scope import external_hash
 from .jobs import DirectResult, IOJob
@@ -169,6 +170,20 @@ class DirectIOActor(threading.Thread):
         from kvcr import KVCR, KVCRBindings
         from kvcr.runtime import control_channels
 
+        if "d35_family" in self.config.extra_config:
+            import logging
+
+            import kvcr
+
+            file = Path(os.environ["D35_RECEIPTS"]) / f"hints-{rank}.log"
+            logger = logging.getLogger("kvcr.hints.dispatcher")
+            logger.setLevel(logging.DEBUG)
+            audit = logging.FileHandler(file)
+            audit.setFormatter(logging.Formatter("%(created)f %(message)s"))
+            logger.addHandler(audit)
+            logger.propagate = False
+            logger.info("Native KVCR %s", kvcr.__file__)
+
         control_channels._TIMEOUT_SECONDS = 1200
         from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
             OffloadingConnectorStats,
@@ -193,6 +208,9 @@ class DirectIOActor(threading.Thread):
                 dict(keys=list(event.keys), removed=event.removed, tier=event.tier.name)
             )
 
+        from .place import endpoint
+
+        socket_path, slot = endpoint(extra["guard_socket_path"], rank)
         arguments = (
             KVCRConfig(
                 nixl_agent_name=self.agent,
@@ -218,8 +236,8 @@ class DirectIOActor(threading.Thread):
                 ),
             ),
             KVCRGuardConfig(
-                kvcr_service_socket_path=extra["guard_socket_path"],
-                guard_index=rank,
+                kvcr_service_socket_path=socket_path,
+                guard_index=slot,
                 compatibility_digest=extra["compatibility_digest"],
             ),
         )
@@ -245,6 +263,9 @@ class DirectIOActor(threading.Thread):
                 raise RuntimeError(
                     "Direct Guard transport/native initialization could not be attested"
                 )
+            from .local_batch import install
+
+            install(self, client)
         except BaseException:
             try:
                 client.close()
@@ -291,7 +312,8 @@ class DirectIOActor(threading.Thread):
                 "router_hint_block_size"
             ),
             metadata_endpoint=self.endpoint,
-            data_paths=["GPU->own Guard", "own Guard->GPU"],
+            data_paths=["GPU->own Guard", "own Guard->GPU"]
+            + (["peer Guard->GPU"] if "d35_family" in self.config.extra_config else []),
             visibility=self.visibility.proof(),
             adapter_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         )
@@ -301,6 +323,10 @@ class DirectIOActor(threading.Thread):
                 dict(
                     rank=rank,
                     pools=len(self.layout.regions),
+                    group_ids=proof["group_ids"],
+                    transfer_label=self.layout.labels[0],
+                    kv_group_tokens=proof["kv_group_tokens"],
+                    tokens_per_hash=proof["tokens_per_hash"],
                     page_bytes=self.layout.page_bytes,
                     guard_pool_bytes=proof["guard_pool_bytes"],
                     primary_host_data_bytes=0,
@@ -435,7 +461,9 @@ class DirectIOActor(threading.Thread):
                     continue
                 job.ready_ns = time.monotonic_ns()
                 if job.hint is not None:
-                    self._submit_hint(job.hint, job.request_id)
+                    self._submit_hint(
+                        rank_hint(job.hint, self.config.parallel.rank), job.request_id
+                    )
             keys = job.unsent[: self.chunk_limit]
             refs = {
                 key: [

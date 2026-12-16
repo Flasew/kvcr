@@ -33,7 +33,7 @@ Verify that the four local devices match the mapping below with
 Full serving needs 400 GiB plus space for journals and framework overhead.
 Replicated MLA data occupies four copies, giving about 100 GiB of distinct KV.
 This example assumes TP4, 64-token blocks, one KV cache group and local
-Guard ownership. It does not implement cross-host routing.
+Guard ownership. See [the aggregate profile](AGGREGATE.md) for an opt-in two-host setup.
 
 From the repository root, verify byte equality on each GPU first.
 
