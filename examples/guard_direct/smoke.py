@@ -57,6 +57,9 @@ def exercise(rank, barrier, transfer, after_store=None):
     if (single or bench) and len(sizes) != 1:
         raise ValueError("Use VLLM_KV_CACHE_LAYOUT=BLHNC for packed MLA")
     count = 8 if single else 2
+    if single and not bench and int(os.getenv("D35_DMA_WINDOW_PAGES", "0")):
+        # Exercise both event slots, event reuse and a short final DMA batch.
+        count = 2 * int(os.environ["D35_DMA_WINDOW_PAGES"]) + 5
     if bench:
         count = int(os.environ.get("DIRECT_BENCH_BLOCKS", "1562"))
         if not 512 <= count <= (8986 if single else 2452):

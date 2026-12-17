@@ -82,6 +82,14 @@ class DirectGuardManager(OffloadingManager):
         self.config = config
         extra = config.extra_config
         validate_hint_block_size(config)
+        self._query_ahead = os.getenv("D35_QUERY_AHEAD") == "1"
+        self._arrival_hint = os.getenv("D35_ARRIVAL_HINT") == "1"
+        if self._arrival_hint and (
+            self._query_ahead or os.getenv("D35_PUBLISHED_LOOKUP") != "1"
+        ):
+            raise ValueError(
+                "D35_ARRIVAL_HINT needs D35_PUBLISHED_LOOKUP without D35_QUERY_AHEAD"
+            )
         ttl_ms = extra.get("metadata_status_ttl_ms", 5000)
         if type(ttl_ms) is not int or not 1 <= ttl_ms <= 5000:
             raise ValueError("metadata_status_ttl_ms must be an integer in [1, 5000]")
@@ -167,7 +175,6 @@ class DirectGuardManager(OffloadingManager):
 
         self._ready = PublishedLocal(self)
         self._sender = Sender() if "d35_family" in extra else None
-        self._query_ahead = os.getenv("D35_QUERY_AHEAD") == "1"
         if self._query_ahead and not (
             self._early.probe_all
             and self._sender is not None
@@ -351,7 +358,7 @@ class DirectGuardManager(OffloadingManager):
             state.hint_scope.observe(key, req_context.get_offload_key_position(key))
         if state.early is not None and self._early.book(self, state, key, req_context):
             return LookupResult.HIT
-        if self._fast_local.enabled and self._fast_local.book(self, state, key):
+        if self._fast_local.active and self._fast_local.book(self, state, key):
             return LookupResult.HIT
         if state.ready_eligible:
             decision = self._ready.decide(self, state, key)
@@ -437,10 +444,15 @@ class DirectGuardManager(OffloadingManager):
         self._ensure_hint(state, req_context)
         if new:
             self._early.admit(self, state, req_context)
-            if self._query_ahead and state.hint_pending:
-                from .query_ahead import admission_keys
+            if (self._query_ahead or self._arrival_hint) and state.hint_pending:
+                if self._arrival_hint:
+                    from .arrival_hint import advertised_keys
 
-                keys = admission_keys(self, state, req_context)
+                    keys = advertised_keys(self, state, req_context)
+                else:
+                    from .query_ahead import admission_keys
+
+                    keys = admission_keys(self, state, req_context)
                 if keys:
                     scope = state.hint_scope
                     for key in keys:
@@ -448,6 +460,8 @@ class DirectGuardManager(OffloadingManager):
                     hint, _, _, _ = scope.flush()
                     if hint != state.hint:
                         raise ValueError("early TP4 query changed the fetch envelope")
+                    if self._arrival_hint and not all(scope.allows(k) for k in keys):
+                        raise ValueError("unbound TP4 arrival key")
                     logger.info(
                         "KVCR_HINT_SCOPE %s", msgspec.json.encode(scope.proof).decode()
                     )
@@ -593,7 +607,7 @@ class DirectGuardManager(OffloadingManager):
     def _drain(self):
         for response in self._client.drain():
             sent = None
-            if self._fast_local.enabled:
+            if self._fast_local.active:
                 sent = self._client._fast_sent.pop(response.id, None)
                 if response.error is not None:
                     self._fast_local.disable(self, "worker_error")
@@ -617,6 +631,7 @@ class DirectGuardManager(OffloadingManager):
                     )
                 observations = response.observations or [None] * len(keys)
                 current_keys = set(keys)
+                retry = []
                 for key, pair, proof in zip(
                     keys, response.statuses, observations, strict=True
                 ):
@@ -666,7 +681,17 @@ class DirectGuardManager(OffloadingManager):
                         # A speculative miss on an authorized hash may race
                         # prefetch or an expiring remote proof. Retry on demand.
                         # Only an unhinted suffix may cache a bounded negative.
-                        if ahead and status == "MISS" and state.hint_scope.allows(key):
+                        if (
+                            ahead
+                            and status == "MISS"
+                            and (self._arrival_hint or state.hint_scope.allows(key))
+                        ):
+                            continue
+                        if self._arrival_hint and ahead and status == "FETCHING":
+                            # Retain no transient observation. A newly published
+                            # local copy must be eligible on the next demand walk.
+                            if ahead == 1:
+                                retry.append(key)
                             continue
                         if ahead == 1 and status == "FETCHING":
                             # A cold remote query starts asynchronously. Try
@@ -683,12 +708,18 @@ class DirectGuardManager(OffloadingManager):
                                 else valid_until
                             )
                             state.statuses[key] = (status, tier)
-                            if self._ready.out is not None:
+                            # An arrival observation is request-local. Only a
+                            # demand query may renew shared publication age.
+                            if self._ready.out is not None and not (
+                                self._arrival_hint and ahead
+                            ):
                                 self._ready.refresh(
                                     self, state, key, (status, tier), sent, valid_until
                                 )
                         state.known.add(key)
                 if ahead:
+                    if retry:
+                        self._retry_arrival(request_id, state, retry, response.events)
                     ready = sum(
                         state.statuses.get(k, (None,))[0] in ("HIT", "FETCHABLE")
                         for k in keys
@@ -700,7 +731,12 @@ class DirectGuardManager(OffloadingManager):
                         ready=ready,
                     )
                     print(
-                        "DIRECT_QUERY_AHEAD " + msgspec.json.encode(row).decode(),
+                        (
+                            "DIRECT_ARRIVAL_HINT "
+                            if self._arrival_hint
+                            else "DIRECT_QUERY_AHEAD "
+                        )
+                        + msgspec.json.encode(row).decode(),
                         flush=True,
                     )
             if query is not None:
@@ -767,6 +803,32 @@ class DirectGuardManager(OffloadingManager):
             if response.error is not None:
                 raise RuntimeError(f"direct worker metadata error: {response.error}")
 
+    def _retry_arrival(self, request_id, state, retry, events):
+        """One nonblocking check for a cold source, never mixed with demand."""
+        from .arrival_hint import unresolved
+        from .early_local import MAX_PENDING
+
+        if (
+            state.queued
+            or state.hint_pending
+            or any(e["removed"] for e in events)
+            or not self._fast_local.active
+            or len(self._queries) >= MAX_PENDING
+            or len(self._client.pending) >= self._client.max_pending // 2
+        ):
+            return
+        # This reply's events are applied below, before returning to vLLM.
+        # A publication only suppresses a probe, never authorizes a load.
+        changed = {k for event in events for k in event["keys"]}
+        keys = unresolved(
+            self,
+            (k for k in retry if k not in changed and state.hint_scope.allows(k)),
+        )
+        if keys:
+            state.queued.update(dict.fromkeys(keys))
+            self._send_pending(request_id, state, ahead=2)
+            self._client.flush()
+
     def _send_pending(self, request_id, state, *, ahead=0):
         if state.hint_pending:
             self._controls.add(
@@ -811,6 +873,10 @@ class DirectGuardManager(OffloadingManager):
             for request_id, state in self._requests.items():
                 if state.hint_scope is not None and not state.load_failed:
                     hint, changed, rendered, attest = state.hint_scope.flush()
+                    # Forgetting a transient reclaims its scope entry. Rebinding
+                    # that key need not register an identical envelope again.
+                    if self._arrival_hint and state.ready_sent and state.hint == hint:
+                        rendered = False
                     state.hint = hint
                     state.hint_pending |= rendered
                     for key in changed:

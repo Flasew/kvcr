@@ -15,7 +15,9 @@ class KVCRDirectGuardConnector(OffloadingConnector):
     """0.35 propagates failed_recving and per-job worker failures natively."""
 
     _overlap_meta = None
+    _reserved_meta = None
     _previous_exchange = None
+    _store_handoff_failed = False
 
     @classmethod
     def kv_cache_access(cls, kv_transfer_config):
@@ -41,8 +43,7 @@ class KVCRDirectGuardConnector(OffloadingConnector):
             self.connector_scheduler.manager.mark_load_failure(request_id)
         super().update_connector_output(connector_output)
 
-    def _mark_overlap(self, output, meta):
-        """Certify reserved pages before dispatch to the pinned MP workers."""
+    def _require_single_agg(self, option):
         extra = self._kv_transfer_config.kv_connector_extra_config
         # The single-copy spec already enforces one local TP4 group, DP/PP=1.
         if not (
@@ -52,7 +53,11 @@ class KVCRDirectGuardConnector(OffloadingConnector):
             and self._vllm_config.speculative_config is None
             and self._vllm_config.cache_config.cache_dtype == "fp8_ds_mla"
         ):
-            raise ValueError("D35_OVERLAP requires single-copy GLM-5.3 aggregate TP4")
+            raise ValueError(f"{option} requires single-copy GLM-5.3 aggregate TP4")
+
+    def _mark_overlap(self, output, meta):
+        """Certify reserved pages before dispatch to the pinned MP workers."""
+        self._require_single_agg("D35_OVERLAP")
         jobs = meta.load_jobs
         if (
             not jobs
@@ -86,12 +91,32 @@ class KVCRDirectGuardConnector(OffloadingConnector):
         # sync, mixed and no-forward steps on the unmodified submission path.
         meta._gd35_async = tuple(jobs)
         if os.environ.get("D35_READERS") == "1":
-            # Decide once on the scheduler for all ranks. Mixed and hinted
-            # batches must keep their native peer delivery semantics.
-            meta._gd35_readers = all(j.src_spec.hint is None for j in jobs.values())
+            # Select one exchange protocol for the entire batch on all ranks.
+            # Only copy-only hints can populate a claimed local host slot.
+            # Its GPU destination still requires a certificate or an event.
+            local = all(j.src_spec.hint is None for j in jobs.values())
+            peer = (
+                not local
+                and os.getenv("D35_PEER_READERS") == "1"
+                and os.getenv("D35_N196") == "prefetch"
+                and not any(
+                    os.getenv(k) for k in ("D35_MOVES", "D35_RETENTION", "D35_ACTIONS")
+                )
+            )
+            meta._gd35_readers = local or peer
+            meta._gd35_peer_readers = peer
+            # In a multi-token step a post-graph callback can be tens of
+            # milliseconds away. The reservation certificate still applies
+            # to the original, pre-forward path. Decide once for all ranks.
+            if os.getenv("D35_PREFILL_OVERLAP") == "1":
+                meta._gd35_prefill_overlap = any(
+                    n > 1 for n in output.num_scheduled_tokens.values()
+                )
 
     def handle_preemptions(self, kv_connector_metadata):
-        if self._overlap_meta is not None:
+        if self._store_handoff_failed:
+            raise RuntimeError("Cannot resume a failed Guard store handoff")
+        if self._overlap_meta is not None or self._reserved_meta is not None:
             raise RuntimeError("Previous Guard forward has not released its loads")
         if self._previous_exchange is not None:
             # The V2 runner calls this before the next model collective,
@@ -105,6 +130,42 @@ class KVCRDirectGuardConnector(OffloadingConnector):
         ids = getattr(meta, "_gd35_async", None)
         if ids is None:
             return
+        # In the V2 runner the scheduler's reservation survives graph
+        # dispatch. Keep the store flush above, then launch certified reads
+        # at a model callback without appending an event to the model stream.
+        phase = os.getenv("D35_SUBMIT_AFTER")
+        if phase and getattr(meta, "_gd35_reader_seq", None) is not None:
+            if (
+                phase not in ("graph", "sample")
+                or os.getenv("D35_EARLY_READERS") != "1"
+                or not getattr(meta, "_gd35_readers", False)
+                or ids != tuple(meta.load_jobs)
+                or any(j.sync for j in meta.load_jobs.values())
+            ):
+                raise RuntimeError("Invalid reserved Guard load batch")
+            if getattr(meta, "_gd35_prefill_overlap", False):
+                self._dispatch_overlap(meta)
+                return
+            self._reserved_meta = meta
+            return
+        self._dispatch_overlap(meta)
+
+    def finish_forward(self):
+        super().finish_forward()
+        if self._reserved_meta is not None and os.getenv("D35_SUBMIT_AFTER") == "graph":
+            self._dispatch_reserved("graph")
+
+    def _dispatch_reserved(self, phase):
+        meta = self._reserved_meta
+        if meta is not self._connector_metadata or self._overlap_meta is not None:
+            raise RuntimeError("Mismatched reserved Guard metadata")
+        # Never re-submit a partially issued batch after an error.
+        self._reserved_meta = None
+        meta._gd35_submit_phase = phase
+        self._dispatch_overlap(meta)
+
+    def _dispatch_overlap(self, meta):
+        ids = meta._gd35_async
         bridge = self.connector_worker
         worker = bridge.worker
         if (
@@ -130,9 +191,62 @@ class KVCRDirectGuardConnector(OffloadingConnector):
             worker.reader_meta = None
         self._overlap_meta = meta
 
+    def wait_for_save(self):
+        """Submit this step's deferred stores after sampling on the V2 runner."""
+        if self._store_handoff_failed:
+            raise RuntimeError("Cannot resume a failed Guard store handoff")
+        meta = self._connector_metadata
+        if (
+            os.getenv("D35_STORE_HANDOFF") != "1"
+            or not meta.store_jobs
+            or self._previous_exchange is not None
+        ):
+            # The next-step NCCL fence, if present, still precedes all stores.
+            return super().wait_for_save()
+        self._require_single_agg("D35_STORE_HANDOFF")
+        bridge = self.connector_worker
+        worker = bridge.worker
+        if (
+            not worker.actor.single
+            or not bridge._is_store_writer
+            or bridge._unsubmitted_store_jobs
+            or worker.store_ready is not None
+            or worker.forward_gate is not None
+            or self._overlap_meta is not None
+            or getattr(meta, "_gd35_stores_submitted", False)
+        ):
+            raise RuntimeError("Invalid Guard store handoff")
+
+        import torch
+
+        # vLLM already popped stores requiring an immediate flush in pre_forward.
+        # Use its normal queue and submit loop for the rest. Empty metadata
+        # prevents a second flush or load submission. Future reuse still calls
+        # worker.wait on the original job IDs, even for cancelled requests.
+        try:
+            super().wait_for_save()
+            event = torch.cuda.Event()
+            event.record(torch.cuda.current_stream(worker.layout.device_index))
+            worker.store_ready = event
+            super().handle_preemptions(
+                type(meta)(load_jobs={}, store_jobs={}, jobs_to_flush=None)
+            )
+            meta._gd35_stores_submitted = True
+        except BaseException:
+            # A partial batch remains owned by the actor until quiescence.
+            # Never retry it or manufacture acknowledgements on teardown.
+            self._store_handoff_failed = True
+            bridge._unsubmitted_store_jobs.clear()
+            raise
+        finally:
+            worker.store_ready = None
+
     def start_load_kv(self, forward_context, **kwargs) -> None:
         meta = self._connector_metadata
         jobs = meta.load_jobs
+        if self._reserved_meta is not None:
+            # This is also the fallback for a runner with no graph callback.
+            self._dispatch_reserved("sample")
         if self._overlap_meta is not None:
             import torch
 

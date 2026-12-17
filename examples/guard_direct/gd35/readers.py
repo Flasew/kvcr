@@ -104,9 +104,33 @@ class SharedReaders:
         self.active = self.poisoned = self.closed = False
         self.jobs = self.pages = self.misses = 0
         self.striped = os.getenv("D35_STRIPED_H2D") == "1"
+        self.blocking = os.getenv("D35_READER_BLOCKING") == "1"
+        self.burst = int(os.getenv("D35_DMA_WINDOW_PAGES", "0"))
+        if self.burst not in (0, 8, 16, 32) or (
+            self.burst and (not self.blocking or os.getenv("D35_READER_TRITON") == "1")
+        ):
+            raise ValueError(
+                "Windowed H2D requires blocking DMA in 8, 16 or 32 page batches"
+            )
+        self.fences = None
+        self.completion = None
+        self.kernel = None
         try:
             self.peers = _connect(rank, self.connections)
             self._map(local)
+            if os.getenv("D35_READER_TRITON") == "1":
+                from .reader_triton import ReaderKernel
+
+                if self.gpu.addr % 8:
+                    raise ValueError("Unaligned TP4 gather destination")
+                self.kernel = ReaderKernel(
+                    self.cuda.rt,
+                    self.addresses.values(),
+                    self.size,
+                    self.gpu.count,
+                    int(os.getenv("D35_READER_SMS", "12")),
+                    self.cuda.streams["deliver"],
+                )
             self._barrier(b"pinned")
         except BaseException:
             self.close()
@@ -242,7 +266,23 @@ class SharedReaders:
         # actor releases its claims, after all readers have finished DMA.
         self.cuda.torch.cuda.set_device(self.device)
         self.pending = self.cuda.prepare("deliver", sources, destinations, self.size)
-        self.cuda.launch(self.pending)
+        if self.blocking:
+            # Let the host thread sleep during DMA. This executor has only
+            # one active batch, and a failed launch poisons it permanently.
+            # _Cuda.launch records this event anew after each batch.
+            if self.completion is None:
+                self.completion = self.cuda.torch.cuda.Event(blocking=True)
+            self.pending.event = self.completion
+        if self.burst and len(sources) > self.burst:
+            if self.fences is None:
+                self.fences = tuple(
+                    self.cuda.torch.cuda.Event(blocking=True) for _ in range(2)
+                )
+            _windowed(self.cuda, self.pending, self.burst, self.fences)
+        elif self.kernel is None:
+            self.cuda.launch(self.pending)
+        else:
+            self.kernel.submit(self.pending)
         self.pending.event.synchronize()
         self.pending = None
         self._barrier(b"done" + digest)
@@ -258,6 +298,9 @@ class SharedReaders:
                     stage=stage,
                     reader_rank=self.rank,
                     striped=self.striped,
+                    blocking=self.blocking,
+                    gather_programs=self.kernel.programs if self.kernel else 0,
+                    dma_window_pages=self.burst,
                     jobs=self.jobs,
                     misses=self.misses,
                     pages=self.pages,
@@ -281,3 +324,24 @@ class SharedReaders:
             self.attachments.pop().close()
         self.closed = True
         self._report("stop")
+
+
+def _windowed(cuda, pending, pages, fences):
+    """Let small model inputs share the H2D copy engine.
+
+    At most two restore batches are queued. Wait on the oldest batch before
+    reusing its event. All descriptors stay alive until the normal final event
+    and the full TP acknowledgement, also on partial launch failure.
+    """
+    if pending.direction != "deliver" or len(fences) != 2 or pages not in (8, 16, 32):
+        raise ValueError("Invalid TP4 restore window")
+    stream = pending.stream
+    parts = [x.split(pages) for x in pending.descriptors]
+    with cuda.torch.cuda.device(cuda.device), cuda.torch.cuda.stream(stream):
+        for j, part in enumerate(zip(*parts, strict=True)):
+            fence = fences[j % 2]
+            if j >= 2:
+                fence.synchronize()
+            cuda.copy(*part, is_src_access_order_any=False)
+            fence.record(stream)
+        pending.event.record(stream)

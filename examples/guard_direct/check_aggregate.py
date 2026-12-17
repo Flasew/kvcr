@@ -317,7 +317,7 @@ class StoreBudgetTests(LocalFixture):
             self.assertRaises(ValueError, self.manager)
 
 
-class ProbeTests(LocalFixture):
+class ProbeFixture(LocalFixture):
     def setUp(self):
         super().setUp()
         os.environ.update(D35_FAST="0", D35_PROBE="1")
@@ -379,6 +379,8 @@ class ProbeTests(LocalFixture):
                 )
             )
 
+
+class ProbeTests(ProbeFixture):
     def test_collect_before_demand(self):
         m, ctx = self.m, self.ctx
         m.on_new_request(ctx)

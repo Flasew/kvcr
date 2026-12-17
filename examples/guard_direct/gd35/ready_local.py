@@ -9,9 +9,9 @@ from pathlib import Path
 class PublishedLocal:
     def __init__(self, m):
         self.out = None
-        if os.getenv("D35_READY") != "1":
+        if os.getenv("D35_READY") != "1" and not m._fast_local.published:
             return
-        if not m._fast_local.enabled or m._status_ttl > 5.0:
+        if not m._fast_local.active or m._status_ttl > 5.0:
             raise ValueError("D35_READY requires the pinned Fast deployment")
         from .fast_local import MAX_LOCAL_BLOCKS
 
@@ -29,7 +29,7 @@ class PublishedLocal:
     def track(self, m, seen, keys):
         # Conservative history, including writes which are NOT yet published.
         # Never infer absence for any key previously offered to either path.
-        if m._fast_local.enabled:
+        if m._fast_local.active:
             seen.update(keys)
             if len(seen) > self.limit:
                 m._fast_local.disable(m, "ready_history_bound")
@@ -37,7 +37,7 @@ class PublishedLocal:
     def register(self, m, s):
         from .distributed import rank_hint
 
-        if not m._fast_local.enabled:
+        if not m._fast_local.active:
             return
         scope = s.hint_scope
         if scope is None or scope.spans != {0: 64} or scope.block_size != 64:
@@ -54,7 +54,7 @@ class PublishedLocal:
         """Return True (published), False (outside scope) or None (ordinary query)."""
         if not (
             s.ready_eligible
-            and m._fast_local.enabled
+            and m._fast_local.active
             and not s.load_failed
             and key not in s.known
             and key not in s.statuses
@@ -110,7 +110,8 @@ class PublishedLocal:
 
     @staticmethod
     def dispatch(m, s):
-        if not s.ready_eligible or s.ready_sent:
+        # In the pressured profile always send the original fetch envelope.
+        if m._fast_local.published or not s.ready_eligible or s.ready_sent:
             return
         # No peer request needs registering until the first actual query.
         # A full metadata window keeps hint_pending set for the usual retry.
@@ -143,7 +144,7 @@ class PublishedLocal:
         # No refresh on a cached read or speculative Early result.
         inv = m._fast_local
         if (
-            inv.enabled
+            inv.active
             and sent is not None
             and pair == ("HIT", "LOCAL_G2")
             and key in m._local_ready

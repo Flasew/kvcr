@@ -84,5 +84,10 @@ class KVCRDirectGuardSpec(OffloadingSpec):
         if self._worker is None:
             from .worker import DirectGuardWorker
 
-            self._worker = DirectGuardWorker(self.config, kv_caches)
+            cls = DirectGuardWorker
+            if os.getenv("D35_SHORT_GIL") == "1":
+                from .worker_interval import ShortIntervalWorker
+
+                cls = ShortIntervalWorker
+            self._worker = cls(self.config, kv_caches)
         return self._worker

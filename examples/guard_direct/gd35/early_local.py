@@ -136,7 +136,11 @@ class EarlyLocal:
             or len(q.pending) >= q.max_pending // 2
         ):
             return
-        positions = admission_keys(m, ctx, probe_all=self.probe_all)
+        # The pressured profile probes only old observations while enabled.
+        # After a withdrawal or failure resume the ordinary all-key probe.
+        positions = admission_keys(
+            m, ctx, probe_all=self.probe_all and not m._fast_local.active
+        )
         if not 0 < len(positions) <= min(m._max_keys, m._query_batch_keys):
             return
         # Age probes from before the first rank could observe a local HIT.

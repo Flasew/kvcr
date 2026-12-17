@@ -78,10 +78,10 @@ class IOJob:
             self.kind != "load"
             or self.owner_slots is None
             or not self.full_mapping
-            or self.hint is not None
+            or (self.hint is not None and not self.request_id)
             or self.forward_gate is not None
         ):
-            raise ValueError("Early claims require a shared local reader")
+            raise ValueError("Early claims require a shared reader")
         if (self.ready_event is None) != (self.reader_seq is not None) or (
             self.reader_seq is not None and not self.early_claims
         ):

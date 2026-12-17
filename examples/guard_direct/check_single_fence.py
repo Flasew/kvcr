@@ -286,6 +286,32 @@ class FenceTest(unittest.TestCase):
         self.assertIsNone(c._overlap_meta)
         self.assertEqual(self.trace, [2, *self.loads])
 
+    @patch.dict(os.environ, D35_READERS="1", D35_PEER_READERS="1", D35_N196="prefetch")
+    def test_mixed_peer_batch_requires_copy_mode_and_forwards_proof(self):
+        m = self.metadata()
+        for job in m.load_jobs.values():
+            job.src_spec.hint = None
+        m.load_jobs[7].src_spec.hint = {"peer": True}
+        with patch.dict(os.environ, D35_MOVES="1"):
+            self.assertFalse(self.dispatch(m)._gd35_readers)
+        with patch.dict(os.environ, D35_N196="fetch"):
+            self.assertFalse(self.dispatch(m)._gd35_readers)
+        with patch.dict(os.environ, D35_EARLY_READERS="1"):
+            m = self.dispatch(m)
+            self.assertTrue(m._gd35_readers and m._gd35_peer_readers)
+            original = self.bridge.start_kv_transfers
+
+            def check(meta):
+                self.assertTrue(self.worker.use_readers)
+                self.assertIs(self.worker.reader_meta, meta)
+                return original(meta)
+
+            with patch.object(self.bridge, "start_kv_transfers", check):
+                self.connector.handle_preemptions(m)
+            self.connector._connector_metadata = m
+            self.connector.start_load_kv(None)
+            self.assertIsNone(self.worker.forward_gate)
+
     def test_overlap_requires_safe_pages_and_geometry(self):
         m = self.metadata()
         with self.assertRaisesRegex(RuntimeError, "aliases"):
@@ -336,7 +362,7 @@ class FenceTest(unittest.TestCase):
 
 
 class ExchangeTest(unittest.TestCase):
-    def shared_pending(self):
+    def shared_pending(self, peer=False):
         cfg = NS(parallel=NS(rank=0), extra_config={"direct_mla_single": True})
         actor = stub.worker.DirectIOActor(cfg, NS(labels=["kv"]), visibility=Mock())
         actor.readers = Mock()
@@ -361,8 +387,20 @@ class ExchangeTest(unittest.TestCase):
             )
         )
         actor._ingest()
-        actor._launch()
-        actor.client.fetch.assert_called_once_with([key], expected_layout=["kv"])
+        if peer:
+            actor.jobs[7].hint = {"peer": True}
+            log = []
+            actor._submit_hint = lambda h, rid: log.append(("bind", h, rid))
+            actor.client.fetch.side_effect = lambda *a, **kw: log.append("claim") or 10
+            with patch.object(stub.worker, "rank_hint", return_value="rank0"):
+                actor._launch()
+            self.assertEqual(log, [("bind", "rank0", "rid"), "claim"])
+            actor.client.fetch.assert_called_once_with(
+                [key], request_id="rid", expected_layout=["kv"]
+            )
+        else:
+            actor._launch()
+            actor.client.fetch.assert_called_once_with([key], expected_layout=["kv"])
         actor.client.deliver.assert_not_called()
         ref = NS(label="kv", element_index=0, end_point_name=actor.agent)
         result = NS(success=True, descriptors=[ref], release_handle=0)
@@ -375,6 +413,14 @@ class ExchangeTest(unittest.TestCase):
         actor.client.release.assert_not_called()
         self.assertTrue(actor.completed.empty())
         return actor, done
+
+    def test_peer_fetch_holds_claim_until_every_reader_finishes(self):
+        actor, done = self.shared_pending(peer=True)
+        done.set_result(True)
+        with patch("builtins.print"):
+            actor._poll()
+        actor.client.release.assert_called_once_with([0])
+        self.assertTrue(actor.completed.get_nowait().success)
 
     def test_release_only_after_all_readers(self):
         for success in (True, False):

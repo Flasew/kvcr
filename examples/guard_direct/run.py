@@ -279,6 +279,11 @@ def main():
                 # inherit router endpoints, policy flags or a real pool size.
                 allow = {
                     "D35_READERS",
+                    "D35_READER_TRITON",
+                    "D35_READER_SMS",
+                    "D35_READER_BLOCKING",
+                    "D35_READER_DRAIN",
+                    "D35_DMA_WINDOW_PAGES",
                     "D35_EARLY_READERS",
                     "D35_STRIPED_H2D",
                     "D35_TP_BATCH",

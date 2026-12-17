@@ -141,6 +141,34 @@ class Worker(unittest.TestCase):
         self.actor._poll()
         self.actor.executor.submit.assert_called_once()
 
+    @patch.dict(os.environ, D35_PEER_READERS="1", D35_N196="prefetch")
+    def test_peer_claim_binds_once_then_waits_for_gpu_reservation(self):
+        self.spec.hint = {"peer": True}
+        with self.assertRaisesRegex(RuntimeError, "Invalid shared reader"):
+            self.worker.submit_load(7, self.spec, None)
+        self.worker.reader_meta._gd35_peer_readers = True
+        a = self.actor
+        a._submit_hint = Mock()
+        self.worker.submit_load(7, self.spec, None)
+        a._ingest()
+        with patch("gd35.worker.rank_hint", return_value="rank0"):
+            a._launch()
+            a._launch()
+        a._submit_hint.assert_called_once_with("rank0", "R")
+        a.client.fetch.assert_called_once_with(
+            [self.key], request_id="R", expected_layout=["kv"]
+        )
+        ref = NS(label="kv", element_index=9, end_point_name=a.agent)
+        result = NS(success=True, descriptors=[ref], release_handle=2)
+        a.client.poll_completed.return_value = [(10, {self.key: result})]
+        a._poll()
+        a.executor.submit.assert_not_called()
+        a.client.release.assert_not_called()
+        self.event.query.return_value = True
+        a.client.poll_completed.return_value = []
+        a._poll()
+        a.executor.submit.assert_called_once()
+
     def test_omit_event_only_with_proof_keep_hazards(self):
         self.worker.reader_meta._gd35_reader_seq = (3, 1)
         self.actor.hazards.active[3] = {10}

@@ -29,6 +29,7 @@ from .distributed import rank_hint
 from .fanout import Fanout
 from .hazards import GPUHazards
 from .hint_scope import external_hash
+from .idle_poll import IdlePoll
 from .jobs import DirectResult, ForwardGate, IOJob
 from .layout import PackedLayout
 from .ownership import owner, stripes
@@ -112,7 +113,23 @@ class DirectIOActor(threading.Thread):
         self.completed: queue.Queue[DirectResult] = queue.Queue()
         self.ready = threading.Event()
         self.stop_requested = threading.Event()
-        self.wakeup = threading.Event()
+        self.idle_poll = IdlePoll() if os.getenv("D35_IDLE_POLL") == "1" else None
+        self.wakeup = self.idle_poll or threading.Event()
+        self.store_waiter = None
+        self._store_waits = {}
+        if os.getenv("D35_STORE_WAKE") == "1":
+            if self.idle_poll is None:
+                raise ValueError("D35_STORE_WAKE requires D35_IDLE_POLL=1")
+            import torch
+
+            # Separate from the TP exchange executor. A slow forward must
+            # never hold up a restore whose source is already available.
+            self.store_waiter = ThreadPoolExecutor(
+                max_workers=1,
+                thread_name_prefix="store-ready",
+                initializer=torch.accelerator.set_device_index,
+                initargs=(layout.device_index,),
+            )
         self.error = None
         self.quiescent = False
         self.client: Any = None
@@ -140,6 +157,7 @@ class DirectIOActor(threading.Thread):
             config.extra_config.get("direct_keys_per_operation", 256)
         )
         self.stripe_limit = min(self.chunk_limit, 64)
+        self.reader_drain = os.getenv("D35_READER_DRAIN") == "1"
         if not 1 <= self.chunk_limit <= 4096:
             raise ValueError("Invalid direct keys-per-operation bound")
 
@@ -479,6 +497,26 @@ class DirectIOActor(threading.Thread):
                 if job.owner_slots is None:
                     job.stripes.extend(stripes(job.full_mapping, self.stripe_limit))
 
+    def _store_ready(self, job):
+        wait = self._store_waits.get(job.job_id)
+        if wait is not None:
+            if not wait.done():
+                return False
+            # A completion callback is only a wakeup. Keep CUDA errors fatal
+            # and require a positive query on the owning actor before deposit.
+            wait.result()
+            if not job.ready_event.query():
+                raise RuntimeError("Store CUDA event incomplete after synchronize")
+            del self._store_waits[job.job_id]
+            return True
+        if job.ready_event.query():
+            return True
+        wait = self.store_waiter.submit(job.ready_event.synchronize)
+        self._store_waits[job.job_id] = wait
+        job._store_waited = True
+        wait.add_done_callback(lambda _: self.wakeup.set())
+        return False
+
     def _launch(self):
         from kvcr.types import MemoryRef
 
@@ -486,6 +524,7 @@ class DirectIOActor(threading.Thread):
         # Within a kind the OrderedDict rotation is round-robin across jobs.
         loads = deque(j for j in self.jobs.values() if j.kind == "load" and j.unsent)
         stores = deque(j for j in self.jobs.values() if j.kind == "store" and j.unsent)
+        drain = False
         while (loads or stores) and len(self.operation_jobs) < 16:
             if stores and (self._load_streak >= 4 or not loads):
                 job = stores.popleft()
@@ -496,22 +535,37 @@ class DirectIOActor(threading.Thread):
             # A local fetch claims a host slot without touching the GPU.
             # Uncertified readers still wait at _advance_exchanges before DMA.
             if job.ready_ns is None and not job.early_claims:
-                if not job.ready_event.query():
+                if self.store_waiter is not None and job.kind == "store":
+                    if not self._store_ready(job):
+                        continue
+                elif not job.ready_event.query():
                     continue
                 job.ready_ns = time.monotonic_ns()
-                if job.hint is not None:
-                    self._submit_hint(
-                        rank_hint(job.hint, self.config.parallel.rank), job.request_id
-                    )
-            limit = (
-                self.stripe_limit if job.full_mapping is not None else self.chunk_limit
-            )
+            # Bind once before the first host claim. A prefetched peer
+            # page goes to the local host pool, never a model destination.
+            if job.first_api_ns is None and job.hint is not None:
+                self._submit_hint(
+                    rank_hint(job.hint, self.config.parallel.rank), job.request_id
+                )
+            # Shared readers exchange a complete job, so their claims do
+            # not need to follow the NCCL stripe boundaries.
+            limit = self.chunk_limit
+            if job.owner_slots is not None and self.reader_drain:
+                drain = True
+            elif job.full_mapping is not None:
+                limit = self.stripe_limit
             keys = job.unsent[:limit]
             if job.owner_slots is not None:
-                # No request or peer hint. Fetch claims only ready local slots.
-                handle = self.client.fetch(
-                    keys, expected_layout=list(self.layout.labels)
-                )
+                # A copy-only hint was bound by _submit_hint above. The public
+                # fetch path checks local residency first, then the registered
+                # peer source. Both yield the same retained local slot.
+                layout = list(self.layout.labels)
+                if job.hint is None:
+                    handle = self.client.fetch(keys, expected_layout=layout)
+                else:
+                    handle = self.client.fetch(
+                        keys, request_id=job.request_id, expected_layout=layout
+                    )
             else:
                 refs = {
                     key: [
@@ -533,6 +587,10 @@ class DirectIOActor(threading.Thread):
             del job.unsent[: len(keys)]
             self.operation_jobs[handle] = job
             self.jobs.move_to_end(job.job_id)
+        if drain:
+            # Local fetch may already have queued its claims. Drain once
+            # before sleeping. Pending peer fetches keep the normal cadence.
+            self._poll()
 
     def _advance_exchanges(self):
         # Native completions may arrive out of order. One executor per rank
@@ -630,9 +688,19 @@ class DirectIOActor(threading.Thread):
                 if gate is not None
                 else {}
             )
+            if getattr(job, "_store_handoff", False):
+                timings.update(store_handoff=True)
+            if self.store_waiter is not None and job.kind == "store":
+                timings.update(
+                    store_wake=True, store_waited=getattr(job, "_store_waited", False)
+                )
             if job.owner_slots is not None:
+                if job.hint is not None:
+                    timings.update(peer_reader=True)
                 if job.early_claims:
                     timings.update(early_claims=True, reader_seq=job.reader_seq)
+                if hasattr(job, "_submit_phase"):
+                    timings.update(submit_phase=job._submit_phase)
                 timings.update(
                     shared_claims=len(job.owner_slots),
                     shared_h2d_bytes=0
@@ -668,6 +736,23 @@ class DirectIOActor(threading.Thread):
                 j.request_id == job.request_id for j in self.jobs.values()
             ):
                 self.client.discard_hint(job.request_id)
+
+    def _wait(self):
+        if self.idle_poll is None:
+            self.wakeup.wait(0.0005 if self.jobs else 0.002)
+        elif (
+            self.operation_jobs
+            or self._replies
+            or len(self.jobs) != len(self._store_waits)
+        ):
+            # Keep progressing transfers and retry blocked sends even if
+            # the ROUTER is continuously readable.
+            self.wakeup.wait(0.0005)
+        elif self.incoming.empty() and (self.jobs or not self.stop_requested.is_set()):
+            # Idle, or every job is a store with an armed CUDA waiter.
+            # Even during shutdown, sleep between signals until stores drain.
+            self.idle_poll.wait_idle(self.client)
+        self.wakeup.clear()
 
     def run(self):
         context = socket = None
@@ -710,6 +795,20 @@ class DirectIOActor(threading.Thread):
             socket.bind(self.endpoint)
             if self.client_factory is None:
                 self._proof()
+            if self.idle_poll is not None:
+                self.idle_poll.open(socket)
+                print(
+                    "DIRECT_IDLE_POLL "
+                    + json.dumps(
+                        dict(
+                            rank=self.config.parallel.rank,
+                            active=True,
+                            max_idle_ms=self.idle_poll.max_idle_ms,
+                            store_wake=self.store_waiter is not None,
+                        )
+                    ),
+                    flush=True,
+                )
             self.ready.set()
             while not (
                 self.stop_requested.is_set() and self.incoming.empty() and not self.jobs
@@ -719,13 +818,16 @@ class DirectIOActor(threading.Thread):
                 self._poll()
                 self._launch()
                 self._stats()
-                self.wakeup.wait(0.0005 if self.jobs else 0.002)
-                self.wakeup.clear()
+                self._wait()
             self._stats(force=True)
         except BaseException:
             self.error = traceback.format_exc()
             self.ready.set()
         finally:
+            if self.store_waiter is not None:
+                self.store_waiter.shutdown(wait=True, cancel_futures=True)
+            if self.idle_poll is not None:
+                self.idle_poll.close()
             if self.executor is not None:
                 self.executor.shutdown(wait=True, cancel_futures=True)
             if self.client is not None:
@@ -753,6 +855,7 @@ class DirectIOActor(threading.Thread):
 
 class DirectGuardWorker(OffloadingWorker):
     forward_gate: ForwardGate | None = None
+    store_ready = None
     use_readers = False
     reader_meta = None
 
@@ -794,12 +897,36 @@ class DirectGuardWorker(OffloadingWorker):
             full_mapping is None
             or self.forward_gate is not None
             or self.actor.readers is None
-            or getattr(spec, "hint", None) is not None
+            or (
+                getattr(spec, "hint", None) is not None
+                and (
+                    os.getenv("D35_PEER_READERS") != "1"
+                    or os.getenv("D35_N196") != "prefetch"
+                    or not spec.request_id
+                    or (
+                        self.reader_meta is not None
+                        and not getattr(self.reader_meta, "_gd35_peer_readers", False)
+                    )
+                )
+            )
         ):
             raise RuntimeError("Invalid shared reader restore")
         early = shared and self.reader_meta is not None
         seq = getattr(self.reader_meta, "_gd35_reader_seq", None) if early else None
-        if seq is not None:
+        handoff = kind == "store" and self.store_ready is not None
+        if kind == "store" and self.actor.store_waiter is not None:
+            # Publish only a recorded blocking event. The optional shared
+            # handoff event is nonblocking, so fence it on the model stream.
+            stream = torch.cuda.current_stream(self.layout.device_index)
+            if handoff:
+                self.store_ready.wait(stream)
+            ready = torch.cuda.Event(blocking=True)
+            ready.record(stream)
+        elif handoff:
+            # Every store in the step holds the same recorded event. A later
+            # step creates its own event, even while these jobs are pending.
+            ready = self.store_ready
+        elif seq is not None:
             ids = self.reader_meta.load_jobs[job_id].dst_spec.block_ids.tolist()
             if not 0 < seq[1] < seq[0] or ids != list(full_mapping.values()):
                 raise RuntimeError("Early restore differs from certified GPU pages")
@@ -821,6 +948,10 @@ class DirectGuardWorker(OffloadingWorker):
             early_claims=early,
             reader_seq=seq,
         )
+        if handoff:
+            job._store_handoff = True
+        if seq is not None and hasattr(self.reader_meta, "_gd35_submit_phase"):
+            job._submit_phase = self.reader_meta._gd35_submit_phase
         self.actor.incoming.put(job, timeout=5)
         self._active.add(job_id)
         self.actor.wakeup.set()

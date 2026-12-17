@@ -5,6 +5,8 @@ import json
 import os
 from pathlib import Path
 
+from .ownership import owner
+
 # Both fixed traces have 10,300 distinct 64-token blocks. With 100 GiB
 # per rank the GLM and Muse pools fit 31,100 and 52,851 slots respectively.
 # The optimization is disabled well before either pool could fill.
@@ -16,14 +18,34 @@ class FastInventory:
 
     def __init__(self, manager, rank_quorum):
         self.enabled = os.getenv("D35_FAST") == "1"
+        # Keep the connector's optional FAST queue override independent.
+        self.published = os.getenv("D35_PUBLISHED_LOOKUP") == "1"
+        self.active = self.enabled or self.published
         self.until = {}
         self.out = None
-        if not self.enabled:
+        if not self.active:
             return
         cfg = manager.config
         extra = cfg.extra_config
         q = manager._client
         family = os.environ.get("D35_FAMILY")
+        if self.published:
+            if not (
+                family == "glm53"
+                and os.getenv("D35_PROBE") == "1"
+                and not self.enabled
+                and os.getenv("D35_READY") != "1"
+                and os.getenv("D35_EARLY") != "1"
+                and q.single
+                and extra.get("guard_pool_bytes") == 8 * 1024**3
+            ):
+                raise ValueError(
+                    "D35_PUBLISHED_LOOKUP requires the GLM 8 GiB single-copy probe"
+                )
+            # A packed GLM row uses at most worker_kv_bytes_per_block bytes.
+            # Stop trusting publications before an owner exhausts this bound.
+            self.capacity = extra["guard_pool_bytes"] // cfg.worker_kv_bytes_per_block
+            self.counts = [0] * 4
         if not (
             os.environ.get("D35_ROLE") == "agg"
             and family in {"glm53", "muse"}
@@ -34,7 +56,7 @@ class FastInventory:
             )
             and extra.get("d35_family") == family
             and extra.get("d35_group_id") == 0
-            and extra.get("guard_pool_bytes") == 100 * 1024**3
+            and (self.published or extra.get("guard_pool_bytes") == 100 * 1024**3)
             and extra.get("cpu_bytes_to_use") == 0
             and extra.get("opportunistic_query") is False
             and extra.get("metadata_inventory_gate") is True
@@ -49,7 +71,7 @@ class FastInventory:
             and len(q.clients) == 4
         ):
             raise ValueError(
-                "D35_FAST requires the pinned GLM or Muse aggregate prefetch deployment"
+                "Fast inventory requires the pinned GLM or Muse aggregate profile"
             )
         q._fast_sent = {}
         self.out = (Path(os.environ["D35_RECEIPTS"]) / "fast-local.jsonl").open(
@@ -64,8 +86,9 @@ class FastInventory:
             print(json.dumps(values), file=self.out)
 
     def disable(self, manager, reason):
-        if not self.enabled:
+        if not self.active:
             return
+        self.active = False
         self.enabled = False
         manager._client._fast_sent = None
         self.until.clear()
@@ -79,7 +102,7 @@ class FastInventory:
         self.record(kind="disabled", reason=reason)
 
     def update(self, manager, event, sent):
-        if not self.enabled:
+        if not self.active:
             return
         if event["removed"] or event["tier"] != "LOCAL_G2":
             self.disable(manager, "withdrawal")
@@ -95,11 +118,17 @@ class FastInventory:
         # replied before the slowest shard. A read cannot renew this deadline.
         bound = sent + manager._status_ttl
         for key in event["keys"]:
+            if self.published and key not in self.until:
+                rank = owner(key)
+                self.counts[rank] += 1
+                if self.counts[rank] >= self.capacity:
+                    self.disable(manager, "owner_capacity")
+                    return
             self.until[key] = bound
 
     def book(self, manager, state, key):
         if (
-            not self.enabled
+            not self.active
             or state.hint is not None
             or state.hint_scope is not None
             or state.hint_pending
