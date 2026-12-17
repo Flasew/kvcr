@@ -86,7 +86,7 @@ export DIRECT_RANK_NICS=1 DIRECT_SKIP_READY=1 D35_PLACE=1 D35_LOCAL_BATCH=1
 export D35_FAST=0 D35_EARLY=0 D35_READY=0
 export D35_PROBE=1 D35_OVERLAP=1 D35_READERS=1
 export D35_JOIN_WINDOW=3 D35_SCAN_LOADS=1 D35_PARTNER=1
-unset D35_TP_BATCH D35_NEXT_FENCE D35_SKIP_STORES D35_QUERY_AHEAD
+unset D35_TP_BATCH D35_NEXT_FENCE D35_SKIP_STORES D35_LOW_OWNER D35_QUERY_AHEAD
 unset D35_MULTI_JOIN D35_EARLY_READERS D35_STRIPED_H2D
 ```
 
@@ -111,8 +111,11 @@ The main comparison uses the three scheduler switches in the live settings above
 * `D35_NEXT_FENCE=1` moves the wait for gated jobs to the start of the next worker step, before a model collective. This can delay the scheduler's observation of completed restores.
 * `D35_TP_BATCH=1` combines header and index uploads and increases the NCCL chunk from 8 to 32 pages per rank. Temporary scratch increases accordingly.
 * `D35_SKIP_STORES=1` suppresses eligible redundant store offers under conservative capacity and publication checks. A withdrawal invalidates the optimization.
+* With that setting, `D35_LOW_OWNER=1` places a single-copy GLM page on the rank selected by the low two bits of the router hash. Enable it on both aggregate replicas at fresh startup. Each `DIRECT_READY` receipt must show `mla_owner=last-hash-byte-mod4-v1`. The layout has a separate compatibility digest. The broadcast still carries every original hash to all ranks. Since only one source rank can own a matching key and KVCR rejects ambiguous hashes, the scheduler reserves one potential prefetch slot on that owner for each occurrence. It also counts distinct full keys from store offers, publications and hinted demand loads. Reaching any rank’s capacity restores the ordinary post-store fence. This bound assumes the paired launcher's fresh pools and exclusive hint traffic.
 * `D35_QUERY_AHEAD=1` starts metadata checks at hinted arrival under the existing authorization, with at most one early recheck of transient responses.
 * `D35_MULTI_JOIN=1` extends the one-step join to multiple ready short suffixes totaling less than 4,096 tokens.
 * Without `D35_PARTNER=1`, `D35_JOIN_WINDOW` defers more broadly when eligible work is queued. Values from 1 to 4 require at least five eligible decodes. The scheduler switches use private vLLM 0.35 interfaces.
 * `D35_EARLY_READERS=1` allows earlier CPU claims. With complete scheduler history and deferred frees, the scheduler can also certify disjoint GPU writes against all current and unretired model steps including zeroing and copy-on-write. An uncertified job keeps its event. The worker still checks outstanding GPU transfers. The smoke supplies a test certificate after a device sync and tests the worker side. Run `check_early_readers.py` separately for scheduler lifetime coverage.
 * `D35_STRIPED_H2D=1` alternates host memory pools after up to four pages, starting on each GPU's own rank. This changes descriptor order only.
+* `D35_READER_OFFSET_US` is a timing experiment for individual, certified post-sampling restores. On a batch with exactly one scheduled token per request, the worker starts host fetches immediately but waits until the offset from submission to enqueue the scatter. Values from 1 to 8,000 µs are supported. Zero disables the offset. The actor continues other work during the delay. This can delay a suffix even when no input copy competes for the device.
+* `D35_READER_TRITON=1` selects a mapped-memory gather with `D35_READER_SMS` thread blocks. The default uses the kernel for every page. Set `D35_GATHER_PERCENT` to 40, 50 or 60 to divide a batch between a gather and a concurrent DMA. Batches below 16 pages use DMA alone. At 64 pages and above the split rounds to a 16-page boundary. The DMA stream waits for the gather before recording completion. Each owner retains every claim through the four-reader barrier. The two paths share physical CPU memory bandwidth.

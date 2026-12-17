@@ -20,7 +20,7 @@ sys.path[:0] = [str(REPO / "src"), str(REPO / "tests/unit")]
 import _kvcr_test_utils as u
 from gd35 import readers
 from gd35.local_batch import _Batch, _Pending
-from gd35.ownership import owner
+from gd35.ownership import low_owner, owner
 
 from kvcr.service.memory import KVCRPoolAttachment, _KVCRPoolOwner, memmap
 
@@ -104,6 +104,7 @@ class Readers(unittest.TestCase):
             self.layouts.append(
                 NS(
                     device_index=rank,
+                    owner=owner,
                     regions=[{"addr": addr}],
                     labels=("p0",),
                     count=10,
@@ -119,13 +120,16 @@ class Readers(unittest.TestCase):
             )
         )
         self.addCleanup(self.cleanup)
-        self.keys = [bytes([i, 0, 0, 0, 0]) for i in (0, 1, 2, 4)]
+        self.set_rows([bytes([i, 0, 0, 0, 0]) for i in (0, 1, 2, 4)], owner)
+
+    def set_rows(self, keys, select):
+        self.keys = keys
         self.rows = [
             {key: 1 + (i + rank) % 4 for i, key in enumerate(self.keys)}
             for rank in RANKS
         ]
         self.local = [
-            {key: i for i, key in enumerate(k for k in self.keys if owner(k) == rank)}
+            {key: i for i, key in enumerate(k for k in self.keys if select(k) == rank)}
             for rank in RANKS
         ]
         self.failed = [False] * 4
@@ -152,6 +156,16 @@ class Readers(unittest.TestCase):
         ]
 
     def test_real_claims_and_rank_local_rows(self):
+        self.check_claims()
+
+    def test_low_owner_claims_and_rank_local_rows(self):
+        for reader in self.readers:
+            reader.owner = low_owner
+        keys = [bytes([i + 1, i, 0, 0, 0, 0]) for i in (0, 1, 2, 4)]
+        self.set_rows(keys, low_owner)
+        self.check_claims()
+
+    def check_claims(self):
         claims = [[] for _ in RANKS]
         for rank, client in enumerate(self.clients):
             keys = list(self.local[rank])

@@ -6,8 +6,6 @@ import hashlib
 import os
 from datetime import timedelta
 
-from .ownership import owner
-
 
 class Fanout:
     """Run exchanges in scheduler order on a dedicated thread and CUDA stream."""
@@ -20,6 +18,7 @@ class Fanout:
         import torch.distributed as dist
 
         self.rank = rank
+        self.owner = layout.owner
         self.batch = os.environ.get("D35_TP_BATCH") == "1"
         if self.batch:
             # Use larger chunks only on this dedicated benchmark path.
@@ -65,7 +64,7 @@ class Fanout:
         groups = [[] for _ in range(4)]
         digest = hashlib.blake2b(digest_size=8)
         for key, index in full_mapping.items():
-            groups[owner(key)].append(index)
+            groups[self.owner(key)].append(index)
             digest.update(len(key).to_bytes(4, "big"))
             digest.update(key)
         # A failed owner or divergent schedule must never publish partial KV.

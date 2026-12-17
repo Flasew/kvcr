@@ -10,9 +10,12 @@ from pathlib import Path
 
 import numpy as np
 
+from .ownership import placement
+
 
 class PackedLayout:
     def __init__(self, config, caches):
+        self.owner = placement(config)
         if config.parallel.world_size != 4 or config.parallel.tp_size != 4:
             raise ValueError("This GLM direct adapter expects TP4")
         if config.cache.blocks_per_chunk != 1 or len(config.groups) != 1:

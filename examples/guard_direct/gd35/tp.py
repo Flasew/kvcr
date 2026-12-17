@@ -5,7 +5,7 @@
 from time import monotonic
 
 from .distributed import merge, rank_hint
-from .ownership import owner
+from .ownership import placement
 from .protocol import MetadataClient, Response
 
 _LOCAL_STATUSES = (["HIT", "LOCAL_G2"], ["FETCHING", "LOCAL_G2"], ["MISS", None])
@@ -16,6 +16,7 @@ class RankQuorum:
 
     def __init__(self, config, *, max_pending):
         self.single = config.extra_config.get("direct_mla_single", False)
+        self.owner = placement(config)
         if self.single:
             if config.parallel.world_size != 4:
                 raise ValueError("Single-copy Guard requires four owners")
@@ -49,7 +50,7 @@ class RankQuorum:
                 # One byte per requested key until the last rank replies.
                 order = bytearray()
             for key in keys:
-                rank = owner(key)
+                rank = self.owner(key)
                 if not key.endswith(self.group_suffix):
                     raise ValueError("Unexpected Guard metadata group")
                 parts[rank].append(key)
@@ -128,7 +129,7 @@ class RankQuorum:
                     or not isinstance(event.get("keys"), list)
                     or not event["keys"]
                     or any(
-                        owner(k) != rank or not k.endswith(self.group_suffix)
+                        self.owner(k) != rank or not k.endswith(self.group_suffix)
                         for k in event["keys"]
                     )
                 ):

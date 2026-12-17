@@ -18,8 +18,7 @@ from pathlib import Path
 
 import msgspec
 
-from .local_batch import _Batch, _Cuda
-from .ownership import owner
+from .local_batch import _Batch, _Cuda, _Pending
 
 _RANKS = range(4)
 _TIMEOUT = 180
@@ -92,6 +91,7 @@ class SharedReaders:
         ):
             raise ValueError("Shared reads require the pinned, packed TP4 layout")
         self.rank = rank
+        self.owner = layout.owner
         self.device = layout.device_index
         self.size = local.size
         self.gpu = local.gpu
@@ -105,6 +105,12 @@ class SharedReaders:
         self.jobs = self.pages = self.misses = 0
         self.striped = os.getenv("D35_STRIPED_H2D") == "1"
         self.blocking = os.getenv("D35_READER_BLOCKING") == "1"
+        gather = os.getenv("D35_READER_TRITON") == "1"
+        self.sm_percent = int(os.getenv("D35_GATHER_PERCENT", "100" if gather else "0"))
+        if self.sm_percent not in ((40, 50, 60, 100) if gather else (0,)):
+            raise ValueError("Partial gathers require the Triton TP4 reader")
+        self.split = None
+        self.gathered_pages = 0
         self.burst = int(os.getenv("D35_DMA_WINDOW_PAGES", "0"))
         if self.burst not in (0, 8, 16, 32) or (
             self.burst and (not self.blocking or os.getenv("D35_READER_TRITON") == "1")
@@ -125,7 +131,7 @@ class SharedReaders:
         try:
             self.peers = _connect(rank, self.connections)
             self._map(local)
-            if os.getenv("D35_READER_TRITON") == "1":
+            if gather:
                 from .reader_triton import ReaderKernel
 
                 if self.gpu.addr % 8:
@@ -136,8 +142,12 @@ class SharedReaders:
                     self.size,
                     self.gpu.count,
                     int(os.getenv("D35_READER_SMS", "12")),
-                    self.cuda.streams["deliver"],
+                    # This private _Cuda only delivers. Its unused second
+                    # stream can run a gather beside the H2D copy engine.
+                    self.cuda.streams["deliver" if self.sm_percent == 100 else "fill"],
                 )
+                if self.sm_percent != 100:
+                    self.split = _Split(self.cuda, self.kernel, self.sm_percent)
             self._barrier(b"pinned")
         except BaseException:
             self.close()
@@ -245,7 +255,7 @@ class SharedReaders:
         ):
             raise ValueError("Invalid TP4 reader destination")
         for key in full_mapping:
-            groups[owner(key)].append(key)
+            groups[self.owner(key)].append(key)
         mine = groups[self.rank]
         if set(owner_slots) - set(mine):
             raise ValueError("Claim belongs to another job or owner")
@@ -313,8 +323,11 @@ class SharedReaders:
             _windowed(self.cuda, self.pending, self.burst, self.fences)
         elif self.kernel is None:
             self.cuda.launch(self.pending)
+        elif self.split is not None:
+            self.gathered_pages += self.split.submit(self.pending)
         else:
             self.kernel.submit(self.pending)
+            self.gathered_pages += len(sources)
         if self.submitter is None:
             self.pending.event.synchronize()
         self.pending = None
@@ -334,6 +347,8 @@ class SharedReaders:
                     striped=self.striped,
                     blocking=self.blocking,
                     gather_programs=self.kernel.programs if self.kernel else 0,
+                    gather_percent=self.sm_percent,
+                    gathered_pages=self.gathered_pages,
                     dma_window_pages=self.burst,
                     native_submission=self.submitter is not None,
                     jobs=self.jobs,
@@ -359,6 +374,54 @@ class SharedReaders:
             self.attachments.pop().close()
         self.closed = True
         self._report("stop")
+
+
+class _Split:
+    """Split a certified list of distinct output pages across two streams.
+
+    The full descriptor arrays stay with the reader. The original completion
+    event joins both producers before anyone can enter the all-reader barrier.
+    Any partial failure poisons the reader and retains the buffers and claims.
+    """
+
+    def __init__(self, cuda, kernel, percent):
+        self.cuda = cuda
+        self.kernel = kernel
+        self.percent = percent
+        self.done = cuda.torch.cuda.Event()
+
+    def submit(self, pending):
+        src, dst, sizes = pending.descriptors
+        n = len(src)
+        sm = self.kernel.stream
+        dma = pending.stream
+        if (
+            pending.direction != "deliver"
+            or not n
+            or n != len(dst)
+            or n != len(sizes)
+            or sm is dma
+            or self.percent not in (40, 50, 60)
+        ):
+            raise ValueError("Invalid split TP4 restore")
+        if n < 16:
+            self.cuda.launch(pending)
+            return 0
+        # Keep full four-owner waves together on long striped transfers.
+        unit = 16 if n >= 64 else 1
+        cut = ((n * self.percent + 50 * unit) // (100 * unit)) * unit
+        if not 0 < cut < n:
+            raise RuntimeError("Empty TP4 restore partition")
+        first = tuple(x[:cut] for x in pending.descriptors)
+        rest = tuple(x[cut:] for x in pending.descriptors)
+        # Upload gather descriptors first so they do not queue behind the
+        # longer H2D. CPU views of both partitions share the retained arrays.
+        self.kernel.submit(_Pending("deliver", sm, self.done, first))
+        with self.cuda.torch.cuda.stream(dma):
+            self.cuda.copy(*rest, is_src_access_order_any=False)
+            dma.wait_event(self.done)
+            pending.event.record(dma)
+        return cut
 
 
 def _windowed(cuda, pending, pages, fences):

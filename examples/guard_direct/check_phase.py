@@ -84,6 +84,22 @@ class Dispatch(unittest.TestCase):
         self.assertEqual(self.f.trace, self.full)
         self.assertEqual(self.m._gd35_submit_phase, "sample")
 
+    @patch.dict(os.environ, D35_SUBMIT_AFTER="sample", D35_READER_OFFSET_US="5000")
+    def test_only_single_token_steps_request_offset(self):
+        self.m = self.f.dispatch(self.m, work=2)
+        self.assertFalse(hasattr(self.m, "_gd35_reader_offset_us"))
+        self.m = self.f.dispatch(self.m)
+        self.assertEqual(self.m._gd35_reader_offset_us, 5000)
+        self.reserve()
+        self.c.start_load_kv(None)
+        self.assertEqual(self.m._gd35_submit_phase, "sample")
+        self.assertEqual(self.f.trace, self.full)
+
+    @patch.dict(os.environ, D35_READER_OFFSET_US="5000")
+    def test_reject_shift_without_sample_hook(self):
+        with self.assertRaisesRegex(ValueError, "Reader offset"):
+            self.f.dispatch(self.m)
+
     @patch.dict(os.environ, D35_SUBMIT_AFTER="sample")
     def test_after_sampling(self):
         self.reserve()

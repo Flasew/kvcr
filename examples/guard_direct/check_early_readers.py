@@ -179,6 +179,26 @@ class Worker(unittest.TestCase):
         self.actor._poll()
         self.actor.executor.submit.assert_called_once()
 
+    def test_offset_holds_claims_without_new_work_or_blocking(self):
+        meta = self.worker.reader_meta
+        meta._gd35_reader_seq = (3, 1)
+        meta._gd35_submit_phase = "sample"
+        meta._gd35_reader_offset_us = 5000
+        with patch("gd35.worker.time.monotonic_ns", return_value=0) as clock:
+            self.launch()
+            job = self.actor.jobs[7]
+            self.assertEqual(job._earliest_exchange_ns, job.submitted_ns + 5000000)
+            clock.return_value = job._earliest_exchange_ns - 1
+            self.actor._poll()
+            self.actor.executor.submit.assert_not_called()
+            self.actor.client.release.assert_not_called()
+            self.assertTrue(self.actor.completed.empty())
+            clock.return_value += 1
+            self.actor._poll()
+            self.actor.executor.submit.assert_called_once()
+            self.assertEqual(job._exchange_enqueue_ns, clock.return_value)
+            self.actor.client.release.assert_not_called()
+
     def test_mismatch_between_physical_and_certified_pages(self):
         self.worker.reader_meta._gd35_reader_seq = (3, 1)
         self.worker.reader_meta.load_jobs[7].dst_spec.block_ids[0] = 9

@@ -17,6 +17,7 @@ import zmq
 from gd35.distributed import merge, rank_hint
 from gd35.early_local import SCHEDULER
 from gd35.manager import CacheHitSource, DirectGuardManager, LookupResult
+from gd35.ownership import LOW
 from gd35.protocol import Response
 from gd35.sender import Sender
 from vllm.v1.kv_offload.base import ReqContext, StoreTrigger, make_offload_key
@@ -306,6 +307,67 @@ class StoreBudgetTests(LocalFixture):
         m.on_new_request(ctx)
         m._sender.on_hint.assert_called_once()
         self.store(m, [self.k], [self.k])
+
+    def low_active(self):
+        os.environ.update(DIRECT_MLA_SINGLE="1", D35_LOW_OWNER="1")
+        self.cfg.extra_config["direct_mla_owner"] = LOW
+        self.cfg.worker_kv_bytes_per_block = 2 * 1024**3  # Four slots per owner.
+        self.k = make_offload_key(b"\x03" + bytes(8), 0)
+        self.a = make_offload_key(b"\x03" + bytes(7) + b"\x01", 0)
+        return self.active()
+
+    def test_charge_skew_before_send_without_spending_other_owners(self):
+        m = self.low_active()
+        self.assertEqual([len(c) for c in m._store_candidates], [1, 1, 0, 0])
+
+        def peer(rid, hashes):
+            ctx = ReqContext(
+                rid,
+                kv_hints=dict(
+                    actions=[
+                        dict(
+                            action_type="kv.fetch",
+                            payload=dict(
+                                source_control_endpoint="tcp://peer:1",
+                                block_hashes=hashes,
+                            ),
+                        )
+                    ]
+                ),
+            )
+            m.on_new_request(ctx)
+
+        peer("balanced", [0, 1, 2, 3])
+        self.assertEqual(m._peer_slots, [1] * 4)
+        self.store(m, [self.k], [])
+        # Two further charges on rank one exhaust its budget including the
+        # unpublished offer. Even duplicate hashes are charged before send.
+        m._sender.on_hint.side_effect = lambda *_: self.assertIsNone(
+            m._store_candidates
+        )
+        peer("skew", [5, 5])
+        self.assertEqual(m._peer_slots, [1, 3, 1, 1])
+        self.assertEqual(m._store_limit, 4)
+        self.store(m, [self.k], [self.k])
+
+    def test_low_owner_distinct_keys_with_identical_router_hash(self):
+        m = self.low_active()
+        for i in (0, 1):
+            self.event(m, make_offload_key(bytes([i]) + bytes(8), 0), (0,))
+        self.assertEqual(len(m._store_candidates[0]), 3)
+        self.store(m, [self.k], [])
+        self.event(m, make_offload_key(b"\x02" + bytes(8), 0), (0,))
+        self.assertIsNone(m._store_candidates)
+        self.store(m, [self.k], [self.k])
+
+    def test_low_owner_withdrawal_and_misplaced_publication(self):
+        m = self.low_active()
+        self.event(m, self.k, (0,), removed=True)
+        self.event(m, self.k, (0,))
+        self.assertIsNone(m._store_candidates)
+        self.store(m, [self.k], [self.k])
+        with self.assertRaisesRegex(ValueError, "inventory"):
+            self.event(m, self.k, (3,))
 
     def test_default_and_unsupported_profiles(self):
         with patch.dict(os.environ, D35_SKIP_STORES="0"):

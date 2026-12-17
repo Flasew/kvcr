@@ -37,7 +37,7 @@ from .metrics import (
     STORE_UNSETTLED,
     add_rows,
 )
-from .ownership import owner
+from .ownership import low_owner
 from .protocol import DirectSpec
 from .tp import RankQuorum
 
@@ -132,6 +132,7 @@ class DirectGuardManager(OffloadingManager):
         self._active_stores = 0
         self._store_poll_id: int | None = None
         self._store_candidates: list[set[bytes]] | None = None
+        self._peer_slots = None
         if os.getenv("D35_SKIP_STORES") == "1":
             if not (
                 os.getenv("D35_ROLE") == "agg"
@@ -162,6 +163,8 @@ class DirectGuardManager(OffloadingManager):
                 extra["guard_pool_bytes"] // config.worker_kv_bytes_per_block
             )
             self._store_candidates = [set() for _ in range(4)]
+            if self._client.owner is low_owner:
+                self._peer_slots = [0] * 4
         self._closed = False
         from .fast_local import FastInventory
         from .sender import Sender
@@ -210,17 +213,27 @@ class DirectGuardManager(OffloadingManager):
                 if state.hint_scope is not None:
                     state.hint_scope.release((key,))
 
-    def _charge_stores(self, keys=(), *, peer_pages=0):
+    def _charge_stores(self, keys=(), *, peer_hashes=()):
         # Monotone bound for a fresh Guard. Count unpublished offers too.
-        # Router hashes omit the owner byte, so charge every potential
-        # prefetch to every owner, even if the send is dropped. Counting a
-        # subsequent publication again can only trigger earlier fallback.
+        # resolve_hashes rejects ambiguous source hashes. With low-byte
+        # placement, every matching full key is on the same rank, so a
+        # broadcast can allocate at most one slot there per hash. Charge
+        # every occurrence even on a dropped send or later publication.
         candidates = self._store_candidates
         assert candidates is not None
-        self._store_limit -= peer_pages
         for key in keys:
-            candidates[owner(key)].add(key)
-        if max(map(len, candidates)) >= self._store_limit:
+            candidates[self._client.owner(key)].add(key)
+        if self._peer_slots is None:
+            # The default first-byte owner is absent from router hashes.
+            self._store_limit -= len(peer_hashes)
+            largest = max(map(len, candidates))
+        else:
+            for h in peer_hashes:
+                self._peer_slots[h & 3] += 1
+            largest = max(
+                len(c) + self._peer_slots[i] for i, c in enumerate(candidates)
+            )
+        if largest >= self._store_limit:
             self._store_candidates = None
 
     def _ensure_hint(self, state, req_context):
@@ -235,7 +248,7 @@ class DirectGuardManager(OffloadingManager):
                     (action,) = hint["actions"]
                     if action["action_type"] == "kv.fetch":
                         self._charge_stores(
-                            peer_pages=len(action["payload"]["block_hashes"])
+                            peer_hashes=action["payload"]["block_hashes"]
                         )
                     else:
                         self._store_candidates = None
@@ -487,6 +500,14 @@ class DirectGuardManager(OffloadingManager):
                         "load key lacks verified hint scope or local READY"
                     )
         hint = self._ready.load_hint(self, state, keys)
+        if (
+            self._store_candidates is not None
+            and self._peer_slots is not None
+            and state.hint_scope is not None
+        ):
+            # Demand names exact keys. A source may have changed which key
+            # resolves a truncated hash since the independent prefetch.
+            self._charge_stores(keys)
         return DirectSpec(keys, req_context.req_id, hint)
 
     def get_hint_scope_attestation(self, request_id):

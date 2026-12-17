@@ -5,8 +5,6 @@ import json
 import os
 from pathlib import Path
 
-from .ownership import owner
-
 # Both fixed traces have 10,300 distinct 64-token blocks. With 100 GiB
 # per rank the GLM and Muse pools fit 31,100 and 52,851 slots respectively.
 # The optimization is disabled well before either pool could fill.
@@ -119,7 +117,7 @@ class FastInventory:
         bound = sent + manager._status_ttl
         for key in event["keys"]:
             if self.published and key not in self.until:
-                rank = owner(key)
+                rank = manager._client.owner(key)
                 self.counts[rank] += 1
                 if self.counts[rank] >= self.capacity:
                     self.disable(manager, "owner_capacity")

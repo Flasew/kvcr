@@ -8,6 +8,8 @@ from copy import deepcopy
 from ipaddress import IPv4Address
 from urllib.parse import urlsplit
 
+from .ownership import FIRST, storage_layout
+
 RANKS = 4
 FAMILIES = {"glm53": (64, (0,)), "muse": (64, (0,))}
 _READY_STATUSES = {
@@ -136,6 +138,8 @@ def configure(config, env):
     extra = guard["kv_connector_extra_config"]
     if extra.get("direct_mla_single", False) is not _single(env):
         raise ValueError("Guard ownership differs from the launch configuration")
+    if extra.get("direct_mla_owner", FIRST) != storage_layout(env):
+        raise ValueError("Guard ownership differs from the storage digest")
     if not (
         extra["direct_rank_nics"]
         and extra["direct_skip_ready"]
@@ -357,10 +361,11 @@ def compatibility(command, env, *, pool_bytes=None):
     if int(arg("--block-size", width)) != width:
         raise ValueError("D35 --block-size differs from router block size")
     storage = {}
+    owner_layout = storage_layout(env)
     if _single(env):
         if type(pool_bytes) is not int or pool_bytes <= 0:
             raise ValueError("Expected the single-copy Guard pool size per rank")
-        storage = dict(mla_owner="first-hash-byte-mod4-v1", pool_bytes=pool_bytes)
+        storage = dict(mla_owner=owner_layout, pool_bytes=pool_bytes)
     return fingerprint(
         dict(
             model=model.name,

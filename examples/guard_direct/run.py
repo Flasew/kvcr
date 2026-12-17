@@ -17,6 +17,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from gd35 import place
+from gd35.ownership import LOW, storage_layout
 
 HERE = Path(__file__).resolve().parent
 DIRECT_SHA = "239b61aae8ab62114a8543891c769ca6f0d664e0"
@@ -70,6 +71,7 @@ def config_for(sock, digest, budget):
             "control_advertise_host": "127.0.0.1",
             "metadata_inventory_gate": True,
             "direct_mla_single": enabled("DIRECT_MLA_SINGLE", "0"),
+            **({"direct_mla_owner": LOW} if enabled("D35_LOW_OWNER", "0") else {}),
             "direct_skip_ready": enabled("DIRECT_SKIP_READY"),
             "direct_rank_nics": enabled("DIRECT_RANK_NICS"),
             "metadata_max_keys_per_request": 524288,
@@ -222,6 +224,13 @@ def main():
         sock = root / "guard.sock"
         budget = 8 * GIB if bench else pool_budget(smoke=smoke)
         storage = [budget, enabled("DIRECT_MLA_SINGLE", "0")]
+        owner_layout = storage_layout(os.environ, smoke=smoke)
+        if owner_layout == LOW:
+            if bench:
+                raise ValueError(
+                    "D35_LOW_OWNER requires a reader smoke or paired service"
+                )
+            storage.append(owner_layout)
         digest = hashlib.sha256(
             json.dumps([sources, DIRECT_SHA, command, storage]).encode()
         ).hexdigest()
@@ -281,12 +290,14 @@ def main():
                     "D35_READERS",
                     "D35_READER_TRITON",
                     "D35_READER_SMS",
+                    "D35_GATHER_PERCENT",
                     "D35_READER_BLOCKING",
                     "D35_READER_DRAIN",
                     "D35_READER_GROUP",
                     "D35_READER_NATIVE",
                     "D35_STORE_WAKE",
                     "D35_IDLE_POLL",
+                    "D35_LOW_OWNER",
                     "D35_DMA_WINDOW_PAGES",
                     "D35_EARLY_READERS",
                     "D35_STRIPED_H2D",

@@ -127,6 +127,21 @@ class KVCRDirectGuardConnector(OffloadingConnector):
                 meta._gd35_prefill_overlap = any(
                     n > 1 for n in output.num_scheduled_tokens.values()
                 )
+            shift = int(os.getenv("D35_READER_OFFSET_US", "0"))
+            if shift:
+                if (
+                    not 0 < shift <= 8000
+                    or os.getenv("D35_SUBMIT_AFTER") != "sample"
+                    or os.getenv("D35_READER_GROUP") == "1"
+                    or os.getenv("D35_EARLY_READERS") != "1"
+                ):
+                    raise ValueError(
+                        "Reader offset requires individual post-sample restores"
+                    )
+                if output.num_scheduled_tokens and all(
+                    n == 1 for n in output.num_scheduled_tokens.values()
+                ):
+                    meta._gd35_reader_offset_us = shift
 
     def handle_preemptions(self, kv_connector_metadata):
         if self._store_handoff_failed:

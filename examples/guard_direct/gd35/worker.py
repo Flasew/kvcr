@@ -32,7 +32,7 @@ from .hint_scope import external_hash
 from .idle_poll import IdlePoll
 from .jobs import DirectResult, ForwardGate, IOJob
 from .layout import PackedLayout
-from .ownership import owner, stripes
+from .ownership import FIRST, LOW, low_owner, placement, stripes
 from .visibility import GPUVisibility
 
 # Failed close cannot let Python free buffers still reachable by native DMA.
@@ -142,6 +142,9 @@ class DirectIOActor(threading.Thread):
         self.endpoint = endpoint
         self.jobs = OrderedDict()
         self.single = config.extra_config.get("direct_mla_single", False)
+        self.owner = placement(config)
+        if getattr(layout, "owner", self.owner) is not self.owner:
+            raise ValueError("Guard actor and packed layout owners differ")
         self.load_order = deque()
         self.executor = None
         self.fanout = None
@@ -342,6 +345,9 @@ class DirectIOActor(threading.Thread):
             ),
             metadata_endpoint=self.endpoint,
             direct_mla_single=self.single,
+            mla_owner=(LOW if self.owner is low_owner else FIRST)
+            if self.single
+            else None,
             data_paths=["GPU->own Guard", "own Guard->GPU"]
             + (["peer Guard->GPU"] if "d35_family" in self.config.extra_config else [])
             + (["GPU->TP peers (NCCL)"] if self.single else []),
@@ -355,6 +361,7 @@ class DirectIOActor(threading.Thread):
                     rank=rank,
                     pid=os.getpid(),
                     direct_mla_single=self.single,
+                    mla_owner=proof["mla_owner"],
                     pools=len(self.layout.regions),
                     group_ids=proof["group_ids"],
                     transfer_label=self.layout.labels[0],
@@ -499,7 +506,9 @@ class DirectIOActor(threading.Thread):
                 if job.full_mapping is not None:
                     self.load_order.append(job.job_id)
                     if job.owner_slots is None:
-                        job.stripes.extend(stripes(job.full_mapping, self.stripe_limit))
+                        job.stripes.extend(
+                            stripes(job.full_mapping, self.stripe_limit, self.owner)
+                        )
 
     def _store_ready(self, job):
         wait = self._store_waits.get(job.job_id)
@@ -637,6 +646,14 @@ class DirectIOActor(threading.Thread):
             if job.owner_slots is not None:
                 if not job.releasable(self.hazards):
                     return
+                # Postpone only the scatter. Keep processing fetch claims,
+                # metadata and stores without blocking the actor. The offset
+                # is relative to submission, so queued jobs do not compound it.
+                if hasattr(job, "_earliest_exchange_ns"):
+                    now = time.monotonic_ns()
+                    if now < job._earliest_exchange_ns:
+                        return
+                    job._exchange_enqueue_ns = now
                 job.exchanges.append(
                     self.executor.submit(
                         self.readers.exchange,
@@ -744,6 +761,11 @@ class DirectIOActor(threading.Thread):
                     timings.update(early_claims=True, reader_seq=job.reader_seq)
                 if hasattr(job, "_submit_phase"):
                     timings.update(submit_phase=job._submit_phase)
+                if hasattr(job, "_earliest_exchange_ns"):
+                    timings.update(
+                        earliest_exchange_ns=job._earliest_exchange_ns,
+                        exchange_enqueue_ns=job._exchange_enqueue_ns,
+                    )
                 if hasattr(job, "_reader_group"):
                     timings.update(reader_group=job._reader_group)
                 timings.update(
@@ -938,7 +960,9 @@ class DirectGuardWorker(OffloadingWorker):
                 if len(set(mapping.values())) != len(mapping):
                     raise ValueError("Duplicate GPU destination in replicated MLA load")
                 full_mapping = mapping
-            mapping = {k: row for k, row in mapping.items() if owner(k) == rank}
+            mapping = {
+                k: row for k, row in mapping.items() if self.actor.owner(k) == rank
+            }
         shared = self.use_readers and kind == "load"
         if shared and (
             full_mapping is None
@@ -999,6 +1023,15 @@ class DirectGuardWorker(OffloadingWorker):
             job._store_handoff = True
         if seq is not None and hasattr(self.reader_meta, "_gd35_submit_phase"):
             job._submit_phase = self.reader_meta._gd35_submit_phase
+            offset = getattr(self.reader_meta, "_gd35_reader_offset_us", 0)
+            if offset:
+                if (
+                    job._submit_phase != "sample"
+                    or self.reader_group is not None
+                    or not 0 < offset <= 8000
+                ):
+                    raise RuntimeError("Invalid TP4 reader offset")
+                job._earliest_exchange_ns = job.submitted_ns + offset * 1000
         if self.reader_group is not None and kind == "load":
             self.reader_group.append(job)
             return True

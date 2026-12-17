@@ -49,9 +49,9 @@ class Sender:
         queued = []
         when = time.time()
         if self.mode == "prefetch" and hashes:
-            # Advertised hashes retain only the low 64 bits. In single-copy
-            # mode owner(key) uses the first byte of the full hash, which
-            # the sender does not have. Send control to every source rank.
+            # Keep the broadcast identical for both ownership layouts.
+            # Only the low 64 bits are advertised. The default layout
+            # needs a high byte the sender does not have.
             # Each source resolves only its own inventory and sends those
             # full keys to the corresponding destination rank.
             for rank, socket in enumerate(self.sockets):

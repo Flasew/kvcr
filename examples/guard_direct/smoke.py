@@ -22,7 +22,7 @@ def exercise(rank, barrier, transfer, after_store=None):
 
     torch.cuda.set_device(rank)
     from gd35.connector import KVCRDirectGuardConnector
-    from gd35.ownership import owner
+    from gd35.ownership import low_owner, placement
     from gd35.protocol import DirectSpec
     from vllm.config.kv_transfer import KVTransferConfig
     from vllm.v1.kv_offload.base import (
@@ -57,6 +57,12 @@ def exercise(rank, barrier, transfer, after_store=None):
     if (single or bench) and len(sizes) != 1:
         raise ValueError("Use VLLM_KV_CACHE_LAYOUT=BLHNC for packed MLA")
     count = 8 if single else 2
+    if (
+        single
+        and not bench
+        and int(os.getenv("D35_GATHER_PERCENT", "0")) in (40, 50, 60)
+    ):
+        count = 257
     if single and not bench and int(os.getenv("D35_DMA_WINDOW_PAGES", "0")):
         # Exercise both event slots, event reuse and a short final DMA batch.
         count = 2 * int(os.environ["D35_DMA_WINDOW_PAGES"]) + 5
@@ -113,11 +119,17 @@ def exercise(rank, barrier, transfer, after_store=None):
         ],
     )
 
+    owner = placement(config)
+
     def test_key(i):
         digest = hashlib.sha256(i.to_bytes(4, "big")).digest()
         if single and not bench:
             # Exercise every ordered reader/owner pair in the small test.
-            digest = bytes([i % 4]) + digest[1:]
+            if owner is low_owner:
+                # Deliberately disagree with first-byte ownership.
+                digest = bytes([(i + 1) % 4]) + digest[1:-1] + bytes([i % 4])
+            else:
+                digest = bytes([i % 4]) + digest[1:]
         return make_offload_key(digest, 0)
 
     keys = tuple(test_key(i) for i in range(count))
