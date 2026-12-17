@@ -5,6 +5,7 @@
 
 import logging
 import math
+import os
 from dataclasses import dataclass, field
 from itertools import islice
 from time import monotonic
@@ -21,6 +22,7 @@ from vllm.v1.kv_offload.base import (
     OffloadingManager,
     PrepareStoreOutput,
     RequestOffloadingContext,
+    StoreTrigger,
 )
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
@@ -35,6 +37,7 @@ from .metrics import (
     STORE_UNSETTLED,
     add_rows,
 )
+from .ownership import owner
 from .protocol import DirectSpec
 from .tp import RankQuorum
 
@@ -71,6 +74,7 @@ class _RequestState:
     ready_loads: int = 0
     fast_expired: int = 0
     early: object = None
+    recheck_ahead: bool = False
 
 
 class DirectGuardManager(OffloadingManager):
@@ -99,7 +103,7 @@ class DirectGuardManager(OffloadingManager):
         )
         self._requests: dict[str, _RequestState] = {}
         self._queries: dict[
-            int, tuple[str, _RequestState, tuple[bytes, ...], int, float]
+            int, tuple[str, _RequestState, tuple[bytes, ...], int, float, int]
         ] = {}
         self._controls: set[int] = set()
         self._finishes: dict[str, None] = {}
@@ -119,6 +123,37 @@ class DirectGuardManager(OffloadingManager):
         )
         self._active_stores = 0
         self._store_poll_id: int | None = None
+        self._store_candidates: list[set[bytes]] | None = None
+        if os.getenv("D35_SKIP_STORES") == "1":
+            if not (
+                os.getenv("D35_ROLE") == "agg"
+                and os.getenv("D35_N196") == "prefetch"
+                and os.getenv("D35_FAMILY") == extra.get("d35_family") == "glm53"
+                and not any(
+                    os.getenv(k) for k in ("D35_ACTIONS", "D35_MOVES", "D35_RETENTION")
+                )
+                and self._skip_ready
+                and config.enable_kv_cache_events
+                and config.parallel.world_size == config.parallel.tp_size == 4
+                and extra.get("opportunistic_query") is False
+                and extra.get("cpu_bytes_to_use") == 0
+                and extra.get("d35_group_id") == 0
+                and [(g.group_id, g.tokens_per_block) for g in config.groups]
+                == [(0, 64)]
+                and config.cache.blocks_per_chunk == 1
+                and type(self._client) is RankQuorum
+                and self._client.single
+                and self._client.full_mask == 15
+            ):
+                raise ValueError(
+                    "D35_SKIP_STORES needs aggregate GLM-5.3 TP4 single-copy prefetch"
+                )
+            # PackedLayout validates one tensor per rank with at most this
+            # many bytes per row. Keep a lower bound on each owner's slots.
+            self._store_limit = (
+                extra["guard_pool_bytes"] // config.worker_kv_bytes_per_block
+            )
+            self._store_candidates = [set() for _ in range(4)]
         self._closed = False
         from .fast_local import FastInventory
         from .sender import Sender
@@ -132,6 +167,17 @@ class DirectGuardManager(OffloadingManager):
 
         self._ready = PublishedLocal(self)
         self._sender = Sender() if "d35_family" in extra else None
+        self._query_ahead = os.getenv("D35_QUERY_AHEAD") == "1"
+        if self._query_ahead and not (
+            self._early.probe_all
+            and self._sender is not None
+            and os.getenv("D35_FAMILY") == extra["d35_family"] == "glm53"
+            and extra.get("opportunistic_query") is False
+            and extra.get("d35_group_id") == 0
+            and config.parallel.world_size == config.parallel.tp_size == 4
+            and [(g.group_id, g.tokens_per_block) for g in config.groups] == [(0, 64)]
+        ):
+            raise ValueError("D35_QUERY_AHEAD requires the pinned GLM TP4 probe")
 
     def _state(self, request_id: str) -> _RequestState:
         if self._closed:
@@ -157,6 +203,19 @@ class DirectGuardManager(OffloadingManager):
                 if state.hint_scope is not None:
                     state.hint_scope.release((key,))
 
+    def _charge_stores(self, keys=(), *, peer_pages=0):
+        # Monotone bound for a fresh Guard. Count unpublished offers too.
+        # Router hashes omit the owner byte, so charge every potential
+        # prefetch to every owner, even if the send is dropped. Counting a
+        # subsequent publication again can only trigger earlier fallback.
+        candidates = self._store_candidates
+        assert candidates is not None
+        self._store_limit -= peer_pages
+        for key in keys:
+            candidates[owner(key)].add(key)
+        if max(map(len, candidates)) >= self._store_limit:
+            self._store_candidates = None
+
     def _ensure_hint(self, state, req_context):
         if state.hint is None and req_context.kv_hints is not None:
             hint = msgspec.to_builtins(req_context.kv_hints)
@@ -165,6 +224,14 @@ class DirectGuardManager(OffloadingManager):
             if self._ready.out is not None:
                 self._ready.register(self, state)
             if self._sender is not None:
+                if self._store_candidates is not None:
+                    (action,) = hint["actions"]
+                    if action["action_type"] == "kv.fetch":
+                        self._charge_stores(
+                            peer_pages=len(action["payload"]["block_hashes"])
+                        )
+                    else:
+                        self._store_candidates = None
                 self._sender.on_hint(req_context.req_id, hint)
             state.hint_pending = True
 
@@ -303,7 +370,10 @@ class DirectGuardManager(OffloadingManager):
                     return LookupResult.MISS
                 return LookupResult.HIT
             if status == "MISS":
-                return LookupResult.MISS
+                # An early suffix miss cannot mask a subsequent publication.
+                if not (self._query_ahead and key in self._local_ready):
+                    return LookupResult.MISS
+                del state.statuses[key]
             # FETCHING is transient: never make it a permanent local RETRY.
         if key not in state.queued and key not in state.inflight:
             if key not in state.known and len(state.known) >= self._max_keys:
@@ -350,6 +420,7 @@ class DirectGuardManager(OffloadingManager):
         if state is None or state.load_failed:
             return
         self._fast_local.disable(self, "load_failed")
+        self._store_candidates = None
         state.load_failed = True
         state.deferred_requery.clear()
         state.statuses.clear()
@@ -366,6 +437,24 @@ class DirectGuardManager(OffloadingManager):
         self._ensure_hint(state, req_context)
         if new:
             self._early.admit(self, state, req_context)
+            if self._query_ahead and state.hint_pending:
+                from .query_ahead import admission_keys
+
+                keys = admission_keys(self, state, req_context)
+                if keys:
+                    scope = state.hint_scope
+                    for key in keys:
+                        scope.observe(key, req_context.get_offload_key_position(key))
+                    hint, _, _, _ = scope.flush()
+                    if hint != state.hint:
+                        raise ValueError("early TP4 query changed the fetch envelope")
+                    logger.info(
+                        "KVCR_HINT_SCOPE %s", msgspec.json.encode(scope.proof).decode()
+                    )
+                    state.known.update(keys)
+                    state.queued.update(dict.fromkeys(keys))
+                    self._send_pending(req_context.req_id, state, ahead=1)
+                    self._client.flush()
         return RequestOffloadingContext()
 
     def prepare_load(self, keys, req_context):
@@ -404,18 +493,27 @@ class DirectGuardManager(OffloadingManager):
             self._ready.track(self, self._ready.stores, keys)
         unsettled = False
         if self._skip_ready:
-            # In this local-only adapter stores can evict existing entries.
-            # Drain queued removals and use no shortcuts until the poll *after*
-            # the last store completion has collected all four inventories.
+            # Ordinarily wait for the inventory poll after all active stores.
+            # In a copy-only pool below its conservative capacity bound we
+            # can omit redundant ON_COMPUTE offers even during other stores.
+            # Only an actual publication qualifies. Omission grants no hit,
+            # claim or acknowledgement, and does not advance the poll fence.
             self._drain()
+            if self._store_candidates is not None:
+                self._charge_stores(keys)
             unsettled = bool(
                 self._active_stores
                 or self._post_store_poll
                 or self._store_poll_id is not None
             )
             state = self._requests.get(req_context.req_id)
+            allow_unsettled = (
+                self._store_candidates is not None
+                and trigger == StoreTrigger.ON_COMPUTE
+                and req_context.kv_hints is None
+            )
             if (
-                not unsettled
+                (not unsettled or allow_unsettled)
                 and state is not None
                 and not state.load_failed
                 and state.hint is None
@@ -428,9 +526,11 @@ class DirectGuardManager(OffloadingManager):
                     key
                     for key in keys
                     if key not in self._local_ready
+                    or (unsettled and self._client.owners.get(key) != 15)
                     or key in state.misses
                     or key in state.inflight
                     or key in state.queued
+                    or (unsettled and key in state.deferred_requery)
                     or (
                         key in state.statuses
                         and state.statuses[key] != ("HIT", "LOCAL_G2")
@@ -451,6 +551,8 @@ class DirectGuardManager(OffloadingManager):
             if self._active_stores <= 0:
                 raise RuntimeError("Unpaired direct store completion")
             self._active_stores -= 1
+            if not success:
+                self._store_candidates = None
             # A failed store can also have evicted keys. The same barrier
             # applies even if its original request is already gone.
             if not self._active_stores:
@@ -502,7 +604,7 @@ class DirectGuardManager(OffloadingManager):
                 self._store_poll_id = None
             query = self._queries.pop(response.id, None)
             if query is not None:
-                request_id, state, keys, epoch, expires_at = query
+                request_id, state, keys, epoch, expires_at, ahead = query
                 state.inflight.difference_update(keys)
             if query is not None and response.error is None:
                 if len(response.statuses) != len(keys):
@@ -558,8 +660,21 @@ class DirectGuardManager(OffloadingManager):
                             and state.hint_scope is not None
                             and not state.hint_scope.allows(key)
                         ):
+                            if ahead:
+                                continue
                             status, tier = "MISS", None
-                        if status == "MISS":
+                        # A speculative miss on an authorized hash may race
+                        # prefetch or an expiring remote proof. Retry on demand.
+                        # Only an unhinted suffix may cache a bounded negative.
+                        if ahead and status == "MISS" and state.hint_scope.allows(key):
+                            continue
+                        if ahead == 1 and status == "FETCHING":
+                            # A cold remote query starts asynchronously. Try
+                            # once more at a normal scheduler boundary. Merge
+                            # with demand if it has already arrived.
+                            state.queued[key] = None
+                            state.recheck_ahead = True
+                        if status == "MISS" and not ahead:
                             state.misses.add(key)
                         else:
                             state.observations_expire_at = (
@@ -573,6 +688,21 @@ class DirectGuardManager(OffloadingManager):
                                     self, state, key, (status, tier), sent, valid_until
                                 )
                         state.known.add(key)
+                if ahead:
+                    ready = sum(
+                        state.statuses.get(k, (None,))[0] in ("HIT", "FETCHABLE")
+                        for k in keys
+                    )
+                    row = dict(
+                        request=request_id,
+                        attempt=ahead,
+                        queried=len(keys),
+                        ready=ready,
+                    )
+                    print(
+                        "DIRECT_QUERY_AHEAD " + msgspec.json.encode(row).decode(),
+                        flush=True,
+                    )
             if query is not None:
                 for key in keys:
                     if key in state.deferred_requery:
@@ -593,6 +723,7 @@ class DirectGuardManager(OffloadingManager):
                 ):
                     raise ValueError("invalid inventory event")
                 if event["removed"]:
+                    self._store_candidates = None
                     if self._inventory_gate and tier == "LOCAL_G2":
                         self._local_ready.difference_update(keys)
                         if self._early.probe_all:
@@ -603,6 +734,8 @@ class DirectGuardManager(OffloadingManager):
                             state.statuses.pop(key, None)
                         self._forget_unused(state, keys)
                 elif self._inventory_gate and tier == "LOCAL_G2":
+                    if self._store_candidates is not None:
+                        self._charge_stores(keys)
                     self._local_ready.update(keys)
                 self._fast_local.update(self, event, sent)
                 if (
@@ -633,6 +766,35 @@ class DirectGuardManager(OffloadingManager):
                 add_rows(self._stats, response.stats)
             if response.error is not None:
                 raise RuntimeError(f"direct worker metadata error: {response.error}")
+
+    def _send_pending(self, request_id, state, *, ahead=0):
+        if state.hint_pending:
+            self._controls.add(
+                self._client.request("hint", request_id, hint=state.hint)
+            )
+            state.hint_pending = False
+            state.ready_sent = True
+        if state.queued:
+            keys = tuple(islice(state.queued, self._query_batch_keys))
+            expires_at = self._clock() + self._status_ttl
+            rid = self._client.request("query", request_id, keys)
+            if state.recheck_ahead:
+                state.recheck_ahead = False
+                ahead = 2
+            self._queries[rid] = (
+                request_id,
+                state,
+                keys,
+                self._epoch,
+                expires_at,
+                ahead,
+            )
+            state.inflight.update(keys)
+            for key in keys:
+                del state.queued[key]
+            if self._telemetry:
+                self._stats.increase_counter(METADATA_QUERIES)
+                self._stats.increase_counter(METADATA_KEYS, len(keys))
 
     def on_schedule_end(self, context):
         if self._closed:
@@ -674,29 +836,8 @@ class DirectGuardManager(OffloadingManager):
                         )
                 if state.ready_eligible:
                     self._ready.dispatch(self, state)
-                if state.hint_pending:
-                    self._controls.add(
-                        self._client.request("hint", request_id, hint=state.hint)
-                    )
-                    state.hint_pending = False
-                    state.ready_sent = True
-                if state.queued:
-                    keys = tuple(islice(state.queued, self._query_batch_keys))
-                    expires_at = self._clock() + self._status_ttl
-                    rid = self._client.request("query", request_id, keys)
-                    self._queries[rid] = (
-                        request_id,
-                        state,
-                        keys,
-                        self._epoch,
-                        expires_at,
-                    )
-                    state.inflight.update(keys)
-                    for key in keys:
-                        del state.queued[key]
-                    if self._telemetry:
-                        self._stats.increase_counter(METADATA_QUERIES)
-                        self._stats.increase_counter(METADATA_KEYS, len(keys))
+                if state.hint_pending or state.queued:
+                    self._send_pending(request_id, state)
                 if state.touched:
                     keys = tuple(state.touched)
                     self._controls.add(self._client.request("touch", request_id, keys))
@@ -749,6 +890,7 @@ class DirectGuardManager(OffloadingManager):
             self._fast_local.close()
             self._ready.close()
             self._early.close()
+            self._store_candidates = None
             self._requests.clear()
             self._queries.clear()
             self._controls.clear()

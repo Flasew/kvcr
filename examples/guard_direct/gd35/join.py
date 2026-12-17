@@ -2,12 +2,42 @@
 # SPDX-License-Identifier: Apache-2.0
 """One productive decode step to join short reserved suffixes on vLLM 0.35."""
 
+import os
+
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.scheduler import PauseState, RequestStatus, Scheduler
 
 
 class _Join:
     _previous_hold = False
+    _held_steps = 0
+    _allow_loads = False
+
+    def _build_kv_connector_meta(self, connector, scheduler_output):
+        meta = super()._build_kv_connector_meta(connector, scheduler_output)
+        if os.getenv("D35_EARLY_READERS") == "1":
+            from .early_readers import certify
+
+            certify(self, connector, scheduler_output, meta)
+        return meta
+
+    def _handle_blocked_waiting_request(self, request):
+        # The native throttle stops at the first local multi-token prefill.
+        # Leave a healthy short restore at the head of kv_holding_waiting
+        # via the scheduler's skip_request instead of promoting it just to
+        # stop there. Later async loads can then start during this pass.
+        if (
+            self._allow_loads
+            and request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+            and not request.num_preemptions
+            and request.request_id in self.finished_recving_kv_req_ids
+            and request.request_id not in self.failed_recving_kv_req_ids
+            and request.request_id not in self.deferred_loads
+            and request.request_id not in self._aborted_kv_loads
+            and 1 < request.num_tokens - request.num_computed_tokens < 4096
+        ):
+            return False
+        return super()._handle_blocked_waiting_request(request)
 
     def _has_decode(self):
         # The native pass advances current_step before checking cadence.
@@ -34,6 +64,7 @@ class _Join:
         ):
             return False
         ready = 0
+        multi = os.getenv("D35_MULTI_JOIN") == "1"
         pending = False
         for req in self.kv_holding_waiting:
             rid = req.request_id
@@ -49,15 +80,106 @@ class _Join:
             # completion and keeps every reservation and queue position.
             left = req.num_tokens - req.num_computed_tokens
             if rid in self.finished_recving_kv_req_ids:
-                if not 1 < left < 4096 or ready:
+                if not 1 < left < 4096 or (ready and not multi):
                     return False
-                ready += 1
+                ready += left
+                if ready >= 4096:
+                    return False
             elif 1 < left < 4096:
                 pending = True
-        return ready == 1 and pending
+        return bool(ready) and pending
+
+    def _window(self, limit):
+        """Defer new multi-token compute, never an existing prefill chunk."""
+        if limit not in (1, 2, 3, 4):
+            raise ValueError("D35_JOIN_WINDOW must be 1 to 4, or unset")
+        if (
+            self._held_steps >= limit
+            or not (self.waiting or self.kv_holding_waiting)
+            or self._pause_state != PauseState.UNPAUSED
+            or self.ec_connector is not None
+            or self.pp_microbatch_cap is not None
+            or self.vllm_config.speculative_config is not None
+            or self.max_num_scheduled_tokens < 5
+            or self.scheduler_config.max_num_batched_tokens < 5
+            or self._aborted_kv_loads
+            or self.failed_recving_kv_req_ids
+            or self.deferred_loads
+            or any(r.is_prefill_chunk for r in self.running)
+        ):
+            return False
+        # _handle_blocked_waiting_request may already have promoted a
+        # load to WAITING on an earlier pass without allocating compute.
+        work = bool(self.waiting)
+        for req in self.kv_holding_waiting:
+            if req.num_preemptions:
+                return False
+            if req.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
+                work |= req.request_id in self.finished_recving_kv_req_ids
+            elif req.status == RequestStatus.WAITING:
+                work = True
+            else:
+                return False
+        return (
+            work
+            and sum(
+                self.current_step + 1 >= r.next_decode_eligible_step
+                and not self._needs_no_more_steps(r)
+                and r.num_tokens_with_spec + r.num_output_placeholders
+                > r.num_computed_tokens
+                for r in self.running
+            )
+            >= 5
+        )
+
+    def _partner(self):
+        """Wait for short work only when there is a signal it could join."""
+        ready = 0
+        pending = False
+        for req in self.kv_holding_waiting:
+            if req.status != RequestStatus.WAITING_FOR_REMOTE_KVS:
+                return False
+            left = req.num_tokens - req.num_computed_tokens
+            if not 1 < left < 4096:
+                return False
+            if req.request_id in self.finished_recving_kv_req_ids:
+                ready += left
+            else:
+                pending = True
+        if ready >= 4096:
+            return False
+        if ready and pending:
+            return True
+        if not self.waiting:
+            return False
+        head = self.waiting.peek_request()
+        if head.status != RequestStatus.WAITING or head.num_preemptions:
+            return False
+        free = self.kv_cache_manager.block_pool.get_num_free_blocks()
+        if ready + head.num_prompt_tokens > free * self.block_size:
+            return False
+        if ready:
+            # Allow one look at the ordinary queue. Extend only if a new
+            # short restore was actually admitted and remains outstanding.
+            return not self._held_steps
+        if not (
+            pending
+            or self.finished_req_ids
+            or any(self._needs_no_more_steps(r) for r in self.running)
+        ):
+            return False
+        # Probe only. This function never pins or allocates GPU pages.
+        cached = self.kv_cache_manager.get_num_cached_tokens(head)
+        return 1 < head.num_prompt_tokens - cached < 4096
 
     def schedule(self, throttle_prefills=False):
-        hold = not throttle_prefills and self._can_join()
+        window = os.getenv("D35_JOIN_WINDOW")
+        hold = not throttle_prefills and (
+            self._window(int(window)) if window else self._can_join()
+        )
+        if hold and window and os.getenv("D35_PARTNER") == "1":
+            hold = self._partner()
+        self._held_steps = self._held_steps + 1 if hold else 0
         self._previous_hold = hold
         if not hold:
             return super().schedule(throttle_prefills=throttle_prefills)
@@ -65,9 +187,11 @@ class _Join:
         # saturation. Restore that observation, even on an exception.
         old = self.prefill_capacity_bound
         self.prefill_capacity_bound = False
+        self._allow_loads = bool(window) and os.getenv("D35_SCAN_LOADS") == "1"
         try:
             return super().schedule(throttle_prefills=True)
         finally:
+            self._allow_loads = False
             self.prefill_capacity_bound = old
 
 

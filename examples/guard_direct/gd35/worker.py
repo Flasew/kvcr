@@ -126,6 +126,7 @@ class DirectIOActor(threading.Thread):
         self.load_order = deque()
         self.executor = None
         self.fanout = None
+        self.readers = None
         self.operation_jobs = {}
         self.inventory = []
         self.pending_stats = {}
@@ -462,10 +463,21 @@ class DirectIOActor(threading.Thread):
                 break
             if job.job_id in self.jobs:
                 raise ValueError("Duplicate live direct GPU job")
+            if job.reader_seq is not None:
+                # vLLM reserves unfinished load destinations and flushes
+                # stores against reused blocks before submit_load. Check the
+                # actor's actual outstanding transfers before accepting them.
+                pages = set(job.full_mapping.values())
+                if any(
+                    not pages.isdisjoint((other.full_mapping or other.mapping).values())
+                    for other in self.jobs.values()
+                ):
+                    raise RuntimeError("Early restore aliases a live GPU transfer")
             self.jobs[job.job_id] = job
             if job.full_mapping is not None:
                 self.load_order.append(job.job_id)
-                job.stripes.extend(stripes(job.full_mapping, self.stripe_limit))
+                if job.owner_slots is None:
+                    job.stripes.extend(stripes(job.full_mapping, self.stripe_limit))
 
     def _launch(self):
         from kvcr.types import MemoryRef
@@ -481,7 +493,9 @@ class DirectIOActor(threading.Thread):
             else:
                 job = loads.popleft()
                 self._load_streak += 1
-            if job.ready_ns is None:
+            # A local fetch claims a host slot without touching the GPU.
+            # Uncertified readers still wait at _advance_exchanges before DMA.
+            if job.ready_ns is None and not job.early_claims:
                 if not job.ready_event.query():
                     continue
                 job.ready_ns = time.monotonic_ns()
@@ -493,22 +507,28 @@ class DirectIOActor(threading.Thread):
                 self.stripe_limit if job.full_mapping is not None else self.chunk_limit
             )
             keys = job.unsent[:limit]
-            refs = {
-                key: [
-                    MemoryRef(
-                        end_point_name=self.agent,
-                        label=label,
-                        element_index=job.mapping[key],
-                    )
-                    for label in self.layout.labels
-                ]
-                for key in keys
-            }
-            handle = (
-                self.client.deposit(refs, expected_layout=list(self.layout.labels))
-                if job.kind == "store"
-                else self.client.deliver(refs, job.request_id)
-            )
+            if job.owner_slots is not None:
+                # No request or peer hint. Fetch claims only ready local slots.
+                handle = self.client.fetch(
+                    keys, expected_layout=list(self.layout.labels)
+                )
+            else:
+                refs = {
+                    key: [
+                        MemoryRef(
+                            end_point_name=self.agent,
+                            label=label,
+                            element_index=job.mapping[key],
+                        )
+                        for label in self.layout.labels
+                    ]
+                    for key in keys
+                }
+                handle = (
+                    self.client.deposit(refs, expected_layout=list(self.layout.labels))
+                    if job.kind == "store"
+                    else self.client.deliver(refs, job.request_id)
+                )
             job.add_operation(handle, keys)
             del job.unsent[: len(keys)]
             self.operation_jobs[handle] = job
@@ -534,8 +554,23 @@ class DirectIOActor(threading.Thread):
                     continue
                 if not gate.ready():
                     return
-            if not job.ready_event.query():
-                return
+            if job.ready_event is not None:
+                if not job.ready_event.query():
+                    return
+                if job.early_claims and job.ready_ns is None:
+                    job.ready_ns = time.monotonic_ns()
+            if job.owner_slots is not None:
+                if not job.releasable(self.hazards):
+                    return
+                job.exchanges.append(
+                    self.executor.submit(
+                        self.readers.exchange,
+                        job.job_id,
+                        job.full_mapping,
+                        job.owner_slots,
+                        bool(job.failed),
+                    )
+                )
             while job.stripes:
                 stripe = job.stripes[0]
                 if not job.pending_keys.isdisjoint(stripe) or self.hazards.blocks(
@@ -563,6 +598,8 @@ class DirectIOActor(threading.Thread):
             job = self.operation_jobs.get(handle)
             if job is None:
                 raise RuntimeError("Unowned KVCR API completion")
+            if job.owner_slots is not None:
+                job.retain(entries, self.agent, self.layout.labels[0])
             job.complete(handle, entries)
             if handle not in job.batches:
                 del self.operation_jobs[handle]
@@ -571,10 +608,16 @@ class DirectIOActor(threading.Thread):
             if not job.releasable(self.hazards):
                 continue
             if job.full_mapping is not None:
-                if job.stripes or not all(f.done() for f in job.exchanges):
+                if (
+                    job.stripes
+                    or (job.owner_slots is not None and not job.exchanges)
+                    or not all(f.done() for f in job.exchanges)
+                ):
                     continue
                 results = [f.result() for f in job.exchanges]
                 job.exchange_failed |= not all(results)
+                if job.owner_slots is not None:
+                    job.release(self.client)
             elif job.kind == "load":
                 self.visibility.complete_reads()
             result = job.result()
@@ -587,6 +630,15 @@ class DirectIOActor(threading.Thread):
                 if gate is not None
                 else {}
             )
+            if job.owner_slots is not None:
+                if job.early_claims:
+                    timings.update(early_claims=True, reader_seq=job.reader_seq)
+                timings.update(
+                    shared_claims=len(job.owner_slots),
+                    shared_h2d_bytes=0
+                    if job.exchange_failed
+                    else len(job.full_mapping) * job.page_bytes,
+                )
             print(
                 "DIRECT_JOB",
                 json.dumps(
@@ -635,6 +687,12 @@ class DirectIOActor(threading.Thread):
             )
             if self.single:
                 self.fanout = Fanout(self.config.parallel.rank, self.layout)
+                if os.getenv("D35_READERS") == "1":
+                    from .readers import SharedReaders
+
+                    self.readers = SharedReaders(
+                        self.config.parallel.rank, self.layout, self.client
+                    )
                 self.executor = ThreadPoolExecutor(
                     max_workers=1, thread_name_prefix="mla"
                 )
@@ -672,6 +730,11 @@ class DirectIOActor(threading.Thread):
                 self.executor.shutdown(wait=True, cancel_futures=True)
             if self.client is not None:
                 try:
+                    if self.readers is not None:
+                        if self.error or self.jobs:
+                            _RETAINED_NONQUIESCENT_WORKERS.append(self)
+                            raise RuntimeError("Retaining failed TP reader and claims")
+                        self.readers.close()
                     if self.fanout is not None:
                         self.fanout.close()
                     self.client.close()
@@ -690,6 +753,8 @@ class DirectIOActor(threading.Thread):
 
 class DirectGuardWorker(OffloadingWorker):
     forward_gate: ForwardGate | None = None
+    use_readers = False
+    reader_meta = None
 
     def __init__(self, config, kv_caches):
         self.layout = PackedLayout(config, kv_caches)
@@ -724,8 +789,24 @@ class DirectGuardWorker(OffloadingWorker):
                     raise ValueError("Duplicate GPU destination in replicated MLA load")
                 full_mapping = mapping
             mapping = {k: row for k, row in mapping.items() if owner(k) == rank}
-        ready = torch.cuda.Event()
-        ready.record(torch.cuda.current_stream(self.layout.device_index))
+        shared = self.use_readers and kind == "load"
+        if shared and (
+            full_mapping is None
+            or self.forward_gate is not None
+            or self.actor.readers is None
+            or getattr(spec, "hint", None) is not None
+        ):
+            raise RuntimeError("Invalid shared reader restore")
+        early = shared and self.reader_meta is not None
+        seq = getattr(self.reader_meta, "_gd35_reader_seq", None) if early else None
+        if seq is not None:
+            ids = self.reader_meta.load_jobs[job_id].dst_spec.block_ids.tolist()
+            if not 0 < seq[1] < seq[0] or ids != list(full_mapping.values()):
+                raise RuntimeError("Early restore differs from certified GPU pages")
+            ready = None
+        else:
+            ready = torch.cuda.Event()
+            ready.record(torch.cuda.current_stream(self.layout.device_index))
         job = IOJob(
             job_id,
             kind,
@@ -736,6 +817,9 @@ class DirectGuardWorker(OffloadingWorker):
             self.layout.page_bytes,
             full_mapping=full_mapping,
             forward_gate=self.forward_gate if kind == "load" else None,
+            owner_slots={} if shared else None,
+            early_claims=early,
+            reader_seq=seq,
         )
         self.actor.incoming.put(job, timeout=5)
         self._active.add(job_id)
@@ -746,7 +830,9 @@ class DirectGuardWorker(OffloadingWorker):
         return self._submit(job_id, "store", dst_spec, src_spec)
 
     def submit_load(self, job_id, src_spec, dst_spec, expedited=False):
-        if self.forward_gate is not None and (expedited or not self.actor.single):
+        if (self.forward_gate is not None or self.use_readers) and (
+            expedited or not self.actor.single
+        ):
             raise RuntimeError("Only single-copy async loads can overlap forward")
         return self._submit(job_id, "load", src_spec, dst_spec)
 

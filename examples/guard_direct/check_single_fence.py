@@ -236,6 +236,56 @@ class FenceTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "repeated"):
             self.connector.start_load_kv(None)
 
+    @patch.dict(os.environ, D35_NEXT_FENCE="1")
+    def test_deferred_fence_runs_before_next_forward(self):
+        self.failed = {5}
+        m = self.dispatch(self.metadata())
+        c = self.connector
+        c.handle_preemptions(m)
+        c._connector_metadata = m
+        c.start_load_kv(None)
+        self.assertEqual(self.trace, [2, *self.loads])
+        self.assertEqual(self.bridge.get_finished(set()), (set(), set()))
+        c.handle_preemptions(self.metadata())
+        self.assertEqual(self.trace, [2, *self.loads, set(self.loads)])
+        self.assertIsNone(c._previous_exchange)
+        self.assertEqual(self.bridge.get_finished(set()), (set(), {"7", "1", "5", "3"}))
+        self.assertEqual(self.bridge.take_failed_recving(), {"5"})
+        self.assertEqual(self.bridge.get_finished(set()), (set(), set()))
+
+    @patch.dict(os.environ, D35_NEXT_FENCE="1")
+    def test_poll_drained_before_next_fence(self):
+        m = self.dispatch(self.metadata())
+        c = self.connector
+        c.handle_preemptions(m)
+        c._connector_metadata = m
+        c.start_load_kv(None)
+        for job in self.loads:
+            self.worker.actor.completed.put(DirectResult(job, True, 64, 0.1, "load"))
+        self.assertEqual(self.bridge.get_finished(set()), (set(), {"7", "1", "5", "3"}))
+        c.handle_preemptions(self.metadata())
+        self.assertEqual(self.bridge.get_finished(set()), (set(), set()))
+
+    @patch.dict(os.environ, D35_READERS="1")
+    def test_only_pure_local_ready_batches_use_shared_readers(self):
+        m = self.metadata()
+        for j in m.load_jobs.values():
+            j.src_spec.hint = None
+        m = self.dispatch(m)
+        self.assertTrue(m._gd35_readers)
+        m.load_jobs[7].src_spec.hint = {"peer": True}
+        self.assertFalse(self.dispatch(m)._gd35_readers)
+        m.load_jobs[7].src_spec.hint = None
+        m = self.dispatch(m)
+        c = self.connector
+        c.handle_preemptions(m)
+        c._connector_metadata = m
+        c.start_load_kv(None)
+        self.assertFalse(self.worker.use_readers)
+        self.assertIsNone(self.worker.forward_gate)
+        self.assertIsNone(c._overlap_meta)
+        self.assertEqual(self.trace, [2, *self.loads])
+
     def test_overlap_requires_safe_pages_and_geometry(self):
         m = self.metadata()
         with self.assertRaisesRegex(RuntimeError, "aliases"):
@@ -286,6 +336,66 @@ class FenceTest(unittest.TestCase):
 
 
 class ExchangeTest(unittest.TestCase):
+    def shared_pending(self):
+        cfg = NS(parallel=NS(rank=0), extra_config={"direct_mla_single": True})
+        actor = stub.worker.DirectIOActor(cfg, NS(labels=["kv"]), visibility=Mock())
+        actor.readers = Mock()
+        actor.executor = Mock()
+        done = actor.executor.submit.return_value = Future()
+        actor.client = Mock()
+        actor.client.fetch.return_value = 10
+        actor.client.release.return_value = [(0, True)]
+        key = b"\x00abcd"
+        full = {key: 10, b"\x01abcd": 11}
+        actor.incoming.put(
+            IOJob(
+                7,
+                "load",
+                "rid",
+                {key: 10},
+                NS(query=lambda: True),
+                None,
+                64,
+                full_mapping=full,
+                owner_slots={},
+            )
+        )
+        actor._ingest()
+        actor._launch()
+        actor.client.fetch.assert_called_once_with([key], expected_layout=["kv"])
+        actor.client.deliver.assert_not_called()
+        ref = NS(label="kv", element_index=0, end_point_name=actor.agent)
+        result = NS(success=True, descriptors=[ref], release_handle=0)
+        actor.client.poll_completed.return_value = [(10, {key: result})]
+        actor._poll()
+        actor.client.poll_completed.return_value = []
+        actor.executor.submit.assert_called_once_with(
+            actor.readers.exchange, 7, full, {key: 0}, False
+        )
+        actor.client.release.assert_not_called()
+        self.assertTrue(actor.completed.empty())
+        return actor, done
+
+    def test_release_only_after_all_readers(self):
+        for success in (True, False):
+            actor, done = self.shared_pending()
+            done.set_result(success)
+            with patch("builtins.print"):
+                actor._poll()
+            actor.client.release.assert_called_once_with([0])
+            result = actor.completed.get_nowait()
+            self.assertIs(result.success, success)
+            self.assertEqual(result.failed_block_ids, () if success else (10, 11))
+
+    def test_reader_fault_retains_claim_and_gpu_job(self):
+        actor, done = self.shared_pending()
+        done.set_exception(RuntimeError("unconfirmed reader"))
+        with self.assertRaisesRegex(RuntimeError, "unconfirmed reader"):
+            actor._poll()
+        self.assertTrue(actor.completed.empty())
+        actor.client.release.assert_not_called()
+        self.assertEqual(actor.jobs[7].claims, {0})
+
     def owner_load(self):
         cfg = NS(parallel=NS(rank=0), extra_config={"direct_mla_single": True})
         key = b"\x00abcd"

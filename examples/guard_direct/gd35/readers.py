@@ -1,0 +1,283 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""TP4 copies from claimed Guard slots into each reader's own GPU pages.
+
+The owner keeps each public fetch claim until exchange returns. A mapping
+protects the backing file, never the contents of an individual slot. A lost
+peer or ambiguous copy is fatal to the entire TP group. Never close a failed
+reader or release its claims while another rank could still be reading.
+"""
+
+import hashlib
+import json
+import os
+import socket
+import time
+from contextlib import ExitStack
+from pathlib import Path
+
+import msgspec
+
+from .local_batch import _Batch, _Cuda
+from .ownership import owner
+
+_RANKS = range(4)
+_TIMEOUT = 180
+_PACKET = 32 * 1024
+_RETAINED = []
+
+
+def _segments(rank, slots):
+    # Ranks 0,1 live on the first CPU and 2,3 on the second. Each wave
+    # starts on a different owner per rank, alternating NUMA sockets.
+    for base in range(0, max(map(len, slots.values())), 4):
+        for delta in (0, 2, 1, 3):
+            i = rank ^ delta
+            if base < len(slots[i]):
+                yield i, base, base + 4
+
+
+def _socket():
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    sock.settimeout(_TIMEOUT)
+    return sock
+
+
+def _connect(rank, resources):
+    """One duplex socket per pair in the launcher's private directory."""
+    root = Path(os.environ["DIRECT_RUN_DIR"])
+    paths = [str(root / f"readers-{i}") for i in _RANKS]
+    peers = {}
+    with _socket() as listener:
+        listener.bind(paths[rank])
+        listener.listen(4)
+        deadline = time.monotonic() + _TIMEOUT
+        for i in range(rank):
+            peer = resources.enter_context(_socket())
+            while True:
+                try:
+                    peer.connect(paths[i])
+                    break
+                except (FileNotFoundError, ConnectionRefusedError):
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.02)
+            peer.sendall(bytes([rank]))
+            peers[i] = peer
+        for _ in range(3 - rank):
+            peer = resources.enter_context(listener.accept()[0])
+            peer.settimeout(_TIMEOUT)
+            (i,) = peer.recv(2)
+            if not rank < i < 4 or i in peers:
+                raise RuntimeError("Invalid TP4 reader handshake")
+            peers[i] = peer
+    return peers
+
+
+class SharedReaders:
+    """One ordered executor per rank, completely independent of model NCCL."""
+
+    def __init__(self, rank, layout, client):
+        local = client._pool_hold
+        if not (
+            isinstance(local, _Batch)
+            and local.pinned
+            and rank in _RANKS
+            and local.rank == rank
+            and local.gpu.device_Id == layout.device_index
+            and local.gpu.addr == layout.regions[0]["addr"]
+            and local.gpu.count == layout.count
+            and local.size == layout.page_bytes == local.gpu.stride
+            and layout.labels == (local.gpu.label,)
+        ):
+            raise ValueError("Shared reads require the pinned, packed TP4 layout")
+        self.rank = rank
+        self.device = layout.device_index
+        self.size = local.size
+        self.gpu = local.gpu
+        self.capacity = local.host.count
+        self.cuda = _Cuda(self.device)
+        self.connections = ExitStack()
+        self.attachments = []
+        self.addresses = {rank: local.addr}
+        self.pending = None
+        self.active = self.poisoned = self.closed = False
+        self.jobs = self.pages = self.misses = 0
+        self.striped = os.getenv("D35_STRIPED_H2D") == "1"
+        try:
+            self.peers = _connect(rank, self.connections)
+            self._map(local)
+            self._barrier(b"pinned")
+        except BaseException:
+            self.close()
+            raise
+        self._report("start")
+
+    def _gather(self, payload):
+        if len(payload) > _PACKET:
+            raise ValueError("TP4 reader packet too large")
+        for peer in self.peers.values():
+            if peer.send(payload) != len(payload):
+                raise RuntimeError("Incomplete TP4 reader send")
+        results = {self.rank: payload}
+        for i, peer in self.peers.items():
+            data = peer.recv(_PACKET + 1)
+            if not data or len(data) > _PACKET:
+                raise RuntimeError("Lost TP4 reader or oversized packet")
+            results[i] = data
+        return results
+
+    def _barrier(self, tag):
+        if any(entry != tag for entry in self._gather(tag).values()):
+            raise RuntimeError("Mismatched TP4 reader phase")
+
+    def _map(self, local):
+        from kvcr.service.memory import KVCRPoolAttachment, KVCRPoolSpec
+
+        attachment = local.hold._attachment
+        spec = attachment._spec
+        if (
+            attachment.data_address != local.addr
+            or spec.data_bytes // self.size != self.capacity
+        ):
+            raise ValueError("Unexpected Guard slot region")
+        geometry = (self.gpu.label, self.size, spec.data_bytes)
+        hello = msgspec.msgpack.encode((self.rank, geometry, spec))
+        seen = set()
+        for i, record in self._gather(hello).items():
+            peer, shape, other = msgspec.msgpack.decode(
+                record, type=tuple[int, tuple[str, int, int], KVCRPoolSpec]
+            )
+            identity = (other.device, other.inode)
+            if (
+                peer != i
+                or shape != geometry
+                or other.data_bytes != spec.data_bytes
+                or identity in seen
+            ):
+                raise ValueError("Mismatched or aliased TP4 reader pools")
+            seen.add(identity)
+            if i != self.rank:
+                # attach checks device, inode, file mode, size and shared lock.
+                mapping = KVCRPoolAttachment.attach(other)
+                address = mapping.data_address
+                if self.cuda.rt.cudaHostRegister(address, other.data_bytes):
+                    self.cuda.rt.cudaGetLastError()
+                    mapping.close()
+                    raise RuntimeError("Cannot pin peer Guard pool")
+                self.attachments.append(mapping)
+                self.addresses[i] = address
+
+    def exchange(self, job_id, full_mapping, owner_slots, failed):
+        """Return False for a coordinated miss. Any exception poisons the group."""
+        if self.closed or self.active or self.poisoned:
+            raise RuntimeError("TP4 reader cannot accept another exchange")
+        self.active = True
+        try:
+            return self._exchange(job_id, full_mapping, owner_slots, failed)
+        except BaseException:
+            self.poisoned = True
+            _RETAINED.append(self)
+            self.connections.close()
+            raise
+        finally:
+            self.active = False
+
+    def _exchange(self, job_id, full_mapping, owner_slots, failed):
+        groups = [[] for _ in _RANKS]
+        indices = set(full_mapping.values())
+        if not (
+            full_mapping
+            and len(indices) == len(full_mapping)
+            and all(type(k) is int and 0 < k < self.gpu.count for k in indices)
+        ):
+            raise ValueError("Invalid TP4 reader destination")
+        for key in full_mapping:
+            groups[owner(key)].append(key)
+        mine = groups[self.rank]
+        if set(owner_slots) - set(mine):
+            raise ValueError("Claim belongs to another job or owner")
+        # Each rank has its own physical GPU page numbers. Compare ordered
+        # keys rather than destinations. Fetch completions can arrive in any order.
+        digest = hashlib.blake2b(
+            msgspec.msgpack.encode(tuple(full_mapping)), digest_size=16
+        ).digest()
+        slots = [] if failed else [owner_slots[k] for k in mine]
+        payload = msgspec.msgpack.encode((job_id, digest, bool(failed), slots))
+        peer_slots = {}
+        missed = False
+        for i, record in self._gather(payload).items():
+            job, identity, miss, offsets = msgspec.msgpack.decode(
+                record, type=tuple[int, bytes, bool, list[int]]
+            )
+            if job != job_id or identity != digest:
+                raise RuntimeError("Divergent TP4 reader schedule")
+            if miss:
+                missed = True
+                continue
+            if (
+                len(offsets) != len(groups[i])
+                or len(set(offsets)) != len(offsets)
+                or any(k < 0 or k >= self.capacity for k in offsets)
+            ):
+                raise ValueError("Invalid Guard slots")
+            peer_slots[i] = offsets
+        if missed:
+            self.misses += 1
+            return False
+        segments = (
+            _segments(self.rank, peer_slots)
+            if self.striped
+            else ((i, 0, len(v)) for i, v in peer_slots.items())
+        )
+        sources, destinations = [], []
+        for i, lo, hi in segments:
+            for key, slot in zip(groups[i][lo:hi], peer_slots[i][lo:hi], strict=True):
+                sources.append(self.addresses[i] + slot * self.size)
+                destinations.append(self.gpu.addr + full_mapping[key] * self.size)
+        if len(sources) != len(full_mapping):
+            raise RuntimeError("Incomplete TP4 reader batch")
+
+        # No active model page aliases these destinations. Only the owner
+        # actor releases its claims, after all readers have finished DMA.
+        self.cuda.torch.cuda.set_device(self.device)
+        self.pending = self.cuda.prepare("deliver", sources, destinations, self.size)
+        self.cuda.launch(self.pending)
+        self.pending.event.synchronize()
+        self.pending = None
+        self._barrier(b"done" + digest)
+        self.jobs += 1
+        self.pages += len(sources)
+        return True
+
+    def _report(self, stage):
+        print(
+            "DIRECT_SHARED_READERS",
+            json.dumps(
+                dict(
+                    stage=stage,
+                    reader_rank=self.rank,
+                    striped=self.striped,
+                    jobs=self.jobs,
+                    misses=self.misses,
+                    pages=self.pages,
+                    h2d_bytes=self.pages * self.size,
+                )
+            ),
+            flush=True,
+        )
+
+    def close(self):
+        if self.closed:
+            return
+        if self.active or self.poisoned or self.pending is not None:
+            raise RuntimeError("Cannot unpin a failed or active TP4 reader")
+        self.connections.close()
+        while self.attachments:
+            mapping = self.attachments[-1]
+            if self.cuda.rt.cudaHostUnregister(mapping.data_address):
+                _RETAINED.append(self)
+                raise RuntimeError("Cannot unpin peer Guard pool")
+            self.attachments.pop().close()
+        self.closed = True
+        self._report("stop")

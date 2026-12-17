@@ -273,8 +273,23 @@ def main():
             UCX_REG_NONBLOCK_FALLBACK="n",
         )
         if smoke:
+            allow = set()
+            if not bench and env.get("D35_READERS") == "1":
+                # Preserve only the pinned-reader deployment proof. Never
+                # inherit router endpoints, policy flags or a real pool size.
+                allow = {
+                    "D35_READERS",
+                    "D35_EARLY_READERS",
+                    "D35_STRIPED_H2D",
+                    "D35_TP_BATCH",
+                    "D35_LOCAL_BATCH",
+                    "D35_FAMILY",
+                    "D35_ROLE",
+                    "D35_N196",
+                    "D35_RECEIPTS",
+                }
             for key in list(env):
-                if key.startswith("D35_"):
+                if key.startswith("D35_") and key not in allow:
                     del env[key]
             env["DIRECT_SMOKE"] = "1"
         else:

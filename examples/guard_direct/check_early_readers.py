@@ -1,0 +1,199 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""CPU checks of scheduling, TP worker submission, claims and DMA eligibility."""
+
+import os
+import pickle
+import unittest
+from concurrent.futures import Future
+from types import SimpleNamespace as NS
+from unittest.mock import Mock, patch
+
+import check_single_fence as fixtures
+import numpy as np
+from gd35.early_readers import certify
+from gd35.jobs import IOJob
+from gd35.worker import DirectGuardWorker, DirectIOActor
+
+
+class History(unittest.TestCase):
+    def setUp(self):
+        cache = NS(get_block_ids=lambda key: ([key, key + 1],))
+        self.connector = NS(_kv_cache_manager=cache)
+        self.scheduler = NS(
+            kv_cache_manager=cache,
+            kv_cache_config=NS(hisparse_host_num_blocks=None, kv_cache_groups=[0]),
+            current_step=0,
+            sched_step_seq=0,
+            processed_step_seq=0,
+            defer_block_free=True,
+            defer_async_loads=False,
+        )
+
+    def run_step(self, page, *, done, target=3, zero=None, copies=None, shared=True):
+        s = self.scheduler
+        s.current_step += 1
+        s.processed_step_seq = done
+        out = NS(
+            num_scheduled_tokens={page: 1} if page else {},
+            total_num_scheduled_tokens=int(bool(page)),
+            new_block_ids_to_zero=zero,
+            kv_cache_block_copies=copies,
+        )
+        m = NS(
+            _gd35_async=(9,),
+            _gd35_readers=shared,
+            load_jobs={9: NS(dst_spec=NS(block_ids=np.array([target])))},
+        )
+        certify(s, self.connector, out, m)
+        s.sched_step_seq += int(bool(page))
+        return getattr(pickle.loads(pickle.dumps(m)), "_gd35_reader_seq", None)
+
+    def test_current_and_prior_live_pages_expire_on_processed_sequence(self):
+        self.assertIsNone(self.run_step(1, done=0))
+        self.assertIsNone(self.run_step(2, done=1))
+        self.assertIsNone(self.run_step(4, done=1))
+        self.assertIsNone(self.run_step(8, done=1))
+        self.assertEqual(self.run_step(9, done=2), (5, 2))
+        self.assertEqual(set(self.scheduler._gd35_history[-1]), {3, 4, 5})
+
+    def test_idle_coalesces_zeroing_and_copy_pages_until_next_retirement(self):
+        self.run_step(20, done=0)
+        self.run_step(0, done=1, zero=[3])
+        self.run_step(0, done=1, copies=[NS(src_block_id=7, dst_block_id=8)])
+        self.assertIsNone(self.run_step(1, done=1))
+        self.assertIsNone(self.run_step(1, done=1, target=7))
+        self.assertIsNone(self.run_step(1, done=1, target=8))
+        self.assertEqual(self.run_step(1, done=2), (5, 2))
+        self.assertIsNone(self.run_step(1, done=4, zero=[3]))
+        self.assertIsNone(
+            self.run_step(1, done=5, copies=[NS(src_block_id=4, dst_block_id=3)])
+        )
+
+    def test_require_complete_history_and_eligible_shared_batch(self):
+        self.run_step(1, done=0)
+        self.assertIsNone(self.run_step(1, done=1, shared=False))
+        self.assertEqual(self.run_step(1, done=2), (3, 2))
+        self.scheduler.current_step += 1
+        self.assertIsNone(self.run_step(1, done=3))
+        self.assertIsNone(self.run_step(1, done=4))
+
+    def test_hisparse_and_missing_fences_fall_back(self):
+        self.run_step(1, done=0)
+        self.scheduler.kv_cache_config.hisparse_host_num_blocks = 100
+        self.assertIsNone(self.run_step(1, done=1))
+        self.scheduler.kv_cache_config.hisparse_host_num_blocks = None
+        self.scheduler.defer_block_free = False
+        self.assertIsNone(self.run_step(1, done=2))
+
+
+class Worker(unittest.TestCase):
+    key = b"\x00abcd"
+
+    def setUp(self):
+        self.cfg = NS(parallel=NS(rank=0), extra_config={"direct_mla_single": True})
+        layout = NS(
+            labels=["kv"],
+            page_bytes=64,
+            device_index=0,
+            map_indices=lambda keys, _: {self.key: 10},
+        )
+        self.actor = a = DirectIOActor(self.cfg, layout, visibility=Mock())
+        a.is_alive = lambda: True
+        a.readers = Mock()
+        a.executor = Mock()
+        a.executor.submit.return_value = Future()
+        a.client = Mock()
+        a.client.fetch.return_value = 10
+        self.worker = w = object.__new__(DirectGuardWorker)
+        w.actor = a
+        w.config = self.cfg
+        w.layout = layout
+        w._active = set()
+        w._finished = {}
+        w.use_readers = True
+        w.reader_meta = NS(load_jobs={7: NS(dst_spec=NS(block_ids=np.array([10])))})
+        self.spec = NS(keys=(self.key,), request_id="R", hint=None)
+        self.event = Mock()
+        self.event.query.return_value = False
+        self.make_event = self.enterContext(
+            patch("torch.cuda.Event", return_value=self.event)
+        )
+
+    def launch(self):
+        a = self.actor
+        self.worker.submit_load(7, self.spec, None)
+        a._ingest()
+        a._launch()
+        a.client.fetch.assert_called_once_with([self.key], expected_layout=["kv"])
+        ref = NS(label="kv", element_index=9, end_point_name=a.agent)
+        result = NS(success=True, descriptors=[ref], release_handle=2)
+        a.client.poll_completed.return_value = [(10, {self.key: result})]
+        a._poll()
+        a.client.poll_completed.return_value = []
+        a.client.release.assert_not_called()
+
+    def test_claims_only_without_proof(self):
+        self.launch()
+        self.event.record.assert_called_once()
+        self.actor.executor.submit.assert_not_called()
+        self.event.query.return_value = True
+        self.actor._poll()
+        self.actor.executor.submit.assert_called_once()
+
+    def test_omit_event_only_with_proof_keep_hazards(self):
+        self.worker.reader_meta._gd35_reader_seq = (3, 1)
+        self.actor.hazards.active[3] = {10}
+        self.launch()
+        self.make_event.assert_not_called()
+        self.actor.executor.submit.assert_not_called()
+        self.actor.hazards.active.clear()
+        self.actor._poll()
+        self.actor.executor.submit.assert_called_once()
+
+    def test_mismatch_between_physical_and_certified_pages(self):
+        self.worker.reader_meta._gd35_reader_seq = (3, 1)
+        self.worker.reader_meta.load_jobs[7].dst_spec.block_ids[0] = 9
+        with self.assertRaisesRegex(RuntimeError, "certified GPU pages"):
+            self.worker.submit_load(7, self.spec, None)
+        self.assertTrue(self.actor.incoming.empty())
+
+    def test_disallow_live_transfer_alias(self):
+        self.actor.jobs[5] = IOJob(
+            5, "store", "s", {self.key: 10}, self.event, None, 64
+        )
+        self.worker.reader_meta._gd35_reader_seq = (3, 1)
+        self.worker.submit_load(7, self.spec, None)
+        with self.assertRaisesRegex(RuntimeError, "aliases"):
+            self.actor._ingest()
+
+    @patch.dict(os.environ, D35_READERS="1", D35_EARLY_READERS="1")
+    def test_native_flush_before_early_claims(self):
+        f = fixtures.FenceTest()
+        f.setUp()
+        jobs = f.metadata()
+        for job in jobs.load_jobs.values():
+            job.src_spec.hint = None
+        m = f.dispatch(jobs)
+        m._gd35_reader_seq = (3, 1)
+        m.jobs_to_flush = {2}
+
+        def wait(ids):
+            self.assertEqual(ids, {2})
+            self.assertIsNone(f.worker.reader_meta)
+            f.trace.append("flushed")
+
+        def load(job, *args):
+            self.assertIs(f.worker.reader_meta, m)
+            f.trace.append(job)
+            return True
+
+        f.worker.submit_load = load
+        f.worker.wait = wait
+        f.connector.handle_preemptions(m)
+        self.assertEqual(f.trace, [2, "flushed", *f.loads])
+        self.assertIsNone(f.worker.reader_meta)
+
+
+if __name__ == "__main__":
+    unittest.main()

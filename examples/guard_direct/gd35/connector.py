@@ -15,6 +15,7 @@ class KVCRDirectGuardConnector(OffloadingConnector):
     """0.35 propagates failed_recving and per-job worker failures natively."""
 
     _overlap_meta = None
+    _previous_exchange = None
 
     @classmethod
     def kv_cache_access(cls, kv_transfer_config):
@@ -84,10 +85,20 @@ class KVCRDirectGuardConnector(OffloadingConnector):
         # The 0.35 MP executor pickles the connector metadata. Keep ordinary,
         # sync, mixed and no-forward steps on the unmodified submission path.
         meta._gd35_async = tuple(jobs)
+        if os.environ.get("D35_READERS") == "1":
+            # Decide once on the scheduler for all ranks. Mixed and hinted
+            # batches must keep their native peer delivery semantics.
+            meta._gd35_readers = all(j.src_spec.hint is None for j in jobs.values())
 
     def handle_preemptions(self, kv_connector_metadata):
         if self._overlap_meta is not None:
             raise RuntimeError("Previous Guard forward has not released its loads")
+        if self._previous_exchange is not None:
+            # The V2 runner calls this before the next model collective,
+            # including CUDA graph replay. Polling may already have drained
+            # some jobs. Waiting here neither consumes nor republishes them.
+            self.connector_worker.worker.wait(self._previous_exchange)
+            self._previous_exchange = None
         # vLLM submits deferred stores and flushes conflicting writes first.
         super().handle_preemptions(kv_connector_metadata)
         meta = kv_connector_metadata
@@ -103,12 +114,20 @@ class KVCRDirectGuardConnector(OffloadingConnector):
             or any(j.sync for j in meta.load_jobs.values())
         ):
             raise RuntimeError("Invalid pre-forward Guard load batch")
-        worker.forward_gate = ForwardGate()
+        shared = getattr(meta, "_gd35_readers", False)
+        worker.use_readers = shared
+        if shared and os.getenv("D35_EARLY_READERS") == "1":
+            worker.reader_meta = meta
+        if not shared:
+            worker.forward_gate = ForwardGate()
         try:
             bridge.start_kv_transfers(meta)
         except BaseException:
             worker.cancel_overlap()
             raise
+        finally:
+            worker.use_readers = False
+            worker.reader_meta = None
         self._overlap_meta = meta
 
     def start_load_kv(self, forward_context, **kwargs) -> None:
@@ -121,6 +140,10 @@ class KVCRDirectGuardConnector(OffloadingConnector):
             try:
                 if meta is not self._overlap_meta or tuple(jobs) != meta._gd35_async:
                     raise RuntimeError("Mismatched Guard post-forward metadata")
+                if getattr(meta, "_gd35_readers", False):
+                    # No model collective: let vLLM poll completions normally.
+                    # The worker reports a load only after its CPU barrier.
+                    return
                 # In vLLM 0.35's V2 GPU runner this follows forward and sampling.
                 # Native reads may finish early, but NCCL must follow the model.
                 worker.forward_gate.record(
@@ -134,6 +157,9 @@ class KVCRDirectGuardConnector(OffloadingConnector):
                 self._overlap_meta = None
             worker.forward_gate = None
             worker.actor.wakeup.set()
+            if os.environ.get("D35_NEXT_FENCE") == "1":
+                self._previous_exchange = set(jobs)
+                return
         else:
             if getattr(meta, "_gd35_async", None) is not None:
                 raise RuntimeError("Missing pre-forward submission or repeated release")

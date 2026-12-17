@@ -209,8 +209,22 @@ def exercise(rank, barrier, transfer, after_store=None):
                 torch.cuda.synchronize()
             barrier.wait()
             begin = time.monotonic_ns()
-            if not worker.submit_load(2 + iteration, load, ptrs(dst_rows)):
+            worker.use_readers = os.getenv("D35_READERS") == "1"
+            spec_target = GPULoadStoreSpec(dst_rows, [len(dst_rows)], [0])
+            target = resolve_device_pointers(spec_target, caches)
+            if worker.use_readers and os.getenv("D35_EARLY_READERS") == "1":
+                # Exercise the worker-side event-free path behind a real
+                # device sync. Scheduler history is tested separately.
+                from types import SimpleNamespace
+
+                torch.cuda.synchronize()
+                worker.reader_meta = SimpleNamespace(
+                    _gd35_reader_seq=(2, 1),
+                    load_jobs={2: SimpleNamespace(dst_spec=spec_target)},
+                )
+            if not worker.submit_load(2 + iteration, load, target):
                 raise RuntimeError("Load refused")
+            worker.reader_meta = None
             expect_success(2 + iteration, stored)
             if bench:
                 sample(rank, "load", iteration, stored, begin)
@@ -247,6 +261,7 @@ def exercise(rank, barrier, transfer, after_store=None):
                         raise RuntimeError(f"TP{rank} prefix of {n} rows failed")
                     job_id += 1
         if single and not bench:
+            worker.use_readers = False
             if os.environ.get("DIRECT_CHECK_OVERLAP") == "1":
                 from gd35.jobs import ForwardGate
 
@@ -280,6 +295,7 @@ def exercise(rank, barrier, transfer, after_store=None):
             expect_success(3, int(owner(keys[0]) == rank))
             # Four loads issued together, each with three empty ranks. Vary
             # destination slots by rank to catch a global page-ID assumption.
+            worker.use_readers = os.getenv("D35_READERS") == "1"
             slots = {i: dst_rows[(i + rank + 1) % count] for i in range(4)}
             for i, slot in slots.items():
                 sub = DirectSpec((keys[i],), get.req_id)

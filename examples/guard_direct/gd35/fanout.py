@@ -20,6 +20,10 @@ class Fanout:
         import torch.distributed as dist
 
         self.rank = rank
+        self.batch = os.environ.get("D35_TP_BATCH") == "1"
+        if self.batch:
+            # Use larger chunks only on this dedicated benchmark path.
+            self.CHUNK = 32
         self.device = layout.device_index
         self.stream = torch.cuda.Stream(device=self.device)
         # Bitwise copies in 8-byte lanes, including the FlashMLA padding.
@@ -66,18 +70,26 @@ class Fanout:
             digest.update(key)
         # A failed owner or divergent schedule must never publish partial KV.
         # Physical page IDs can differ across ranks, only keys must agree.
-        header = torch.tensor(
-            [
-                job_id,
-                total_keys,
-                len(full_mapping),
-                self.rows.shape[1],
-                int.from_bytes(digest.digest(), "big", signed=True),
-                int(failed),
-            ],
-            dtype=torch.int64,
-            device=self.device,
-        )
+        fields = [
+            job_id,
+            total_keys,
+            len(full_mapping),
+            self.rows.shape[1],
+            int.from_bytes(digest.digest(), "big", signed=True),
+            int(failed),
+        ]
+        if self.batch:
+            # One upload of the header and all local scatter positions. The
+            # exchanged header stays fixed-size even on a divergent mapping.
+            sections = [len(fields)] + [len(g) for g in groups]
+            packed = torch.tensor(
+                fields + [i for g in groups for i in g],
+                dtype=torch.int64,
+                device=self.device,
+            )
+            header, *indices = packed.split(sections)
+        else:
+            header = torch.tensor(fields, dtype=torch.int64, device=self.device)
         headers = header.new_empty((4, header.numel()))
         self.group._allgather_base(headers, header).wait()
         peer_headers = headers.tolist()
@@ -88,7 +100,8 @@ class Fanout:
 
         width = max(map(len, groups))
         chunk = min(self.CHUNK, width)
-        indices = [header.new_tensor(g) for g in groups]
+        if not self.batch:
+            indices = [header.new_tensor(g) for g in groups]
         send = self.send
         for start in range(0, width, chunk):
             n = min(chunk, width - start)

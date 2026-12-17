@@ -19,7 +19,7 @@ from gd35.early_local import SCHEDULER
 from gd35.manager import CacheHitSource, DirectGuardManager, LookupResult
 from gd35.protocol import Response
 from gd35.sender import Sender
-from vllm.v1.kv_offload.base import ReqContext, make_offload_key
+from vllm.v1.kv_offload.base import ReqContext, StoreTrigger, make_offload_key
 
 
 class Endpoint:
@@ -222,6 +222,99 @@ class FastTests(LocalFixture):
             self.assertRaises(ValueError, self.manager)
         self.cfg.parallel.tp_size = 2
         self.assertRaises(ValueError, self.manager)
+
+
+class StoreBudgetTests(LocalFixture):
+    def setUp(self):
+        super().setUp()
+        os.environ.update(D35_FAST="0", D35_SKIP_STORES="1")
+        self.cfg.extra_config.update(
+            direct_skip_ready=True, direct_mla_single=True, guard_pool_bytes=8 * 1024**3
+        )
+        self.cfg.worker_kv_bytes_per_block = 3452528
+        self.k, self.a, self.b = [make_offload_key(bytes([i]) * 8, 0) for i in range(3)]
+
+    def active(self):
+        m = self.manager()
+        m.on_new_request(self.ctx)
+        self.store(m, [self.a], [self.a])
+        self.event(m, self.k, (0,))
+        return m
+
+    def store(self, m, keys, expected):
+        output = m.prepare_store(keys, self.ctx, trigger=StoreTrigger.ON_COMPUTE)
+        self.assertEqual(output.keys_to_store, expected)
+        self.assertEqual(output.store_spec.keys, tuple(expected))
+        self.assertFalse(output.keys_to_retry)
+
+    def test_skip_only_published_owners_and_preserve_fence(self):
+        m = self.active()
+        self.assertEqual(m._store_limit, 2488)
+        self.store(m, [self.k], [])
+        self.assertEqual(m._active_stores, 1)
+        self.store(m, [self.b, self.k, self.a], [self.b, self.a])
+        self.assertEqual(m._active_stores, 2)
+        self.assertEqual(m._local_ready, {self.k})
+        self.assertEqual(len(list(m.take_events())), 1)
+        self.assertEqual(m.lookup(self.k, self.ctx), LookupResult.RETRY)
+        self.store(m, [self.k], [self.k])  # pending lookup
+        for keys in ([self.a], [self.b, self.a], [self.k]):
+            m.complete_store(keys, self.ctx, trigger=StoreTrigger.ON_COMPUTE)
+        self.assertTrue(m._post_store_poll)
+        self.assertEqual(m._active_stores, 0)
+
+    def test_disable_on_withdrawal(self):
+        m = self.active()
+        self.event(m, self.k, (0,), removed=True)
+        self.event(m, self.k, (0,))
+        self.store(m, [self.k], [self.k])
+        self.assertIsNone(m._store_candidates)
+
+    def test_disable_on_failure(self):
+        m = self.active()
+        m.complete_store(
+            [self.a], self.ctx, trigger=StoreTrigger.ON_COMPUTE, success=False
+        )
+        self.store(m, [self.k], [self.k])
+
+    def test_owner_limit_counts_unpublished_and_preserves_new_batch(self):
+        self.cfg.worker_kv_bytes_per_block = 2 * 1024**3
+        m = self.active()
+        self.store(m, [self.k], [])
+        # Owner zero reaches its limit while the other three have space.
+        more = [make_offload_key(bytes([i]) * 8, 0) for i in (4, 8, 12)]
+        self.store(m, more + [self.k], more + [self.k])
+        self.assertIsNone(m._store_candidates)
+
+    def test_charge_peer_before_sending(self):
+        self.cfg.worker_kv_bytes_per_block = 2 * 1024**3
+        m = self.active()
+        ctx = ReqContext("peer")
+        ctx.kv_hints = dict(
+            actions=[
+                dict(
+                    action_type="kv.fetch",
+                    payload=dict(
+                        source_control_endpoint="tcp://peer:1", block_hashes=[1, 2, 3]
+                    ),
+                )
+            ]
+        )
+        m._sender.on_hint.side_effect = lambda *_: self.assertIsNone(
+            m._store_candidates
+        )
+        m.on_new_request(ctx)
+        m._sender.on_hint.assert_called_once()
+        self.store(m, [self.k], [self.k])
+
+    def test_default_and_unsupported_profiles(self):
+        with patch.dict(os.environ, D35_SKIP_STORES="0"):
+            m = self.active()
+            self.store(m, [self.k], [self.k])
+        with patch.dict(os.environ, D35_RETENTION="move"):
+            self.assertRaises(ValueError, self.manager)
+        with patch.dict(self.cfg.extra_config, direct_mla_single=False):
+            self.assertRaises(ValueError, self.manager)
 
 
 class ProbeTests(LocalFixture):
