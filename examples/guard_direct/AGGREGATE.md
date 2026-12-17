@@ -119,6 +119,30 @@ DIRECT_MLA_SINGLE=1 DIRECT_CHECK_OVERLAP=1 VLLM_KV_CACHE_LAYOUT=BLHNC \
     python3 examples/guard_direct/run.py --smoke
 ```
 
+## Combine two short prefills on vLLM 0.35
+
+Pass `--scheduler-cls gd35.join.JoinScheduler` to the aggregate worker
+to try one extra scheduling rule. This uses the vLLM 0.35 scheduler
+extension point and requires DP1 and PP1. Use it with the same
+single-copy settings, `D35_PROBE=1` and `D35_OVERLAP=1`, on both replicas.
+It requires no change to the router or its hints.
+
+One request whose KV restore has completed may have only a short
+suffix to compute. If another short suffix is waiting on a restore,
+running both together can save a prefill launch. The scheduler asks
+vLLM to defer multi-token prefills for one pass when exactly one
+reserved request is ready, another is still waiting and both have
+2–4,095 tokens left. A running decode must be eligible. A running
+prefill chunk, a failed or deferred restore, a preempted holder or
+a hold on the previous pass suppresses the rule. The native scheduler
+still checks allocation, completion and recovery and keeps queue order.
+The rule stays inactive during pauses and with speculative decoding,
+encoder transfers or pipeline microbatch caps.
+
+The hold can delay unrelated prefills, and the partner can arrive too
+late to combine them. Compare time to first token with throughput.
+Run `python3 examples/guard_direct/check_join.py` for the decision tests.
+
 ## Publish ephemeral host residency to the worker index
 
 Set `DIRECT_WORKER_EVENTS=1` on both workers for the pinned Dynamo 1.9
