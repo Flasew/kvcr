@@ -80,6 +80,45 @@ Every GPU participates even if it has no rows. Any owner miss invalidates
 the load on all ranks. See [single-copy MLA](README.md#single-copy-mla-on-one-tp4-host)
 for the scratch budget and the standalone hardware smoke test.
 
+### Optional scheduling experiments for the 8 GiB profile
+
+The following switches are independent and default to off. Set them on
+both aggregate workers with the single-copy configuration above and
+`D35_N196=prefetch`. Keep FAST, EARLY and READY off. These experiments
+use vLLM 0.35.0 and the V2 GPU runner with multiprocessing.
+
+* `D35_PROBE=1` asks the owners about published local pages when an
+  unhinted request arrives. The scheduler collects available replies
+  before the first lookup of the next pass. Only a positive local reply
+  for the same request, key position, inventory epoch and deadline can
+  supply a hit. A missed deadline, withdrawal or late reply takes the
+  ordinary path. The query acquires no storage claim. Guard still checks
+  the actual delivery. There are at most 16 outstanding probes of up to
+  1,024 positions each. A probe can duplicate demand metadata work.
+  Compare `queried`, `positive` and `used` in `early-local.jsonl`.
+* `D35_OVERLAP=1` starts the native reads for an asynchronous batch
+  after the previous store fences and before GLM-5.3 forward. Each
+  destination must be an unhashed GPU reservation disjoint from all
+  scheduled model pages. Only the host reads can overlap the model.
+  A CUDA event recorded after forward releases the private TP exchange.
+  The existing wait still protects the next model collective and the
+  worker still reports failed restores to vLLM. Synchronous loads, mixed
+  batches and steps without model work keep the standard path. Use only
+  on the tested packed `fp8_ds_mla` layout without speculative decoding.
+  The `DIRECT_JOB` timestamps `post_forward_record_ns` and
+  `post_forward_ready_ns` are CPU observations of the gate.
+  An exception between submission and the gate is fatal to the TP
+  group. Cancellation is local to one rank and peers may time out.
+
+Run the following on one idle four-GPU test host to check the event gate
+and restored bytes. The synthetic page fixture exercises the worker
+directly. The scheduler checks require a serving replay.
+
+```bash
+DIRECT_MLA_SINGLE=1 DIRECT_CHECK_OVERLAP=1 VLLM_KV_CACHE_LAYOUT=BLHNC \
+    python3 examples/guard_direct/run.py --smoke
+```
+
 ## Publish ephemeral host residency to the worker index
 
 Set `DIRECT_WORKER_EVENTS=1` on both workers for the pinned Dynamo 1.9

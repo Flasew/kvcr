@@ -29,7 +29,7 @@ from .distributed import rank_hint
 from .fanout import Fanout
 from .hazards import GPUHazards
 from .hint_scope import external_hash
-from .jobs import DirectResult, IOJob
+from .jobs import DirectResult, ForwardGate, IOJob
 from .layout import PackedLayout
 from .ownership import owner, stripes
 from .visibility import GPUVisibility
@@ -519,6 +519,21 @@ class DirectIOActor(threading.Thread):
         # issues collectives in scheduler order while Guard reads later rows.
         while self.load_order:
             job = self.jobs[self.load_order[0]]
+            gate = job.forward_gate
+            if gate is not None:
+                if gate.cancelled:
+                    # An interrupted step cannot start a TP exchange. Fail
+                    # unsent keys and let _poll drain any in-flight DMA and
+                    # wait out its hazards before releasing destinations.
+                    job.pending_keys.difference_update(job.unsent)
+                    job.failed.update(job.unsent)
+                    job.unsent.clear()
+                    job.stripes.clear()
+                    job.exchange_failed = True
+                    self.load_order.popleft()
+                    continue
+                if not gate.ready():
+                    return
             if not job.ready_event.query():
                 return
             while job.stripes:
@@ -559,10 +574,19 @@ class DirectIOActor(threading.Thread):
                 if job.stripes or not all(f.done() for f in job.exchanges):
                     continue
                 results = [f.result() for f in job.exchanges]
-                job.exchange_failed = not all(results)
+                job.exchange_failed |= not all(results)
             elif job.kind == "load":
                 self.visibility.complete_reads()
             result = job.result()
+            gate = job.forward_gate
+            timings = (
+                dict(
+                    post_forward_record_ns=gate.recorded_ns,
+                    post_forward_ready_ns=gate.ready_ns,
+                )
+                if gate is not None
+                else {}
+            )
             print(
                 "DIRECT_JOB",
                 json.dumps(
@@ -581,6 +605,7 @@ class DirectIOActor(threading.Thread):
                         first_api_ns=job.first_api_ns,
                         last_api_ns=job.last_api_ns,
                         cleanup_complete_ns=time.monotonic_ns(),
+                        **timings,
                     )
                 ),
                 flush=True,
@@ -664,6 +689,8 @@ class DirectIOActor(threading.Thread):
 
 
 class DirectGuardWorker(OffloadingWorker):
+    forward_gate: ForwardGate | None = None
+
     def __init__(self, config, kv_caches):
         self.layout = PackedLayout(config, kv_caches)
         self.layout.wait_for_guard(config)
@@ -708,6 +735,7 @@ class DirectGuardWorker(OffloadingWorker):
             getattr(spec, "hint", None),
             self.layout.page_bytes,
             full_mapping=full_mapping,
+            forward_gate=self.forward_gate if kind == "load" else None,
         )
         self.actor.incoming.put(job, timeout=5)
         self._active.add(job_id)
@@ -718,7 +746,15 @@ class DirectGuardWorker(OffloadingWorker):
         return self._submit(job_id, "store", dst_spec, src_spec)
 
     def submit_load(self, job_id, src_spec, dst_spec, expedited=False):
+        if self.forward_gate is not None and (expedited or not self.actor.single):
+            raise RuntimeError("Only single-copy async loads can overlap forward")
         return self._submit(job_id, "load", src_spec, dst_spec)
+
+    def cancel_overlap(self):
+        if self.forward_gate is not None:
+            self.forward_gate.cancelled = True
+            self.forward_gate = None
+            self.actor.wakeup.set()
 
     def _drain(self):
         self._check()
@@ -754,6 +790,7 @@ class DirectGuardWorker(OffloadingWorker):
             self._finished[result.job_id] = result
 
     def shutdown(self):
+        self.cancel_overlap()
         self.actor.stop_requested.set()
         self.actor.wakeup.set()
         self.actor.join(120)

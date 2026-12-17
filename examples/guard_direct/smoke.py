@@ -247,6 +247,32 @@ def exercise(rank, barrier, transfer, after_store=None):
                         raise RuntimeError(f"TP{rank} prefix of {n} rows failed")
                     job_id += 1
         if single and not bench:
+            if os.environ.get("DIRECT_CHECK_OVERLAP") == "1":
+                from gd35.jobs import ForwardGate
+
+                # In serving only reserved rows receive native writes. Run
+                # independent GPU work against the other rows while the gate
+                # is closed and verify both inputs and outputs byte-for-byte.
+                layer = layers[0]
+                expected = layer[1 : count + 1].clone()
+                restored = layer[count + 1 : 2 * count + 1]
+                restored.zero_()
+                gate = worker.forward_gate = ForwardGate()
+                if not worker.submit_load(9, load, ptrs(dst_rows)):
+                    raise RuntimeError("Gated load refused")
+                verify = layer[1 : count + 1].clone()
+                barrier.wait()
+                if worker.get_finished():
+                    raise RuntimeError("Async restore acknowledged before forward")
+                gate.record(torch.cuda.Event(), torch.cuda.current_stream(rank))
+                worker.forward_gate = None
+                worker.actor.wakeup.set()
+                expect_success(9, stored)
+                if not torch.equal(expected, verify) or not torch.equal(
+                    expected, restored
+                ):
+                    raise RuntimeError("Gated transfer corrupted source or destination")
+                print("DIRECT_GATE_VERIFIED", rank, expected.numel(), flush=True)
             # A store for just one key leaves three ranks with no work.
             # Their vLLM completion must still be emitted, with zero bytes.
             one = DirectSpec(keys[:1], put.req_id)

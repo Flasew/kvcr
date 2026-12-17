@@ -127,6 +127,7 @@ class DirectGuardManager(OffloadingManager):
         from .early_local import EarlyLocal
 
         self._early = EarlyLocal(self)
+        self._drain_before_lookup = self._early.probe_all
         from .ready_local import PublishedLocal
 
         self._ready = PublishedLocal(self)
@@ -261,6 +262,11 @@ class DirectGuardManager(OffloadingManager):
         return deadline
 
     def lookup(self, key, req_context):
+        # Collect replies that arrived during model execution before making
+        # the first decision. Never split a prefix walk with an extra drain.
+        if self._drain_before_lookup:
+            self._drain_before_lookup = False
+            self._drain()
         state = self._state(req_context.req_id)
         if state.early is not None and state.early.first_lookup is None:
             state.early.first_lookup = self._clock()
@@ -589,6 +595,8 @@ class DirectGuardManager(OffloadingManager):
                 if event["removed"]:
                     if self._inventory_gate and tier == "LOCAL_G2":
                         self._local_ready.difference_update(keys)
+                        if self._early.probe_all:
+                            self._early.withdrawn += len(keys)
                     self._epoch += 1
                     for state in self._requests.values():
                         for key in keys:
@@ -629,6 +637,7 @@ class DirectGuardManager(OffloadingManager):
     def on_schedule_end(self, context):
         if self._closed:
             return
+        self._drain_before_lookup = self._early.probe_all
         for state in self._requests.values():
             self._expire_observations(state)
         self._drain()

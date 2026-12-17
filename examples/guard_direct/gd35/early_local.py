@@ -27,7 +27,7 @@ class Probe:
     dropped: bool = False
 
 
-def admission_keys(m, ctx):
+def admission_keys(m, ctx, *, probe_all=False):
     # The pinned scheduler installs this exact context in _req_status before
     # on_new_request. A finish-only callback has no such active registration.
     from vllm.v1.kv_offload.base import TierFilter, make_offload_key
@@ -74,7 +74,7 @@ def admission_keys(m, ctx):
             if (
                 key in m._local_ready
                 and m._client.owners.get(key) == 15
-                and m._fast_local.until.get(key, float("inf")) <= now
+                and (probe_all or m._fast_local.until.get(key, float("inf")) <= now)
             ):
                 if key in positions:
                     return {}
@@ -86,12 +86,32 @@ def admission_keys(m, ctx):
 
 class EarlyLocal:
     def __init__(self, m):
-        self.enabled = os.getenv("D35_EARLY") == "1"
+        self.probe_all = os.getenv("D35_PROBE") == "1"
+        self.enabled = self.probe_all or os.getenv("D35_EARLY") == "1"
         self.pending = {}
         self.out = None
+        self.withdrawn = 0
         if not self.enabled:
             return
-        if not m._fast_local.enabled or version("vllm") != "0.35.0":
+        if self.probe_all:
+            if not (
+                os.getenv("D35_ROLE") == "agg"
+                and os.getenv("D35_N196") == "prefetch"
+                and not any(
+                    os.getenv(k) for k in ("D35_ACTIONS", "D35_MOVES", "D35_RETENTION")
+                )
+                and not m._fast_local.enabled
+                and m._inventory_gate
+                and m.config.enable_kv_cache_events
+                and m._client.paired
+                and m._client.single
+                and m._client.full_mask == 15
+                and version("vllm") == "0.35.0"
+            ):
+                raise ValueError(
+                    "D35_PROBE requires aggregate TP4 single-copy Guard with FAST off"
+                )
+        elif not m._fast_local.enabled or version("vllm") != "0.35.0":
             raise ValueError("D35_EARLY requires the pinned D35_FAST deployment")
         self.out = (Path(os.environ["D35_RECEIPTS"]) / "early-local.jsonl").open(
             "x", buffering=1
@@ -105,7 +125,7 @@ class EarlyLocal:
         q = m._client
         if (
             not self.enabled
-            or not m._fast_local.enabled
+            or not (self.probe_all or m._fast_local.enabled)
             or not ctx.req_id
             or ctx.kv_hints is not None
             or state.hint is not None
@@ -116,13 +136,14 @@ class EarlyLocal:
             or len(q.pending) >= q.max_pending // 2
         ):
             return
-        positions = admission_keys(m, ctx)
+        positions = admission_keys(m, ctx, probe_all=self.probe_all)
         if not 0 < len(positions) <= min(m._max_keys, m._query_batch_keys):
             return
-        # The standard TP quorum request ID also timestamps the first send,
-        # before any of the four workers could have observed a local HIT.
+        # Age probes from before the first rank could observe a local HIT.
+        sent = m._clock()
         rid = q.request("query", ctx.req_id, tuple(positions))
-        sent = q._fast_sent[rid]
+        if not self.probe_all:
+            sent = q._fast_sent[rid]
         state.early = Probe(ctx, positions, m._epoch, sent, sent + m._status_ttl)
         self.pending[rid] = (ctx.req_id, state)
         m._controls.add(rid)
@@ -141,21 +162,21 @@ class EarlyLocal:
         p = state.early
         p.drained = m._clock()
         if (
-            not m._fast_local.enabled
+            not (self.probe_all or m._fast_local.enabled)
             or response.error is not None
             or m._requests.get(name) is not state
             or state.load_failed
             or state.hint is not None
             or p.context.kv_hints is not None
             or m._epoch != p.epoch
-            or sent != p.sent
+            or (not self.probe_all and sent != p.sent)
             or not 0 <= p.sent <= p.drained < p.deadline
             or len(response.statuses) != len(p.positions)
         ):
             p.dropped = True
             return
-        # TP merge only emits this pair for four local HITs. No negative,
-        # FETCHING or remote result participates in the demand decision.
+        # RankQuorum validates the sole owner or all replicas. Never predict
+        # a negative, FETCHING or remote result from an arrival probe.
         for key, pair in zip(p.positions, response.statuses, strict=True):
             if (
                 tuple(pair) == ("HIT", "LOCAL_G2")
@@ -164,12 +185,11 @@ class EarlyLocal:
             ):
                 p.positives.add(key)
 
-    @staticmethod
-    def book(m, state, key, ctx):
+    def book(self, m, state, key, ctx):
         p = state.early
         if (
             key not in p.positives
-            or not m._fast_local.enabled
+            or not (self.probe_all or m._fast_local.enabled)
             or ctx is not p.context
             or ctx.kv_hints is not None
             or state.hint is not None
@@ -192,7 +212,8 @@ class EarlyLocal:
         )
         state.known.add(key)
         state.statuses[key] = ("HIT", "LOCAL_G2")
-        state.fast_granted.add(key)  # Existing withdrawal and failure cleanup.
+        if not self.probe_all:
+            state.fast_granted.add(key)
         p.used.add(key)
         return True
 
@@ -200,6 +221,19 @@ class EarlyLocal:
         if self.out is None or state is None:
             return
         p = state.early
+        if self.probe_all:
+            print(
+                "DIRECT_ADMISSION",
+                json.dumps(
+                    dict(
+                        request=name,
+                        withdrawn=self.withdrawn,
+                        queried=len(p.positions) if p else 0,
+                        used=len(p.used) if p else 0,
+                    )
+                ),
+                flush=True,
+            )
         self.record(
             kind="finish",
             request=name,

@@ -15,10 +15,11 @@ import zmq
 
 # isort: split
 from gd35.distributed import merge, rank_hint
+from gd35.early_local import SCHEDULER
 from gd35.manager import CacheHitSource, DirectGuardManager, LookupResult
 from gd35.protocol import Response
 from gd35.sender import Sender
-from vllm.v1.kv_offload.base import ReqContext
+from vllm.v1.kv_offload.base import ReqContext, make_offload_key
 
 
 class Endpoint:
@@ -34,11 +35,14 @@ class Endpoint:
         rows, self.replies = self.replies, []
         return rows
 
+    def flush(self):
+        pass
+
     def close(self):
         pass
 
 
-class FastTests(unittest.TestCase):
+class LocalFixture(unittest.TestCase):
     family = "glm53"
 
     def setUp(self):
@@ -96,6 +100,8 @@ class FastTests(unittest.TestCase):
         self.now += delay
         m._drain()
 
+
+class FastTests(LocalFixture):
     def test_positive_local_only(self):
         m = self.manager()
         self.event(m, ranks=(0, 1, 2))
@@ -216,6 +222,142 @@ class FastTests(unittest.TestCase):
             self.assertRaises(ValueError, self.manager)
         self.cfg.parallel.tp_size = 2
         self.assertRaises(ValueError, self.manager)
+
+
+class ProbeTests(LocalFixture):
+    def setUp(self):
+        super().setUp()
+        os.environ.update(D35_FAST="0", D35_PROBE="1")
+        self.cfg.extra_config.update(
+            direct_mla_single=True, guard_pool_bytes=8 * 1024**3
+        )
+        with patch("gd35.early_local.version", return_value="0.35.0"):
+            m = self.m = self.manager()
+        self.ctx = ctx = type(
+            "_VllmReqContext", (ReqContext,), {"__module__": SCHEDULER}
+        )("R")
+        req = NS(
+            request_id="R",
+            num_tokens=128,
+            num_prompt_tokens=128,
+            block_hashes=[bytes(8), bytes([1]) * 8],
+            skip_reading_external_kv=False,
+            resumable=False,
+            num_computed_tokens=0,
+            kv_hints=None,
+        )
+        group = NS(
+            group_idx=0,
+            tokens_per_chunk=64,
+            tokens_per_block=64,
+            hashes_per_chunk=1,
+            sliding_window_size_in_chunks=None,
+        )
+        cfg = NS(tokens_per_hash=64, kv_group_configs=[group])
+        status = NS(
+            config=cfg,
+            req_context=ctx,
+            req=req,
+            transfer_jobs=[],
+            max_load_tokens=None,
+            load_failed=False,
+        )
+        ctx._scheduler = NS(
+            _req_status={"R": status},
+            manager=m,
+            access_mode=NS(can_read=True),
+            _offloading_enabled=True,
+            config=cfg,
+        )
+        self.key = make_offload_key(req.block_hashes[0], 0)
+        ctx.set_offload_key_position(self.key, 64)
+        self.event(m, key=self.key, ranks=(0,))
+
+    def reply(self, pair=None, withdrawn=False):
+        q = self.m._client
+        (rid,) = q.pending
+        event = dict(keys=[self.key], tier="LOCAL_G2", removed=True)
+        for rank, client in enumerate(q.clients):
+            client.replies.append(
+                Response(
+                    id=rid,
+                    statuses=[] if rank else [pair or ["HIT", "LOCAL_G2"]],
+                    events=[event] if not rank and withdrawn else [],
+                )
+            )
+
+    def test_collect_before_demand(self):
+        m, ctx = self.m, self.ctx
+        m.on_new_request(ctx)
+        self.reply()
+        self.assertEqual(m.lookup(self.key, ctx), LookupResult.HIT)
+        self.assertEqual(m._requests["R"].early.used, {self.key})
+        self.assertEqual(m.prepare_load([self.key], ctx).keys, (self.key,))
+        self.event(m, key=self.key, ranks=(0,), removed=True)
+        self.assertNotIn(self.key, m._requests["R"].statuses)
+        self.event(m, key=self.key, ranks=(0,))
+        self.assertEqual(m.lookup(self.key, ctx), LookupResult.RETRY)
+
+    def test_expired_reply(self):
+        self.m.on_new_request(self.ctx)
+        self.reply()
+        self.now += 5
+        self.assertEqual(self.m.lookup(self.key, self.ctx), LookupResult.RETRY)
+
+    def test_rearm_once_per_prefix_walk(self):
+        m, q = self.m, self.m._client
+        self.assertEqual(m.lookup(b"absent", ReqContext("other")), LookupResult.MISS)
+        m.on_schedule_end(None)
+        (poll_id,) = q.pending
+        for client in q.clients:
+            client.replies.append(Response(id=poll_id))
+        m._drain()
+        m.on_new_request(self.ctx)
+        self.reply()
+        with patch.object(q, "drain", wraps=q.drain) as drain:
+            self.assertEqual(m.lookup(self.key, self.ctx), LookupResult.HIT)
+            self.assertEqual(m.lookup(b"missing", self.ctx), LookupResult.MISS)
+            drain.assert_called_once()
+
+    def test_removed_in_same_reply(self):
+        self.m.on_new_request(self.ctx)
+        self.reply(withdrawn=True)
+        self.assertEqual(self.m.lookup(self.key, self.ctx), LookupResult.MISS)
+        self.assertTrue(self.m._requests["R"].early.dropped)
+
+    def test_negative_is_not_a_demand_miss(self):
+        self.m.on_new_request(self.ctx)
+        self.reply(["MISS", None])
+        self.assertEqual(self.m.lookup(self.key, self.ctx), LookupResult.RETRY)
+
+    def test_late_reply_after_finish(self):
+        self.m.on_new_request(self.ctx)
+        probe = self.m._requests["R"].early
+        self.m.on_request_finished(self.ctx)
+        self.m.on_new_request(self.ctx)
+        self.reply()
+        self.assertEqual(self.m.lookup(self.key, self.ctx), LookupResult.RETRY)
+        self.assertTrue(probe.dropped)
+        self.assertIsNone(self.m._requests["R"].early)
+
+    def test_changed_position(self):
+        self.m.on_new_request(self.ctx)
+        self.reply()
+        self.ctx.set_offload_key_position(self.key, 128)
+        self.assertEqual(self.m.lookup(self.key, self.ctx), LookupResult.RETRY)
+
+    def test_bounded_probe_window(self):
+        with patch("gd35.early_local.MAX_PENDING", 0):
+            self.m.on_new_request(self.ctx)
+        self.assertFalse(self.m._client.pending)
+        self.assertEqual(self.m.lookup(self.key, self.ctx), LookupResult.RETRY)
+
+    def test_hint_arrives_before_reply(self):
+        self.m.on_new_request(self.ctx)
+        self.ctx.kv_hints = object()
+        self.reply()
+        self.m._drain()
+        self.assertTrue(self.m._requests["R"].early.dropped)
 
 
 class PeerTests(unittest.TestCase):

@@ -9,6 +9,8 @@ This checks submission, waiting and result ownership. It cannot test NCCL.
 from __future__ import annotations
 
 import ast
+import os
+import pickle
 import queue
 import sys
 import unittest
@@ -18,7 +20,8 @@ from types import SimpleNamespace as NS
 from unittest.mock import Mock, patch
 
 import check_transport_stub as stub
-from gd35.jobs import DirectResult, IOJob
+import numpy as np
+from gd35.jobs import DirectResult, ForwardGate, IOJob
 
 
 def upstream(path, cls, *methods):
@@ -34,6 +37,8 @@ def upstream(path, cls, *methods):
     assert {m.name for m in module.body} == set(methods)
     scope = {
         "OffloadingConnectorMetadata": NS,
+        "SchedulerOutput": NS,
+        "KVConnectorMetadata": NS,
         "GPULoadStoreSpec": NS,
         "resolve_device_pointers": lambda spec, _: spec,
     }
@@ -41,10 +46,17 @@ def upstream(path, cls, *methods):
     return type(cls, (), {name: scope[name] for name in methods})
 
 
-Base = upstream("offloading_connector.py", "OffloadingConnector", "start_load_kv")
+Base = upstream(
+    "offloading_connector.py",
+    "OffloadingConnector",
+    "handle_preemptions",
+    "start_load_kv",
+    "build_connector_meta",
+)
 Bridge = upstream(
     "offloading/worker.py",
     "OffloadingConnectorWorker",
+    "handle_preemptions",
     "start_kv_transfers",
     "get_finished",
     "take_failed_recving",
@@ -63,8 +75,13 @@ class FenceTest(unittest.TestCase):
         self.loads = (7, 1, 5, 3)  # Four concurrent restores on one TP4 worker.
         self.worker = w = object.__new__(stub.worker.DirectGuardWorker)
         w.actor = NS(
-            single=True, completed=queue.Queue(), error=None, is_alive=lambda: True
+            single=True,
+            completed=queue.Queue(),
+            error=None,
+            is_alive=lambda: True,
+            wakeup=Mock(),
         )
+        w.layout = NS(device_index=0)
         w._active = set()
         w._finished = OrderedDict()
         w.submit_load = self.submit
@@ -77,6 +94,7 @@ class FenceTest(unittest.TestCase):
         b._failed_recving = set()
         b._kv_caches = None
         b._connector_worker_meta = Mock()
+        b._is_store_writer = True
         self.connector = object.__new__(KVCRDirectGuardConnector)
         self.connector.connector_worker = b
 
@@ -101,15 +119,24 @@ class FenceTest(unittest.TestCase):
                 self.worker.actor.completed.put(result)
         stub.worker.DirectGuardWorker.wait(self.worker, ids)
 
-    def start(self):
-        self.connector._connector_metadata = NS(
+    def metadata(self):
+        return NS(
             load_jobs={
-                j: NS(sync=j in self.sync, req_id=str(j), src_spec=NS(), dst_spec=NS())
+                j: NS(
+                    sync=j in self.sync,
+                    req_id=str(j),
+                    src_spec=NS(),
+                    dst_spec=NS(block_ids=np.array([j])),
+                )
                 for j in self.loads
             },
             store_jobs={4: NS()},
             offloading_enabled=True,
+            jobs_to_flush=None,
         )
+
+    def start(self):
+        self.connector._connector_metadata = self.metadata()
         self.connector.start_load_kv(None, scheduler_output=NS())
 
     def test_submit_batch_before_wait_and_preserve_async_failure(self):
@@ -151,8 +178,180 @@ class FenceTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "fanout failed"):
             self.start()
 
+    def dispatch(self, meta, *, work=1, enabled=True, live_page=6):
+        c = self.connector
+        c._kv_transfer_config = NS(
+            kv_connector_extra_config={
+                "direct_mla_single": self.worker.actor.single,
+                "d35_family": "glm53",
+            }
+        )
+        c._vllm_config = NS(
+            speculative_config=None, cache_config=NS(cache_dtype="fp8_ds_mla")
+        )
+        c._kv_cache_manager = NS(
+            get_block_ids=lambda _: ([live_page],),
+            get_blocks=lambda rid: NS(get_unhashed_block_ids=lambda: [int(rid)]),
+        )
+        c.connector_scheduler = NS(
+            build_connector_meta=lambda _: meta,
+            manager=NS(_fast_local=NS(enabled=False)),
+        )
+        out = NS(
+            num_scheduled_tokens={"6": work} if work else {},
+            total_num_scheduled_tokens=work,
+            has_sync_kv_loads=bool(self.sync),
+        )
+        with patch.dict(os.environ, D35_OVERLAP=str(int(enabled)), D35_ROLE="agg"):
+            return pickle.loads(pickle.dumps(c.build_connector_meta(out)))
+
+    def test_overlap_defers_only_exchange_and_keeps_failure_ack(self):
+        self.failed = {1}
+        m = self.dispatch(self.metadata())
+        m.jobs_to_flush = {2}
+
+        def wait(ids):
+            if ids == {2}:
+                self.assertEqual(self.trace, [2])
+                self.assertIsNone(self.worker.forward_gate)
+                self.worker._active.remove(2)
+                return
+            self.wait(ids)
+
+        self.worker.wait = wait
+        self.connector.handle_preemptions(m)
+        gate = self.worker.forward_gate
+        self.assertEqual(self.trace, [2, *self.loads])
+        self.assertFalse(gate.ready())
+        self.assertEqual(self.bridge.get_finished(set()), (set(), set()))
+        self.connector._connector_metadata = m
+        self.connector.start_load_kv(None)
+        self.assertTrue(gate.ready())
+        self.assertIsNone(self.worker.forward_gate)
+        self.assertEqual(self.trace, [2, *self.loads, set(self.loads)])
+        self.assertEqual(
+            self.bridge.get_finished(set()), (set(), set(map(str, self.loads)))
+        )
+        self.assertEqual(self.bridge.take_failed_recving(), {"1"})
+        with self.assertRaisesRegex(RuntimeError, "repeated"):
+            self.connector.start_load_kv(None)
+
+    def test_overlap_requires_safe_pages_and_geometry(self):
+        m = self.metadata()
+        with self.assertRaisesRegex(RuntimeError, "aliases"):
+            self.dispatch(m, live_page=1)
+        m.load_jobs[1].dst_spec.block_ids[:] = 7
+        with self.assertRaisesRegex(RuntimeError, "reservation"):
+            self.dispatch(m)
+        self.worker.actor.single = False
+        with self.assertRaisesRegex(ValueError, "single-copy"):
+            self.dispatch(m)
+
+    def test_no_forward_and_mixed_steps_stay_on_default_path(self):
+        self.assertFalse(hasattr(self.dispatch(self.metadata(), work=0), "_gd35_async"))
+        self.assertFalse(
+            hasattr(self.dispatch(self.metadata(), enabled=False), "_gd35_async")
+        )
+        self.sync = {5}
+        m = self.dispatch(self.metadata())
+        self.connector.handle_preemptions(m)
+        self.assertEqual(self.trace, [2])
+        self.connector._connector_metadata = m
+        self.connector.start_load_kv(None)
+        self.assertEqual(self.trace, [2, *self.loads, self.sync, set(self.loads)])
+
+    def test_partial_presubmit_and_mismatched_metadata_never_open_gate(self):
+        gates = []
+
+        def submit(*args):
+            gates.append(self.worker.forward_gate)
+            if len(gates) == 2:
+                raise RuntimeError("partial batch")
+            return True
+
+        self.worker.submit_load = submit
+        m = self.dispatch(self.metadata())
+        with self.assertRaisesRegex(RuntimeError, "partial batch"):
+            self.connector.handle_preemptions(m)
+        self.assertTrue(gates[0].cancelled)
+        self.assertIsNone(self.worker.forward_gate)
+        self.worker.submit_load = self.submit
+        self.connector.handle_preemptions(m)
+        gate = self.worker.forward_gate
+        self.connector._connector_metadata = self.metadata()
+        with self.assertRaisesRegex(RuntimeError, "Mismatched"):
+            self.connector.start_load_kv(None)
+        self.assertTrue(gate.cancelled)
+        self.assertIsNone(gate.event)
+
 
 class ExchangeTest(unittest.TestCase):
+    def owner_load(self):
+        cfg = NS(parallel=NS(rank=0), extra_config={"direct_mla_single": True})
+        key = b"\x00abcd"
+        layout = NS(
+            labels=["kv"],
+            device_index=0,
+            page_bytes=64,
+            map_indices=lambda keys, spec: {key: 42},
+        )
+        actor = stub.worker.DirectIOActor(cfg, layout, visibility=Mock())
+        actor.client = NS(
+            poll_completed=Mock(return_value=[]), deliver=Mock(return_value=66)
+        )
+        actor.fanout = Mock()
+        done = Future()
+        done.set_result(True)
+        actor.executor = NS(submit=Mock(return_value=done))
+        w = object.__new__(stub.worker.DirectGuardWorker)
+        w.layout, w.config, w.actor = layout, cfg, actor
+        w._active, w._finished = set(), OrderedDict()
+        w.forward_gate = ForwardGate()
+        with patch.object(actor, "is_alive", return_value=True):
+            w.submit_load(7, NS(keys=[key], request_id="test"), NS())
+        actor._ingest()
+        actor._launch()
+        actor.client.deliver.assert_called_once()
+        self.assertIs(actor.jobs[7].forward_gate, w.forward_gate)
+        actor.client.poll_completed.return_value = [(66, {key: NS(success=True)})]
+        return w
+
+    def test_native_read_finishes_while_post_forward_event_is_pending(self):
+        w = self.owner_load()
+        actor = w.actor
+        actor._poll()
+        actor.client.poll_completed.return_value = []
+        gate = w.forward_gate
+        evt = Mock()
+        evt.record.side_effect = lambda _: self.assertFalse(gate.ready())
+        evt.query.return_value = False
+        gate.record(evt, None)
+        actor._poll()
+        actor.executor.submit.assert_not_called()
+        self.assertTrue(actor.completed.empty())
+        evt.query.return_value = True
+        with patch("builtins.print"):
+            actor._poll()
+        actor.executor.submit.assert_called_once()
+        self.assertTrue(actor.completed.get_nowait().success)
+        self.assertGreaterEqual(gate.ready_ns, gate.recorded_ns)
+
+    def test_interrupted_forward_drains_dma_without_starting_nccl(self):
+        w = self.owner_load()
+        actor = w.actor
+        w.cancel_overlap()
+        completion = actor.client.poll_completed.return_value
+        actor.client.poll_completed.return_value = []
+        actor._poll()
+        self.assertTrue(actor.completed.empty())
+        actor.client.poll_completed.return_value = completion
+        with patch("builtins.print"):
+            actor._poll()
+        actor.executor.submit.assert_not_called()
+        result = actor.completed.get_nowait()
+        self.assertFalse(result.success)
+        self.assertEqual(result.failed_block_ids, (42,))
+
     def test_empty_owner_obeys_stripe_order_and_failure(self):
         cfg = NS(
             parallel=NS(rank=0),

@@ -21,6 +21,31 @@ class DirectResult:
 
 
 @dataclass
+class ForwardGate:
+    """One async step, shared by the model thread and its I/O actor."""
+
+    event: object | None = None
+    recorded_ns: int | None = None
+    ready_ns: int | None = None
+    cancelled: bool = False
+
+    def record(self, event, stream):
+        # An unrecorded CUDA event queries as complete. Publish it last.
+        if self.cancelled or self.event is not None:
+            raise RuntimeError("Invalid direct forward gate state")
+        event.record(stream)
+        self.recorded_ns = time.monotonic_ns()
+        self.event = event
+
+    def ready(self):
+        if self.ready_ns is None:
+            if self.event is None or not self.event.query():
+                return False
+            self.ready_ns = time.monotonic_ns()
+        return True
+
+
+@dataclass
 class IOJob:
     job_id: int
     kind: str
@@ -42,6 +67,7 @@ class IOJob:
     stripes: deque[dict] = field(default_factory=deque)
     exchanges: list[Future] = field(default_factory=list)
     exchange_failed: bool = False
+    forward_gate: ForwardGate | None = None
 
     def __post_init__(self):
         self.pending_keys = set(self.mapping)

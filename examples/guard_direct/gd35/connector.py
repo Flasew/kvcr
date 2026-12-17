@@ -2,13 +2,19 @@
 # SPDX-License-Identifier: Apache-2.0
 """Adapt the direct connector to vLLM 0.35's native TP job and failure fences."""
 
+import os
+
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
     OffloadingConnector,
 )
 
+from .jobs import ForwardGate
+
 
 class KVCRDirectGuardConnector(OffloadingConnector):
     """0.35 propagates failed_recving and per-job worker failures natively."""
+
+    _overlap_meta = None
 
     @classmethod
     def kv_cache_access(cls, kv_transfer_config):
@@ -34,12 +40,104 @@ class KVCRDirectGuardConnector(OffloadingConnector):
             self.connector_scheduler.manager.mark_load_failure(request_id)
         super().update_connector_output(connector_output)
 
+    def _mark_overlap(self, output, meta):
+        """Certify reserved pages before dispatch to the pinned MP workers."""
+        extra = self._kv_transfer_config.kv_connector_extra_config
+        # The single-copy spec already enforces one local TP4 group, DP/PP=1.
+        if not (
+            extra.get("direct_mla_single") is True
+            and extra.get("d35_family") == "glm53"
+            and os.environ.get("D35_ROLE") == "agg"
+            and self._vllm_config.speculative_config is None
+            and self._vllm_config.cache_config.cache_dtype == "fp8_ds_mla"
+        ):
+            raise ValueError("D35_OVERLAP requires single-copy GLM-5.3 aggregate TP4")
+        jobs = meta.load_jobs
+        if (
+            not jobs
+            or not output.total_num_scheduled_tokens
+            or output.has_sync_kv_loads
+            or any(job.sync for job in jobs.values())
+        ):
+            return
+        # Async destinations are unhashed reservations. Compare against
+        # all live model pages, including cached pages from earlier steps.
+        pages = set()
+        cache = self._kv_cache_manager
+        for job in jobs.values():
+            ids = job.dst_spec.block_ids.tolist()
+            if (
+                job.req_id in output.num_scheduled_tokens
+                or not ids
+                or min(ids) <= 0
+                or len(set(ids)) != len(ids)
+                or not pages.isdisjoint(ids)
+                or not set(ids).issubset(
+                    cache.get_blocks(job.req_id).get_unhashed_block_ids()
+                )
+            ):
+                raise RuntimeError("Invalid asynchronous Guard reservation")
+            pages.update(ids)
+        for rid in output.num_scheduled_tokens:
+            if not pages.isdisjoint(cache.get_block_ids(rid)[0]):
+                raise RuntimeError("Guard load aliases a scheduled GPU page")
+        # The 0.35 MP executor pickles the connector metadata. Keep ordinary,
+        # sync, mixed and no-forward steps on the unmodified submission path.
+        meta._gd35_async = tuple(jobs)
+
+    def handle_preemptions(self, kv_connector_metadata):
+        if self._overlap_meta is not None:
+            raise RuntimeError("Previous Guard forward has not released its loads")
+        # vLLM submits deferred stores and flushes conflicting writes first.
+        super().handle_preemptions(kv_connector_metadata)
+        meta = kv_connector_metadata
+        ids = getattr(meta, "_gd35_async", None)
+        if ids is None:
+            return
+        bridge = self.connector_worker
+        worker = bridge.worker
+        if (
+            not worker.actor.single
+            or worker.forward_gate is not None
+            or ids != tuple(meta.load_jobs)
+            or any(j.sync for j in meta.load_jobs.values())
+        ):
+            raise RuntimeError("Invalid pre-forward Guard load batch")
+        worker.forward_gate = ForwardGate()
+        try:
+            bridge.start_kv_transfers(meta)
+        except BaseException:
+            worker.cancel_overlap()
+            raise
+        self._overlap_meta = meta
+
     def start_load_kv(self, forward_context, **kwargs) -> None:
-        # Submit the whole step first so the ranks can pipeline Guard reads
-        # with redistribution. The private TP fanout and model collectives
-        # must not be launched in conflicting orders across the four GPUs.
-        super().start_load_kv(forward_context, **kwargs)
-        jobs = self._connector_metadata.load_jobs
+        meta = self._connector_metadata
+        jobs = meta.load_jobs
+        if self._overlap_meta is not None:
+            import torch
+
+            worker = self.connector_worker.worker
+            try:
+                if meta is not self._overlap_meta or tuple(jobs) != meta._gd35_async:
+                    raise RuntimeError("Mismatched Guard post-forward metadata")
+                # In vLLM 0.35's V2 GPU runner this follows forward and sampling.
+                # Native reads may finish early, but NCCL must follow the model.
+                worker.forward_gate.record(
+                    torch.cuda.Event(),
+                    torch.cuda.current_stream(worker.layout.device_index),
+                )
+            except BaseException:
+                worker.cancel_overlap()
+                raise
+            finally:
+                self._overlap_meta = None
+            worker.forward_gate = None
+            worker.actor.wakeup.set()
+        else:
+            if getattr(meta, "_gd35_async", None) is not None:
+                raise RuntimeError("Missing pre-forward submission or repeated release")
+            super().start_load_kv(forward_context, **kwargs)
         if jobs:
             worker = self.connector_worker.worker
             if worker.actor.single:
@@ -79,6 +177,8 @@ class KVCRDirectGuardConnector(OffloadingConnector):
 
     def build_connector_meta(self, scheduler_output):
         meta = super().build_connector_meta(scheduler_output)
+        if meta is not None and os.environ.get("D35_OVERLAP") == "1":
+            self._mark_overlap(scheduler_output, meta)
         if (
             meta is not None
             and meta.load_jobs
