@@ -6,6 +6,10 @@ This opt-in benchmark profile targets GLM-5.3 with packed MLA pages. Each
 host runs a complete model on four GPUs. The original single-host launcher
 and smoke test work without the environment variables below.
 
+For the 8 GiB per-rank host profile and the controlled GLM-5.3 measurements,
+see [shared reads and bounded batching](SHARED_READS.md). That profile
+overrides the larger default pool in the launch example.
+
 ## What happens to a reusable prefix
 
 1. The router selects a replica. A request-scoped `kv.fetch` identifies
