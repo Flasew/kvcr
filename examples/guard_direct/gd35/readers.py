@@ -112,6 +112,13 @@ class SharedReaders:
             raise ValueError(
                 "Windowed H2D requires blocking DMA in 8, 16 or 32 page batches"
             )
+        self.submitter = None
+        if os.getenv("D35_READER_NATIVE") == "1":
+            if not self.burst:
+                raise ValueError("Native submission requires a bounded DMA window")
+            from .reader_submit import Submitter
+
+            self.submitter = Submitter()
         self.fences = None
         self.completion = None
         self.kernel = None
@@ -192,13 +199,34 @@ class SharedReaders:
                 self.attachments.append(mapping)
                 self.addresses[i] = address
 
-    def exchange(self, job_id, full_mapping, owner_slots, failed):
+    def exchange_group(self, jobs):
+        """Fuse one certified step. Keep the per-job miss contract on every rank."""
+        schedule = (
+            jobs[0].reader_seq,
+            tuple((j.job_id, len(j.full_mapping)) for j in jobs),
+        )
+        mapping, slots = {}, {}
+        for job in jobs:
+            mapping.update(job.full_mapping)
+            slots.update(job.owner_slots)
+        if self.exchange(
+            jobs[0].job_id, mapping, slots, any(j.failed for j in jobs), group=schedule
+        ):
+            return (True,) * len(jobs)
+        # The unanimous miss precedes any DMA. Replay in the agreed order
+        # with the same live claims to identify just the failed requests.
+        return tuple(
+            self.exchange(j.job_id, j.full_mapping, j.owner_slots, bool(j.failed))
+            for j in jobs
+        )
+
+    def exchange(self, job_id, full_mapping, owner_slots, failed, *, group=None):
         """Return False for a coordinated miss. Any exception poisons the group."""
         if self.closed or self.active or self.poisoned:
             raise RuntimeError("TP4 reader cannot accept another exchange")
         self.active = True
         try:
-            return self._exchange(job_id, full_mapping, owner_slots, failed)
+            return self._exchange(job_id, full_mapping, owner_slots, failed, group)
         except BaseException:
             self.poisoned = True
             _RETAINED.append(self)
@@ -207,7 +235,7 @@ class SharedReaders:
         finally:
             self.active = False
 
-    def _exchange(self, job_id, full_mapping, owner_slots, failed):
+    def _exchange(self, job_id, full_mapping, owner_slots, failed, group=None):
         groups = [[] for _ in _RANKS]
         indices = set(full_mapping.values())
         if not (
@@ -223,8 +251,9 @@ class SharedReaders:
             raise ValueError("Claim belongs to another job or owner")
         # Each rank has its own physical GPU page numbers. Compare ordered
         # keys rather than destinations. Fetch completions can arrive in any order.
+        keys = tuple(full_mapping)
         digest = hashlib.blake2b(
-            msgspec.msgpack.encode(tuple(full_mapping)), digest_size=16
+            msgspec.msgpack.encode((group, keys) if group else keys), digest_size=16
         ).digest()
         slots = [] if failed else [owner_slots[k] for k in mine]
         payload = msgspec.msgpack.encode((job_id, digest, bool(failed), slots))
@@ -247,7 +276,8 @@ class SharedReaders:
                 raise ValueError("Invalid Guard slots")
             peer_slots[i] = offsets
         if missed:
-            self.misses += 1
+            if not group:
+                self.misses += 1
             return False
         segments = (
             _segments(self.rank, peer_slots)
@@ -273,7 +303,9 @@ class SharedReaders:
             if self.completion is None:
                 self.completion = self.cuda.torch.cuda.Event(blocking=True)
             self.pending.event = self.completion
-        if self.burst and len(sources) > self.burst:
+        if self.submitter is not None:
+            self.submitter.submit(self.pending, self.burst)
+        elif self.burst and len(sources) > self.burst:
             if self.fences is None:
                 self.fences = tuple(
                     self.cuda.torch.cuda.Event(blocking=True) for _ in range(2)
@@ -283,10 +315,12 @@ class SharedReaders:
             self.cuda.launch(self.pending)
         else:
             self.kernel.submit(self.pending)
-        self.pending.event.synchronize()
+        if self.submitter is None:
+            self.pending.event.synchronize()
         self.pending = None
         self._barrier(b"done" + digest)
-        self.jobs += 1
+        # Count logical jobs to preserve the per-job receipt reconciliation.
+        self.jobs += len(group[1]) if group else 1
         self.pages += len(sources)
         return True
 
@@ -301,6 +335,7 @@ class SharedReaders:
                     blocking=self.blocking,
                     gather_programs=self.kernel.programs if self.kernel else 0,
                     dma_window_pages=self.burst,
+                    native_submission=self.submitter is not None,
                     jobs=self.jobs,
                     misses=self.misses,
                     pages=self.pages,

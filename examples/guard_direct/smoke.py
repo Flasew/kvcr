@@ -326,6 +326,53 @@ def exercise(rank, barrier, transfer, after_store=None):
             ):
                 raise RuntimeError(f"Missing owner did not fail closed {result}")
             print("DIRECT_MISSING_OWNER_VERIFIED", rank, flush=True)
+            if os.getenv("D35_READER_GROUP") == "1":
+                from types import SimpleNamespace
+
+                # Test fused scatter and its per-job fallback using a
+                # different destination permutation on every rank.
+                for base, bad in ((10, False), (12, True)):
+                    dst = dst_rows[rank:] + dst_rows[:rank]
+                    cut = count // 2
+                    slices = (slice(None, cut), slice(cut, None))
+                    ids = (base, base + 1)
+                    targets = {
+                        job_id: SimpleNamespace(
+                            dst_spec=GPULoadStoreSpec(dst[s], [len(dst[s])], [0])
+                        )
+                        for job_id, s in zip(ids, slices, strict=True)
+                    }
+                    layers[0][count + 1 :].zero_()
+                    torch.cuda.synchronize()
+                    worker.reader_meta = SimpleNamespace(
+                        _gd35_reader_seq=(base, base - 1), load_jobs=targets
+                    )
+                    worker.reader_group = []
+                    for job_id, s in zip(ids, slices, strict=True):
+                        part = keys[s]
+                        if bad and job_id == base + 1:
+                            part = missing.keys + part[1:]
+                        worker.submit_load(
+                            job_id, DirectSpec(part, get.req_id), ptrs(dst[s])
+                        )
+                    worker.submit_reader_group(ids)
+                    worker.reader_group = worker.reader_meta = None
+                    worker.wait({base})
+                    done = {r.job_id: r for r in worker.get_finished()}
+                    if (
+                        set(done) != set(ids)
+                        or not done[base].success
+                        or done[base + 1].success == bad
+                    ):
+                        raise RuntimeError("Incorrect grouped completion")
+                    for i, row in enumerate(dst):
+                        restored = layers[0][row]
+                        if bad and i >= cut:
+                            if torch.count_nonzero(restored).item():
+                                raise RuntimeError("Partial grouped miss was copied")
+                        elif not torch.equal(layers[0][src_rows[i]], restored):
+                            raise RuntimeError("Incorrect grouped GPU payload")
+                print(f"DIRECT_GROUP_VERIFIED {rank}", flush=True)
         print("DIRECT_BYTES_VERIFIED", rank, len(keys) * sum(sizes), flush=True)
         barrier.wait()
         if manager:

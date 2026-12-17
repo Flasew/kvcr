@@ -105,6 +105,21 @@ class KVCRDirectGuardConnector(OffloadingConnector):
             )
             meta._gd35_readers = local or peer
             meta._gd35_peer_readers = peer
+            # Decide over the entire ordered schedule, never over a rank's
+            # subset of keys or the set of claims it happens to have ready.
+            if (
+                os.getenv("D35_READER_GROUP") == "1"
+                and local
+                and len(jobs) > 1
+                and len(pages) <= 768
+                and all(
+                    len(getattr(j.src_spec, "keys", ())) == len(j.dst_spec.block_ids)
+                    for j in jobs.values()
+                )
+            ):
+                keys = [k for j in jobs.values() for k in j.src_spec.keys]
+                if len(set(keys)) == len(keys) == len(pages):
+                    meta._gd35_reader_group = tuple(jobs)
             # In a multi-token step a post-graph callback can be tens of
             # milliseconds away. The reservation certificate still applies
             # to the original, pre-forward path. Decide once for all ranks.
@@ -179,16 +194,31 @@ class KVCRDirectGuardConnector(OffloadingConnector):
         worker.use_readers = shared
         if shared and os.getenv("D35_EARLY_READERS") == "1":
             worker.reader_meta = meta
+        group = getattr(meta, "_gd35_reader_group", None)
+        grouped = group and getattr(meta, "_gd35_reader_seq", None) is not None
         if not shared:
             worker.forward_gate = ForwardGate()
         try:
+            if grouped:
+                if (
+                    worker.reader_meta is not meta
+                    or group != ids
+                    or getattr(meta, "_gd35_peer_readers", False)
+                    or any(j.src_spec.hint is not None for j in meta.load_jobs.values())
+                ):
+                    raise RuntimeError("Invalid grouped Guard restore")
+                worker.reader_group = []
             bridge.start_kv_transfers(meta)
+            if grouped:
+                worker.submit_reader_group(group)
         except BaseException:
             worker.cancel_overlap()
             raise
         finally:
             worker.use_readers = False
             worker.reader_meta = None
+            if grouped:
+                worker.reader_group = None
         self._overlap_meta = meta
 
     def wait_for_save(self):

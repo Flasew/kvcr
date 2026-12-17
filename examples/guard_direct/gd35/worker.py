@@ -109,8 +109,10 @@ class DirectIOActor(threading.Thread):
         super().__init__(name="kvcr-direct-io", daemon=True)
         self.config = config
         self.layout = layout
-        self.incoming: queue.Queue[IOJob] = queue.Queue(maxsize=256)
-        self.completed: queue.Queue[DirectResult] = queue.Queue()
+        self.incoming: queue.Queue[IOJob | tuple[IOJob, ...]] = queue.Queue(maxsize=256)
+        self.completed: queue.Queue[DirectResult | tuple[DirectResult, ...]] = (
+            queue.Queue()
+        )
         self.ready = threading.Event()
         self.stop_requested = threading.Event()
         self.idle_poll = IdlePoll() if os.getenv("D35_IDLE_POLL") == "1" else None
@@ -476,26 +478,28 @@ class DirectIOActor(threading.Thread):
     def _ingest(self):
         for _ in range(16):
             try:
-                job = self.incoming.get_nowait()
+                item = self.incoming.get_nowait()
             except queue.Empty:
                 break
-            if job.job_id in self.jobs:
-                raise ValueError("Duplicate live direct GPU job")
-            if job.reader_seq is not None:
-                # vLLM reserves unfinished load destinations and flushes
-                # stores against reused blocks before submit_load. Check the
-                # actor's actual outstanding transfers before accepting them.
-                pages = set(job.full_mapping.values())
-                if any(
-                    not pages.isdisjoint((other.full_mapping or other.mapping).values())
-                    for other in self.jobs.values()
-                ):
-                    raise RuntimeError("Early restore aliases a live GPU transfer")
-            self.jobs[job.job_id] = job
-            if job.full_mapping is not None:
-                self.load_order.append(job.job_id)
-                if job.owner_slots is None:
-                    job.stripes.extend(stripes(job.full_mapping, self.stripe_limit))
+            for job in item if isinstance(item, tuple) else (item,):
+                if job.job_id in self.jobs:
+                    raise ValueError("Duplicate live direct GPU job")
+                if job.reader_seq is not None:
+                    # Include earlier members of this same group in the
+                    # check against the actor's outstanding transfers.
+                    pages = set(job.full_mapping.values())
+                    if any(
+                        not pages.isdisjoint(
+                            (other.full_mapping or other.mapping).values()
+                        )
+                        for other in self.jobs.values()
+                    ):
+                        raise RuntimeError("Early restore aliases a live GPU transfer")
+                self.jobs[job.job_id] = job
+                if job.full_mapping is not None:
+                    self.load_order.append(job.job_id)
+                    if job.owner_slots is None:
+                        job.stripes.extend(stripes(job.full_mapping, self.stripe_limit))
 
     def _store_ready(self, job):
         wait = self._store_waits.get(job.job_id)
@@ -597,6 +601,19 @@ class DirectIOActor(threading.Thread):
         # issues collectives in scheduler order while Guard reads later rows.
         while self.load_order:
             job = self.jobs[self.load_order[0]]
+            group = getattr(job, "_reader_group", None)
+            if group:
+                members = tuple(self.jobs[k] for k in group)
+                if not all(j.releasable(self.hazards) for j in members):
+                    return
+                for member in members:
+                    if self.load_order.popleft() != member.job_id:
+                        raise RuntimeError("Divergent Guard reader group order")
+                future = self.executor.submit(self.readers.exchange_group, members)
+                for member in members:
+                    member.exchanges.append(future)
+                future.add_done_callback(lambda _: self.wakeup.set())
+                continue
             gate = job.forward_gate
             if gate is not None:
                 if gate.cancelled:
@@ -663,6 +680,25 @@ class DirectIOActor(threading.Thread):
                 del self.operation_jobs[handle]
         self._advance_exchanges()
         for job_id, job in list(self.jobs.items()):
+            group = getattr(job, "_reader_group", None)
+            if group:
+                # The actor's round-robin order may differ from load_order.
+                # Only the first member retires the group, as one queue item.
+                if (
+                    job_id != group[0]
+                    or not job.exchanges
+                    or not job.exchanges[0].done()
+                ):
+                    continue
+                members = tuple(self.jobs[k] for k in group)
+                if not all(j.releasable(self.hazards) for j in members):
+                    continue
+                outcomes = job.exchanges[0].result()
+                for member, success in zip(members, outcomes, strict=True):
+                    member.exchange_failed = not success
+                    member.release(self.client)
+                self._publish(members)
+                continue
             if not job.releasable(self.hazards):
                 continue
             if job.full_mapping is not None:
@@ -678,7 +714,14 @@ class DirectIOActor(threading.Thread):
                     job.release(self.client)
             elif job.kind == "load":
                 self.visibility.complete_reads()
+            self._publish((job,))
+
+    def _publish(self, jobs):
+        results = []
+        for job in jobs:
+            job_id = job.job_id
             result = job.result()
+            results.append(result)
             gate = job.forward_gate
             timings = (
                 dict(
@@ -701,6 +744,8 @@ class DirectIOActor(threading.Thread):
                     timings.update(early_claims=True, reader_seq=job.reader_seq)
                 if hasattr(job, "_submit_phase"):
                     timings.update(submit_phase=job._submit_phase)
+                if hasattr(job, "_reader_group"):
+                    timings.update(reader_group=job._reader_group)
                 timings.update(
                     shared_claims=len(job.owner_slots),
                     shared_h2d_bytes=0
@@ -730,8 +775,9 @@ class DirectIOActor(threading.Thread):
                 ),
                 flush=True,
             )
-            self.completed.put(result)
-            del self.jobs[job_id]
+        self.completed.put(results[0] if len(results) == 1 else tuple(results))
+        for job in jobs:
+            del self.jobs[job.job_id]
             if job.request_id in self.finished_requests and not any(
                 j.request_id == job.request_id for j in self.jobs.values()
             ):
@@ -858,6 +904,7 @@ class DirectGuardWorker(OffloadingWorker):
     store_ready = None
     use_readers = False
     reader_meta = None
+    reader_group = None
 
     def __init__(self, config, kv_caches):
         self.layout = PackedLayout(config, kv_caches)
@@ -952,10 +999,40 @@ class DirectGuardWorker(OffloadingWorker):
             job._store_handoff = True
         if seq is not None and hasattr(self.reader_meta, "_gd35_submit_phase"):
             job._submit_phase = self.reader_meta._gd35_submit_phase
+        if self.reader_group is not None and kind == "load":
+            self.reader_group.append(job)
+            return True
         self.actor.incoming.put(job, timeout=5)
         self._active.add(job_id)
         self.actor.wakeup.set()
         return True
+
+    def submit_reader_group(self, ids):
+        # Publish the complete list from one synchronous bridge dispatch.
+        # A partial submission never puts a prefix of a group on the actor.
+        jobs = tuple(self.reader_group)
+        count = sum(len(j.full_mapping or ()) for j in jobs)
+        if (
+            not 2 <= len(jobs) <= count <= 768
+            or ids != tuple(j.job_id for j in jobs)
+            or len(set(ids)) != len(ids)
+            or any(
+                j.reader_seq is None
+                or j.reader_seq != self.reader_meta._gd35_reader_seq
+                or j.hint is not None
+                or j.owner_slots is None
+                or j.ready_event is not None
+                for j in jobs
+            )
+            or len({k for j in jobs for k in j.full_mapping}) != count
+            or len({v for j in jobs for v in j.full_mapping.values()}) != count
+        ):
+            raise RuntimeError("Invalid certified Guard reader group")
+        for job in jobs:
+            job._reader_group = ids
+        self.actor.incoming.put(jobs, timeout=5)
+        self._active.update(ids)
+        self.actor.wakeup.set()
 
     def submit_store(self, job_id, src_spec, dst_spec):
         return self._submit(job_id, "store", dst_spec, src_spec)
@@ -973,6 +1050,11 @@ class DirectGuardWorker(OffloadingWorker):
             self.forward_gate = None
             self.actor.wakeup.set()
 
+    def _accept(self, item):
+        for result in item if isinstance(item, tuple) else (item,):
+            self._active.remove(result.job_id)
+            self._finished[result.job_id] = result
+
     def _drain(self):
         self._check()
         while True:
@@ -980,8 +1062,7 @@ class DirectGuardWorker(OffloadingWorker):
                 result = self.actor.completed.get_nowait()
             except queue.Empty:
                 break
-            self._active.remove(result.job_id)
-            self._finished[result.job_id] = result
+            self._accept(result)
 
     def get_finished(self):
         self._drain()
@@ -1003,8 +1084,7 @@ class DirectGuardWorker(OffloadingWorker):
                 result = self.actor.completed.get(timeout=0.1)
             except queue.Empty:
                 continue
-            self._active.remove(result.job_id)
-            self._finished[result.job_id] = result
+            self._accept(result)
 
     def shutdown(self):
         self.cancel_overlap()
