@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""One productive decode step to join short reserved suffixes on vLLM 0.35."""
+"""Bounded decode passes before starting short reserved suffixes on vLLM 0.35."""
 
 import os
 
@@ -13,6 +13,9 @@ class _Join:
     _held_steps = 0
     _allow_loads = False
     _full_hit_wait = None
+    _finish_targets = ()
+    _finish_decode = None
+    _finish_pending = frozenset()
 
     def _build_kv_connector_meta(self, connector, scheduler_output):
         meta = super()._build_kv_connector_meta(connector, scheduler_output)
@@ -37,6 +40,10 @@ class _Join:
             and request.request_id not in self._aborted_kv_loads
             and 1 < request.num_tokens - request.num_computed_tokens < 4096
         ):
+            # A subsequent partner hold can skip a newly ready sibling.
+            # Include it in the same progress check as the original targets.
+            if self._finish_pending and request.request_id not in self._finish_pending:
+                self._finish_pending |= {request.request_id}
             return False
         return super()._handle_blocked_waiting_request(request)
 
@@ -247,13 +254,95 @@ class _Join:
         cached = self.kv_cache_manager.get_num_cached_tokens(head)
         return 1 < head.num_prompt_tokens - cached < 4096
 
+    def _finish_join(self, limit):
+        """After _window and a partner miss, protect an imminent last decode.
+
+        Only defer ready short restores that the load scan can skip. Full
+        hits still use native sampling, and new loads can still start.
+        """
+        if (
+            limit > 3
+            or not self.kv_holding_waiting
+            or os.getenv("D35_SCAN_LOADS") != "1"
+            or self.prefix_replay_tokens
+            or self.num_sampled_tokens_per_step != 1
+            or self.async_kv_waiting
+            or self.cache_aware_window
+            or len(self.running)
+            + self.num_waiting_for_streaming_input
+            + len(self.kv_holding_waiting)
+            > self.max_num_active_reqs
+        ):
+            return False
+        if self.waiting:
+            head = self.waiting.peek_request()
+            if head.status != RequestStatus.WAITING or head.num_preemptions:
+                return False
+        targets = []
+        cost = len(self.running)
+        for req in self.kv_holding_waiting:
+            if (
+                req.status != RequestStatus.WAITING_FOR_REMOTE_KVS
+                or req.num_tokens != req.num_prompt_tokens
+            ):
+                return False
+            if req.request_id not in self.finished_recving_kv_req_ids:
+                continue
+            left = req.num_tokens - req.num_computed_tokens
+            if not 0 <= left < 4096:
+                return False
+            cost += max(1, left)
+            if left > 1:
+                targets.append(req.request_id)
+        if not targets or cost > min(
+            self.max_num_scheduled_tokens, self.scheduler_config.max_num_batched_tokens
+        ):
+            return False
+
+        for req in self.running:
+            # Prefill samples the first token. The vLLM frontier already
+            # includes issued async steps. Use only the declared output cap.
+            remaining = (
+                req.num_prompt_tokens + req.max_tokens - 1 - req.num_computed_tokens
+            )
+            if (
+                1 <= remaining <= limit - self._held_steps
+                and self.current_step + 1 >= req.next_decode_eligible_step
+                and not self._needs_no_more_steps(req)
+                and req.num_tokens_with_spec + req.num_output_placeholders
+                == req.num_computed_tokens + 1
+            ):
+                self._finish_decode = (req.request_id, remaining)
+                self._finish_targets = tuple(targets)
+                self._finish_pending = self._finish_pending.union(targets)
+                return True
+        return False
+
     def schedule(self, throttle_prefills=False):
+        self._finish_targets = ()
+        self._finish_decode = None
+        # A release can stall, e.g. on memory. After at least one native
+        # pass, suppress both hold reasons until every target has advanced
+        # or left the holding queue. Never change a reservation ourselves.
+        blocked = False
+        if self._finish_pending and not self._held_steps:
+            self._finish_pending = self._finish_pending.intersection(
+                req.request_id for req in self.kv_holding_waiting
+            )
+            blocked = bool(self._finish_pending)
         window = os.getenv("D35_JOIN_WINDOW")
-        hold = not throttle_prefills and (
-            self._window(int(window)) if window else self._can_join()
+        hold = (
+            not throttle_prefills
+            and not blocked
+            and (self._window(int(window)) if window else self._can_join())
         )
         if hold and window and os.getenv("D35_PARTNER") == "1":
-            hold = self._partner()
+            full_wait = self._full_hit_wait is not None
+            hold = self._partner() or (
+                not full_wait
+                and os.getenv("D35_FINISH_JOIN") == "1"
+                and self._finish_join(int(window))
+            )
         elif self._full_hit_wait is not None:
             self._full_hit_wait = None
         self._held_steps = self._held_steps + 1 if hold else 0
@@ -269,6 +358,11 @@ class _Join:
             return super().schedule(throttle_prefills=True)
         except BaseException:
             self._full_hit_wait = None
+            if self._finish_pending:
+                self._held_steps = 0
+                self._previous_hold = False
+                self._finish_targets = ()
+                self._finish_decode = None
             raise
         finally:
             self._allow_loads = False

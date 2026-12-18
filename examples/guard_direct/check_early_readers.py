@@ -49,6 +49,39 @@ class History(unittest.TestCase):
         s.sched_step_seq += int(bool(page))
         return getattr(pickle.loads(pickle.dumps(m)), "_gd35_reader_seq", None)
 
+    def test_input_gate_keeps_overlap_with_all_unretired_prefills(self):
+        self.connector._input_gate = True
+
+        def step(work, done):
+            s = self.scheduler
+            s.current_step += 1
+            s.processed_step_seq = done
+            out = NS(
+                num_scheduled_tokens={42: work} if work else {},
+                total_num_scheduled_tokens=work,
+                new_block_ids_to_zero=None,
+                kv_cache_block_copies=[],
+            )
+            meta = NS(
+                _gd35_async=(9,),
+                _gd35_readers=True,
+                _gd35_gate_inputs=work == 1,
+                load_jobs={9: NS(dst_spec=NS(block_ids=np.array([3])))},
+            )
+            certify(s, self.connector, out, meta)
+            s.sched_step_seq += int(bool(work))
+            if done and work:
+                self.assertEqual(meta._gd35_reader_seq, (s.sched_step_seq, done))
+            return meta._gd35_gate_inputs
+
+        self.assertFalse(step(5, 0))
+        self.assertTrue(step(1, 1))
+        self.assertFalse(step(4096, 1))
+        self.assertFalse(step(0, 2))
+        self.assertFalse(step(1, 2))
+        self.assertFalse(step(1, 2))
+        self.assertTrue(step(1, 3))
+
     def test_current_and_prior_live_pages_expire_on_processed_sequence(self):
         self.assertIsNone(self.run_step(1, done=0))
         self.assertIsNone(self.run_step(2, done=1))
@@ -191,6 +224,62 @@ class Worker(unittest.TestCase):
         self.actor.hazards.active.clear()
         self.actor._poll()
         self.actor.executor.submit.assert_called_once()
+
+    def test_missing_input_marker_rejected_before_claim(self):
+        meta = self.worker.reader_meta
+        meta._gd35_reader_seq = (3, 1)
+        meta._gd35_submit_phase = "sample"
+        meta._gd35_gate_inputs = True
+        with self.assertRaisesRegex(RuntimeError, "Invalid gated"):
+            self.worker.submit_load(7, self.spec, None)
+        self.assertTrue(self.actor.incoming.empty())
+        self.actor.client.fetch.assert_not_called()
+
+    def test_gate_failure_retains_claim_and_reservation(self):
+        meta = self.worker.reader_meta
+        meta._gd35_reader_seq = (3, 1)
+        meta._gd35_submit_phase = "sample"
+        meta._gd35_gate_inputs = True
+        self.worker.input_event = self.event
+        self.launch()
+        result = self.actor.executor.submit.return_value
+        result.set_exception(RuntimeError("input marker"))
+        with self.assertRaisesRegex(RuntimeError, "input marker"):
+            self.actor._poll()
+        self.actor.client.release.assert_not_called()
+        self.assertTrue(self.actor.completed.empty())
+        self.assertEqual(self.actor.jobs[7].claims, {2})
+        self.assertEqual(self.worker._active, {7})
+
+    def test_input_marker_only_passed_to_reader(self):
+        meta = self.worker.reader_meta
+        meta._gd35_reader_seq = (3, 1)
+        meta._gd35_submit_phase = "sample"
+        meta._gd35_gate_inputs = True
+        self.worker.input_event = self.event
+        self.launch()
+        self.actor.executor.submit.assert_called_once()
+        gate = self.actor.executor.submit.call_args.kwargs["input_gate"]
+        self.assertIs(gate.event, self.event)
+        self.event.synchronize.assert_not_called()
+        gate.wait()
+        self.event.synchronize.assert_called_once()
+        result = self.actor.executor.submit.return_value
+        result.set_result(True)
+        self.actor.client.release.return_value = [(2, True)]
+        with patch("builtins.print") as log:
+            self.actor._poll()
+        self.actor.client.release.assert_called_once_with([2])
+        import json
+
+        report = json.loads(log.call_args.args[1])
+        self.assertLessEqual(report["submit_ns"], report["input_wait_start_ns"])
+        self.assertLessEqual(
+            report["input_wait_start_ns"], report["input_wait_done_ns"]
+        )
+        self.assertLessEqual(
+            report["input_wait_done_ns"], report["cleanup_complete_ns"]
+        )
 
     def test_offset_holds_claims_without_new_work_or_blocking(self):
         meta = self.worker.reader_meta

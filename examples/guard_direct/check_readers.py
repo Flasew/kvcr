@@ -237,6 +237,79 @@ class Readers(unittest.TestCase):
                 reader.close()
             self.assertFalse(reader.cuda.rt.cudaHostUnregister.called)
 
+    def gated_exchange(self, gate, native_failure=False):
+        tasks = []
+        for i, reader in enumerate(self.readers):
+            reader.submitter = Mock()
+            if native_failure and i == 3:
+                reader.submitter.submit.side_effect = RuntimeError(
+                    "native submit failed"
+                )
+            tasks.append(
+                self.pool.submit(
+                    reader.exchange,
+                    17,
+                    self.rows[i],
+                    self.local[i],
+                    self.failed[i],
+                    input_gate=gate if i == 3 else Mock(),
+                )
+            )
+        return tasks
+
+    def test_input_gate_precedes_native_submit_and_ack(self):
+        entered, release = threading.Event(), threading.Event()
+
+        def wait():
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError("Test marker timed out")
+
+        tasks = self.gated_exchange(NS(wait=wait))
+        try:
+            self.assertTrue(entered.wait(3))
+            self.readers[3].submitter.submit.assert_not_called()
+            self.assertTrue(all(not t.done() for t in tasks))
+        finally:
+            release.set()
+        for reader, task in zip(self.readers, tasks, strict=True):
+            self.assertTrue(task.result(timeout=5))
+            reader.submitter.submit.assert_called_once()
+
+    def test_input_gate_skips_miss(self):
+        gate = Mock()
+        self.failed[2] = True
+        tasks = self.gated_exchange(gate)
+        for reader, task in zip(self.readers, tasks, strict=True):
+            self.assertFalse(task.result(timeout=5))
+            reader.submitter.submit.assert_not_called()
+        gate.wait.assert_not_called()
+
+    def test_bad_native_submission_after_input_gate(self):
+        gate = Mock()
+        tasks = self.gated_exchange(gate, native_failure=True)
+        for reader, task in zip(self.readers, tasks, strict=True):
+            with self.assertRaises((OSError, RuntimeError)):
+                task.result(timeout=8)
+            self.assertTrue(reader.poisoned)
+            reader.cuda.rt.cudaHostUnregister.assert_not_called()
+        gate.wait.assert_called_once()
+        self.readers[3].submitter.submit.assert_called_once()
+        self.assertIsNotNone(self.readers[3].pending)
+
+    def test_bad_input_event_poison_keeps_mappings(self):
+        gate = Mock()
+        gate.wait.side_effect = RuntimeError("event failed")
+        tasks = self.gated_exchange(gate)
+        for reader, task in zip(self.readers, tasks, strict=True):
+            with self.assertRaises((OSError, RuntimeError)):
+                task.result(timeout=8)
+            self.assertTrue(reader.poisoned)
+            with self.assertRaises(RuntimeError):
+                reader.close()
+            reader.cuda.rt.cudaHostUnregister.assert_not_called()
+        self.readers[3].submitter.submit.assert_not_called()
+
     def test_wrong_key_order_is_fatal(self):
         self.rows[0] = dict(reversed(self.rows[0].items()))
         self.assert_fatal()

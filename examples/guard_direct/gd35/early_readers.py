@@ -46,6 +46,16 @@ def certify(scheduler, connector, output, meta):
             touched.update(blocks)
     nonempty = output.total_num_scheduled_tokens > 0
     scheduler._gd35_history = step, before + int(nonempty), done, active
+    if getattr(connector, "_input_gate", False) is True:
+        # An input marker queued after a long prefill would also delay a
+        # disjoint restore until that work retires. Preserve such overlap.
+        if any(n > 1 for n in output.num_scheduled_tokens.values()):
+            scheduler._gd35_last_prefill = before + 1
+        if (
+            getattr(meta, "_gd35_gate_inputs", False)
+            and getattr(scheduler, "_gd35_last_prefill", 0) > done
+        ):
+            meta._gd35_gate_inputs = False
     if not (
         nonempty
         and done > 0  # At least one completed step also fences startup.

@@ -65,6 +65,80 @@ class Dispatch(unittest.TestCase):
         self.assertFalse(hasattr(self.m, "_gd35_submit_phase"))
         self.assertEqual(self.f.trace, self.full)
 
+    @patch.dict(os.environ, D35_READER_NATIVE="1")
+    def test_gate_cleared_on_partial_submission(self):
+        self.c._input_gate = True
+        self.m = self.f.dispatch(self.m)
+        with (
+            patch("torch.cuda.Event"),
+            patch.object(self.f.bridge, "start_kv_transfers", side_effect=ValueError),
+        ):
+            self.reserve()
+            with self.assertRaises(ValueError):
+                self.c.finish_forward()
+            self.assertIsNone(self.f.worker.input_event)
+
+    @patch.dict(os.environ, D35_READER_NATIVE="1")
+    def test_input_marker_failure_does_not_dispatch(self):
+        self.c._input_gate = True
+        self.m = self.f.dispatch(self.m)
+        with patch("torch.cuda.Event") as make:
+            make.return_value.record.side_effect = RuntimeError("failed")
+            with self.assertRaisesRegex(RuntimeError, "failed"):
+                self.c.handle_preemptions(self.m)
+            self.assertIsNone(self.f.worker.input_event)
+            self.assertIsNone(self.c._reserved_meta)
+            self.assertEqual(self.f.trace, [2])
+
+    @patch.dict(os.environ, D35_READER_NATIVE="1")
+    def test_native_input_gate_marker_precedes_graph(self):
+        self.c._input_gate = True
+        self.m = self.f.dispatch(self.m)
+        self.assertTrue(self.m._gd35_gate_inputs)
+        self.assertFalse(hasattr(self.m, "_gd35_input_event"))
+        with (
+            patch("torch.cuda.Event") as make,
+            patch("torch.cuda.current_stream") as stream,
+        ):
+            self.reserve()
+            make.assert_called_once_with(blocking=True)
+            marker = make.return_value
+            marker.record.assert_called_once_with(stream.return_value)
+            self.assertFalse(hasattr(self.m, "_gd35_input_event"))
+            self.assertIs(self.f.worker.input_event, marker)
+            self.c.finish_forward()
+            self.c.start_load_kv(None)
+            self.assertEqual(self.f.trace, self.full)
+            marker.synchronize.assert_not_called()
+            self.assertIsNone(self.f.worker.input_event)
+
+    @patch.dict(os.environ, D35_READER_NATIVE="1")
+    def test_uncertified_and_prefill_keep_original_path(self):
+        self.c._input_gate = True
+        self.m = self.f.dispatch(self.m, work=2)
+        self.assertFalse(self.m._gd35_gate_inputs)
+        del self.m._gd35_reader_seq
+        self.m = self.f.dispatch(self.m)
+        self.assertTrue(self.m._gd35_gate_inputs)
+        with patch("torch.cuda.Event") as make:
+            self.c.handle_preemptions(self.m)
+            make.assert_not_called()
+        self.assertEqual(self.f.trace, self.full)
+        self.assertIsNone(self.c._reserved_meta)
+
+    @patch.dict(os.environ, D35_READER_NATIVE="1")
+    def test_gate_rejects_fused_timed_and_uncertified_modes(self):
+        self.c._input_gate = True
+        for key, value in (
+            ("D35_READER_GROUP", "1"),
+            ("D35_READER_OFFSET_US", "5000"),
+            ("D35_READER_NATIVE", "0"),
+            ("D35_EARLY_READERS", "0"),
+        ):
+            with self.subTest(key=key), patch.dict(os.environ, {key: value}):
+                with self.assertRaisesRegex(ValueError, "Input gate"):
+                    self.f.dispatch(self.m)
+
     def test_graph_once_after_store_flush(self):
         self.reserve()
         self.c.finish_forward()

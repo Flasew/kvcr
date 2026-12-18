@@ -30,7 +30,7 @@ from .fanout import Fanout
 from .hazards import GPUHazards
 from .hint_scope import external_hash
 from .idle_poll import IdlePoll
-from .jobs import DirectResult, ForwardGate, IOJob
+from .jobs import DirectResult, ForwardGate, InputGate, IOJob
 from .layout import PackedLayout
 from .ownership import FIRST, LOW, low_owner, placement, stripes
 from .visibility import GPUVisibility
@@ -665,6 +665,11 @@ class DirectIOActor(threading.Thread):
                         job.full_mapping,
                         job.owner_slots,
                         bool(job.failed),
+                        **(
+                            {"input_gate": job.input_gate}
+                            if job.input_gate is not None
+                            else {}
+                        ),
                     )
                 )
             while job.stripes:
@@ -769,6 +774,11 @@ class DirectIOActor(threading.Thread):
                     timings.update(
                         earliest_exchange_ns=job._earliest_exchange_ns,
                         exchange_enqueue_ns=job._exchange_enqueue_ns,
+                    )
+                if job.input_gate is not None:
+                    timings.update(
+                        input_wait_start_ns=job.input_gate.start_ns,
+                        input_wait_done_ns=job.input_gate.done_ns,
                     )
                 if hasattr(job, "_reader_group"):
                     timings.update(reader_group=job._reader_group)
@@ -988,6 +998,7 @@ class DirectGuardWorker(OffloadingWorker):
     store_ready = None
     use_readers = False
     reader_meta = None
+    input_event = None
     reader_group = None
 
     def __init__(self, config, kv_caches):
@@ -1102,6 +1113,10 @@ class DirectGuardWorker(OffloadingWorker):
         if seq is not None and hasattr(self.reader_meta, "_gd35_submit_phase"):
             job._submit_phase = self.reader_meta._gd35_submit_phase
             offset = getattr(self.reader_meta, "_gd35_reader_offset_us", 0)
+            if getattr(self.reader_meta, "_gd35_gate_inputs", False):
+                if offset or self.reader_group is not None or self.input_event is None:
+                    raise RuntimeError("Invalid gated TP4 restore")
+                job.input_gate = InputGate(self.input_event)
             if offset:
                 if (
                     job._submit_phase != "sample"

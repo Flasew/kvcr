@@ -232,13 +232,17 @@ class SharedReaders:
             for j in jobs
         )
 
-    def exchange(self, job_id, full_mapping, owner_slots, failed, *, group=None):
+    def exchange(
+        self, job_id, full_mapping, owner_slots, failed, *, group=None, input_gate=None
+    ):
         """Return False for a coordinated miss. Any exception poisons the group."""
         if self.closed or self.active or self.poisoned:
             raise RuntimeError("TP4 reader cannot accept another exchange")
         self.active = True
         try:
-            return self._exchange(job_id, full_mapping, owner_slots, failed, group)
+            return self._exchange(
+                job_id, full_mapping, owner_slots, failed, group, input_gate
+            )
         except BaseException:
             self.poisoned = True
             _RETAINED.append(self)
@@ -247,7 +251,9 @@ class SharedReaders:
         finally:
             self.active = False
 
-    def _exchange(self, job_id, full_mapping, owner_slots, failed, group=None):
+    def _exchange(
+        self, job_id, full_mapping, owner_slots, failed, group=None, input_gate=None
+    ):
         indices = set(full_mapping.values())
         if not (
             full_mapping
@@ -318,6 +324,13 @@ class SharedReaders:
             if self.completion is None:
                 self.completion = self.cuda.torch.cuda.Event(blocking=True)
             self.pending.event = self.completion
+        if input_gate is not None:
+            # Only this rank's reader sleeps, with every source claimed.
+            # Wait before calling the native API because it permits ANY
+            # source access order. A CUDA error poisons the exchange.
+            if self.submitter is None or group is not None:
+                raise RuntimeError("Expected an individual native restore")
+            input_gate.wait()
         if self.submitter is not None:
             self.submitter.submit(self.pending, self.burst)
         elif self.burst and len(sources) > self.burst:

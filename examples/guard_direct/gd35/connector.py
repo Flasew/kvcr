@@ -20,10 +20,12 @@ class KVCRDirectGuardConnector(OffloadingConnector):
     _store_handoff_failed = False
     _idle_store = None
     _host_hits = False
+    _input_gate = False
 
     def __init__(self, vllm_config, role, kv_cache_config):
         super().__init__(vllm_config, role, kv_cache_config)
         self._lazy_tables = os.getenv("D35_LAZY_TABLES") == "1"
+        self._input_gate = os.getenv("D35_READER_INPUT_GATE") == "1"
         if self._lazy_tables and self.connector_scheduler is not None:
             self._require_single_agg("D35_LAZY_TABLES")
             if os.getenv("D35_EARLY_READERS") != "1":
@@ -229,6 +231,20 @@ class KVCRDirectGuardConnector(OffloadingConnector):
                     n > 1 for n in output.num_scheduled_tokens.values()
                 )
             shift = int(os.getenv("D35_READER_OFFSET_US", "0"))
+            if self._input_gate:
+                if (
+                    shift
+                    or os.getenv("D35_SUBMIT_AFTER") not in ("graph", "sample")
+                    or os.getenv("D35_READER_GROUP") == "1"
+                    or os.getenv("D35_EARLY_READERS") != "1"
+                    or os.getenv("D35_READER_NATIVE") != "1"
+                ):
+                    raise ValueError(
+                        "Input gate requires individual untimed certified native reads"
+                    )
+                meta._gd35_gate_inputs = all(
+                    n == 1 for n in output.num_scheduled_tokens.values()
+                )
             if shift:
                 if (
                     not 0 < shift <= 8000
@@ -277,6 +293,17 @@ class KVCRDirectGuardConnector(OffloadingConnector):
             if getattr(meta, "_gd35_prefill_overlap", False):
                 self._dispatch_overlap(meta)
                 return
+            if getattr(meta, "_gd35_gate_inputs", False):
+                # On vLLM 0.35 V2 this stream already contains the forward
+                # inputs. Record before the graph. No worker or actor wait.
+                import torch
+
+                worker = self.connector_worker.worker
+                marker = torch.cuda.Event(blocking=True)
+                marker.record(torch.cuda.current_stream(worker.layout.device_index))
+                # Keep the CUDA object local to this process even if the
+                # scheduler's metadata were ever serialized again.
+                worker.input_event = marker
             self._reserved_meta = meta
             return
         self._dispatch_overlap(meta)
@@ -333,6 +360,7 @@ class KVCRDirectGuardConnector(OffloadingConnector):
         finally:
             worker.use_readers = False
             worker.reader_meta = None
+            worker.input_event = None
             if grouped:
                 worker.reader_group = None
         self._overlap_meta = meta

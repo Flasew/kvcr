@@ -46,6 +46,20 @@ class ForwardGate:
 
 
 @dataclass
+class InputGate:
+    """One reader's wait on a step's already-recorded model input marker."""
+
+    event: object
+    start_ns: int | None = None
+    done_ns: int | None = None
+
+    def wait(self):
+        self.start_ns = time.monotonic_ns()
+        self.event.synchronize()
+        self.done_ns = time.monotonic_ns()
+
+
+@dataclass
 class IOJob:
     job_id: int
     kind: str
@@ -72,6 +86,7 @@ class IOJob:
     early_claims: bool = False
     reader_seq: tuple[int, int] | None = None
     claims: set = field(default_factory=set)
+    input_gate: InputGate | None = None
 
     def __post_init__(self):
         if self.early_claims and (

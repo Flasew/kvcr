@@ -308,6 +308,207 @@ class JoinTest(unittest.TestCase):
         self.assertFalse(s._allow_loads)
         self.assertTrue(s.prefill_capacity_bound)
 
+    def _finish_case(self):
+        s = self._full_case()
+        env = patch.dict("os.environ", D35_FINISH_JOIN="1", D35_FULL_HIT_PARTNER="0")
+        env.start()
+        self.addCleanup(env.stop)
+        s.num_sampled_tokens_per_step = 1
+        s.async_kv_waiting = []
+        s.cache_aware_window = 0
+        s.kv_holding_waiting = s.kv_holding_waiting[:1]
+        s.running = [
+            NS(**vars(req), request_id=i + 10, num_prompt_tokens=11, max_tokens=16)
+            for i, req in enumerate(s.running)
+        ]
+        s.running[0].max_tokens = 7  # 11 + 7 - 1 - 14 = 3 more positions
+        return s
+
+    def test_finish_frontier(self):
+        s = self._finish_case()
+        req = s.running[0]
+        for remaining in (3, 2, 1):
+            self.assertEqual(s.schedule(), (True, False))
+            self.assertEqual(s._finish_targets, (0,))
+            self.assertEqual(s._finish_decode, (req.request_id, remaining))
+            req.num_computed_tokens += 1
+            req.num_output_placeholders += 1
+        self.assertEqual(s.schedule(), (False, True))
+        self.assertIsNone(s._finish_decode)
+        self.assertFalse(s._finish_targets)
+        self.assertFalse(s._allow_loads)
+        self.assertEqual(s._held_steps, 0)
+
+    def test_finish_requires_live_eligible_decoder(self):
+        s = self._finish_case()
+        req = s.running[0]
+        # Five other eligible decodes keep the existing window open.
+        s.running.append(NS(**{**vars(s.running[1]), "request_id": 15}))
+        for attr, value in (
+            ("done", True),
+            ("next_decode_eligible_step", 12),
+            ("num_tokens_with_spec", 14),
+            ("num_tokens_with_spec", 16),
+            ("max_tokens", 4),
+            ("max_tokens", 8),
+        ):
+            with self.subTest(attr=attr), patch.object(req, attr, value):
+                self.assertTrue(s._window(3))
+                self.assertFalse(s.schedule()[0])
+        s._held_steps = 1
+        self.assertFalse(s.schedule()[0])  # Only two passes left.
+        self.assertTrue(s.schedule()[0])
+
+    def test_finish_exclusions(self):
+        s = self._finish_case()
+        ready = s.kv_holding_waiting[0]
+        for flag, setting in (
+            ("D35_FINISH_JOIN", "0"),
+            ("D35_JOIN_WINDOW", "4"),
+            ("D35_SCAN_LOADS", "0"),
+        ):
+            with patch.dict("os.environ", {flag: setting}):
+                self.assertFalse(s.schedule()[0])
+        with patch.dict(
+            "os.environ",
+            clear=True,
+            D35_JOIN_WINDOW="3",
+            D35_PARTNER="1",
+            D35_SCAN_LOADS="1",
+        ):
+            self.assertFalse(s.schedule()[0])
+        for obj, attr, value in (
+            (s, "prefix_replay_tokens", 64),
+            (s, "num_sampled_tokens_per_step", 0),
+            (s, "async_kv_waiting", [object()]),
+            (s, "cache_aware_window", 8),
+            (s, "max_num_active_reqs", 5),
+            (s, "max_num_scheduled_tokens", 436),
+            (s.scheduler_config, "max_num_batched_tokens", 436),
+            (s, "running", s.running[:4]),
+            (s, "deferred_loads", {0: True}),
+            (s, "failed_recving_kv_req_ids", {0}),
+            (s, "_aborted_kv_loads", {0}),
+            (s, "finished_recving_kv_req_ids", set()),
+            (s.vllm_config, "speculative_config", object()),
+            (s.running[2], "is_prefill_chunk", True),
+            (ready, "num_preemptions", 1),
+            (ready, "status", "waiting"),
+            (ready, "num_prompt_tokens", ready.num_tokens - 1),
+            (ready, "num_computed_tokens", ready.num_tokens - 4096),
+            (ready, "num_computed_tokens", ready.num_tokens - 1),
+            (ready, "num_computed_tokens", ready.num_tokens),
+            (ready, "num_computed_tokens", ready.num_tokens + 1),
+        ):
+            with self.subTest(attr=attr), patch.object(obj, attr, value):
+                self.assertFalse(s.schedule()[0])
+        self.assertTrue(s.schedule(throttle_prefills=True)[0])
+        self.assertFalse(s._previous_hold)
+        self.assertFalse(s._finish_targets)
+        self.assertTrue(s.schedule()[0])
+
+    def test_finish_scan(self):
+        s = self._finish_case()
+        ready = s.kv_holding_waiting[0]
+        long, full, one, short = [
+            NS(**{**vars(ready), "request_id": i, "num_computed_tokens": n})
+            for i, n in enumerate((1024, 14000, 13999, 13998), 1)
+        ]
+        s.kv_holding_waiting.extend([long, full, one, short])
+        s.finished_recving_kv_req_ids.update([1, 2, 3, 4])
+        self.assertFalse(s.schedule()[0])  # Ready long restore.
+        s.finished_recving_kv_req_ids.remove(1)
+
+        def schedule(throttle_prefills):
+            self.assertTrue(throttle_prefills)
+            self.assertEqual(s._finish_targets, (0, 4))
+            for req in (ready, short):
+                self.assertFalse(s._handle_blocked_waiting_request(req))
+            for req in (long, full, one):
+                self.assertTrue(s._handle_blocked_waiting_request(req))
+            self.assertEqual(s.finished_recving_kv_req_ids, {0, 2, 3, 4})
+
+        with patch.object(Base, "schedule", side_effect=schedule):
+            s.schedule()
+        self.assertFalse(s._allow_loads)
+
+    def test_finish_and_partner_share_budget(self):
+        s = self._finish_case()
+        ready = s.kv_holding_waiting[0]
+        pending = NS(**{**vars(ready), "request_id": 1})
+        s.running[0].max_tokens = 5
+        for first in (True, False):
+            for finish in (first, not first, first):
+                s.kv_holding_waiting = [ready] if finish else [ready, pending]
+                self.assertTrue(s.schedule()[0])
+                self.assertEqual(bool(s._finish_targets), finish)
+            self.assertFalse(s.schedule()[0])
+            self.assertFalse(s._finish_targets)
+            s.kv_holding_waiting = []
+            self.assertFalse(s.schedule()[0])
+            self.assertFalse(s._finish_pending)
+
+    def test_finish_missing_progress_blocks_both_reasons(self):
+        s = self._finish_case()
+        ready = s.kv_holding_waiting[0]
+        other, pending = [NS(**{**vars(ready), "request_id": i}) for i in (1, 2)]
+        s.kv_holding_waiting.append(other)
+        s.finished_recving_kv_req_ids.add(1)
+        self.assertTrue(s.schedule()[0])
+        self.assertEqual(s._finish_targets, (0, 1))
+        self.assertFalse(s.schedule()[0])  # Three tokens no longer fit.
+        s.kv_holding_waiting = [other]
+        self.assertFalse(s.schedule()[0])
+        s.kv_holding_waiting.append(pending)
+        self.assertFalse(s.schedule()[0])
+        self.assertEqual(s._finish_pending, {1})
+        s.kv_holding_waiting = [ready, pending]
+        self.assertTrue(s.schedule()[0])
+        self.assertFalse(s._finish_pending)
+        self.assertFalse(s._finish_targets)
+
+    def test_finish_does_not_extend_full_wait(self):
+        s = self._finish_case()
+        ready = s.kv_holding_waiting[0]
+        s.running[0].max_tokens = 5
+        s._full_hit_wait = ((0, ready.num_tokens - ready.num_computed_tokens), {1})
+        self.assertFalse(s.schedule()[0])
+        self.assertIsNone(s._full_hit_wait)
+        self.assertTrue(s.schedule()[0])
+
+    def test_finish_partner_sibling_must_progress(self):
+        s = self._finish_case()
+        ready = s.kv_holding_waiting[0]
+        self.assertTrue(s.schedule()[0])
+        sibling, pending = [NS(**{**vars(ready), "request_id": i}) for i in (1, 2)]
+        s.kv_holding_waiting.extend([sibling, pending])
+        s.finished_recving_kv_req_ids.add(1)
+
+        def scan(throttle_prefills):
+            self.assertTrue(throttle_prefills)
+            self.assertFalse(s._finish_targets)
+            self.assertFalse(s._handle_blocked_waiting_request(sibling))
+
+        with patch.object(Base, "schedule", side_effect=scan):
+            s.schedule()
+        self.assertEqual(s._finish_pending, {0, 1})
+        self.assertTrue(s.schedule()[0])
+        self.assertFalse(s.schedule()[0])
+        s.kv_holding_waiting.remove(ready)
+        self.assertTrue(s._partner())
+        self.assertFalse(s.schedule()[0])
+        self.assertEqual(s._finish_pending, {1})
+
+    def test_finish_exception(self):
+        s = self._finish_case()
+        with patch.object(Base, "schedule", side_effect=RuntimeError):
+            with self.assertRaises(RuntimeError):
+                s.schedule()
+        self.assertTrue(s.prefill_capacity_bound)
+        self.assertFalse(s._allow_loads)
+        self.assertFalse(s._finish_targets)
+        self.assertFalse(s.schedule()[0])
+
     def test_single_decoding_pass(self):
         self.assertEqual(self.s.schedule(), (True, False))
         self.assertTrue(self.s.prefill_capacity_bound)
