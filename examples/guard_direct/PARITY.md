@@ -2,6 +2,8 @@
 
 # GLM-5.3 with identical bounded waiting
 
+[Follow-up with 118 live replays](IDLE.md) · [Throughput and TTFT](summary.svg) · [Restore and step timing](mechanisms.svg)
+
 **Mooncake averaged 214.61 output tokens/s and Guard averaged 214.31.** Guard won 5 of 12 matched pairs. The difference of −0.14% was small compared with variation between trials. We have no evidence of a sustained throughput advantage here.
 
 | Two aggregate TP4 replicas | Replays | Cold prefill tok/s | Output tok/s | Send p99 | Ready p99 | Median TPOT | GPU busy |
