@@ -19,9 +19,16 @@ class KVCRDirectGuardConnector(OffloadingConnector):
     _previous_exchange = None
     _store_handoff_failed = False
     _idle_store = None
+    _host_hits = False
 
     def __init__(self, vllm_config, role, kv_cache_config):
         super().__init__(vllm_config, role, kv_cache_config)
+        self._lazy_tables = os.getenv("D35_LAZY_TABLES") == "1"
+        if self._lazy_tables and self.connector_scheduler is not None:
+            self._require_single_agg("D35_LAZY_TABLES")
+            if os.getenv("D35_EARLY_READERS") != "1":
+                raise ValueError("D35_LAZY_TABLES requires D35_EARLY_READERS=1")
+            print("DIRECT_LAZY_TABLES enabled 1", flush=True)
         if self.connector_scheduler is not None and os.getenv("D35_IDLE_STORE") == "1":
             from vllm.v1.kv_offload.base import StoreTrigger
 
@@ -34,10 +41,34 @@ class KVCRDirectGuardConnector(OffloadingConnector):
                     StoreTrigger.ON_COMPUTE
                 ]
             print("DIRECT_IDLE_STORE enabled", int(enabled), flush=True)
+        if self.connector_scheduler is not None and os.getenv("D35_HOST_HITS") == "1":
+            from importlib.metadata import version
+
+            from .manager import DirectGuardManager
+
+            self._require_single_agg("D35_HOST_HITS")
+            sched = self.connector_scheduler
+            self._host_hits = (
+                version("vllm") == "0.35.0"
+                and type(sched.manager) is DirectGuardManager
+                and len(sched.config.kv_group_configs) == 1
+                and sched.config.kv_group_configs[0].sliding_window_size_in_chunks
+                is None
+                and sched.config.kv_group_configs[0].tokens_per_chunk == 64
+                and sched.config.blocks_per_chunk == 1
+            )
+            self._source_calls = self._linear_calls = self._linear_tokens = 0
+            print("DIRECT_HOST_HITS enabled", int(self._host_hits), flush=True)
 
     def shutdown(self):
         handler = self._idle_store
         super().shutdown()
+        if self._host_hits:
+            print(
+                f"DIRECT_HOST_HITS counts {self._source_calls} "
+                f"{self._linear_calls} {self._linear_tokens}",
+                flush=True,
+            )
         if handler is not None:
             print(
                 "DIRECT_IDLE_STORE skipped",
@@ -45,6 +76,49 @@ class KVCRDirectGuardConnector(OffloadingConnector):
                 handler.skipped_rows,
                 flush=True,
             )
+
+    def get_external_cache_hit_sources(self, request, num_external_tokens):
+        """Attribute an accepted hit. This hook cannot issue a load or add credit."""
+        if self._host_hits and num_external_tokens > 0:
+            self._source_calls += 1
+            result = self._linear_sources(request.request_id, num_external_tokens)
+            if result is not None:
+                self._linear_calls += 1
+                self._linear_tokens += num_external_tokens
+                return result
+        return super().get_external_cache_hit_sources(request, num_external_tokens)
+
+    def _linear_sources(self, rid, count):
+        sched = self.connector_scheduler
+        req = sched._req_status[rid]
+        ctx = req.req_context
+        state = sched.manager._requests.get(ctx.req_id)
+        if (
+            state is None
+            or state.load_failed
+            or ctx.kv_hints is not None
+            or state.hint is not None
+            or state.hint_scope is not None
+            or state.hint_pending
+        ):
+            return None
+        # A gap, overlap or clipped endpoint needs vLLM's full sweep. Validate
+        # before the first provenance lookup, which can expire request state.
+        start = cursor = req.num_locally_computed_tokens
+        for lo, hi, _ in req.load_key_ranges:
+            if lo != cursor or hi <= lo:
+                return None
+            cursor = hi
+        if cursor != start + count:
+            return None
+        # Exactly one source covers each interval. Preserve every original
+        # per-key expiry check, including an expiry in the middle of the hit.
+        sources = {}
+        lookup = sched.manager.get_load_source
+        for lo, hi, key in req.load_key_ranges:
+            tier = lookup(key, ctx)
+            sources[tier] = sources.get(tier, 0) + (hi - lo)
+        return sources
 
     @classmethod
     def kv_cache_access(cls, kv_transfer_config):

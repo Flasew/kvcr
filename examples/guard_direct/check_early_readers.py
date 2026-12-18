@@ -87,6 +87,19 @@ class History(unittest.TestCase):
         self.assertIsNone(self.run_step(1, done=2))
 
 
+class LazyHistory(History):
+    def setUp(self):
+        super().setUp()
+        self.connector._lazy_tables = True
+
+    def test_snapshot_retained_as_list(self):
+        self.run_step(41, done=0)
+        touched, tables = self.scheduler._gd35_history[3][1]
+        self.assertEqual(touched, set())
+        self.assertEqual(tables, [[41, 42]])
+        self.assertIsNone(self.run_step(11, done=0, target=42))
+
+
 class Worker(unittest.TestCase):
     key = b"\x00abcd"
 

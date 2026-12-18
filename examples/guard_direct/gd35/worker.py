@@ -117,6 +117,10 @@ class DirectIOActor(threading.Thread):
         self.stop_requested = threading.Event()
         self.idle_poll = IdlePoll() if os.getenv("D35_IDLE_POLL") == "1" else None
         self.wakeup = self.idle_poll or threading.Event()
+        self.reader_wake = os.getenv("D35_READER_WAKE") == "1"
+        if self.reader_wake and self.idle_poll is None:
+            raise ValueError("D35_READER_WAKE requires D35_IDLE_POLL=1")
+        self._reader_sleeps = 0
         self.store_waiter = None
         self._store_waits = {}
         if os.getenv("D35_STORE_WAKE") == "1":
@@ -805,6 +809,52 @@ class DirectIOActor(threading.Thread):
             ):
                 self.client.discard_hint(job.request_id)
 
+    def _reader_timeout(self):
+        """Sleep only while the reader executor or a known timer owns progress.
+
+        At this point all completion callbacks have been registered. Their
+        eventfd also covers new local jobs. The ROUTER wakes for metadata.
+        Unknown backend operations keep their original polling cadence.
+        """
+        if (
+            self.operation_jobs
+            or self._replies
+            or not self.incoming.empty()
+            or self.hazards.active
+            or self.stop_requested.is_set()
+        ):
+            return 0
+        core = getattr(self.client, "_core", None)
+        if core is None or core._outstanding_operations:
+            return 0
+        pools = core._local_dram._pools
+        if pools.source_operations or not pools._source_state.completions.empty():
+            return 0
+        timeout = 2
+        for jid, job in self.jobs.items():
+            if jid in self._store_waits:
+                continue
+            if job.owner_slots is None:
+                return 0
+            if job.exchanges:
+                if len(job.exchanges) != 1 or job.exchanges[0].done():
+                    return 0
+                continue
+            # A certified restore can have all its claims and still be
+            # awaiting its scatter offset. Round down to whole milliseconds.
+            if (
+                job.ready_event is not None
+                or job.pending_keys
+                or job.batches
+                or not hasattr(job, "_earliest_exchange_ns")
+            ):
+                return 0
+            remaining = job._earliest_exchange_ns - time.monotonic_ns()
+            if remaining < 1000000:
+                return 0
+            timeout = min(timeout, remaining // 1000000)
+        return timeout
+
     def _wait(self):
         if self.idle_poll is None:
             self.wakeup.wait(0.0005 if self.jobs else 0.002)
@@ -815,7 +865,12 @@ class DirectIOActor(threading.Thread):
         ):
             # Keep progressing transfers and retry blocked sends even if
             # the ROUTER is continuously readable.
-            self.wakeup.wait(0.0005)
+            timeout = self._reader_timeout() if self.reader_wake else 0
+            if timeout:
+                self._reader_sleeps += 1
+                self.idle_poll.wait_idle(self.client, cap_ms=timeout)
+            else:
+                self.wakeup.wait(0.0005)
         elif self.incoming.empty() and (self.jobs or not self.stop_requested.is_set()):
             # Idle, or every job is a store with an armed CUDA waiter.
             # Even during shutdown, sleep between signals until stores drain.
@@ -896,6 +951,12 @@ class DirectIOActor(threading.Thread):
                 self.store_waiter.shutdown(wait=True, cancel_futures=True)
             if self.idle_poll is not None:
                 self.idle_poll.close()
+                if self.reader_wake:
+                    print(
+                        f"DIRECT_READER_WAKE {self.config.parallel.rank} "
+                        f"{self._reader_sleeps}",
+                        flush=True,
+                    )
             if self.executor is not None:
                 self.executor.shutdown(wait=True, cancel_futures=True)
             if self.client is not None:
@@ -922,6 +983,7 @@ class DirectIOActor(threading.Thread):
 
 
 class DirectGuardWorker(OffloadingWorker):
+    _pack_once = False
     forward_gate: ForwardGate | None = None
     store_ready = None
     use_readers = False
@@ -933,6 +995,11 @@ class DirectGuardWorker(OffloadingWorker):
         self.layout.wait_for_guard(config)
         self.config = config
         self.actor = DirectIOActor(config, self.layout)
+        if os.getenv("D35_PACK_ONCE") == "1":
+            if not self.actor.single or self.actor.owner is not low_owner:
+                raise ValueError("D35_PACK_ONCE requires low-byte TP4 ownership")
+            self._pack_once = True
+            self._packed_stores = self._packed_loads = 0
         self._active = set()
         self._finished = OrderedDict()
         self.actor.start()
@@ -952,17 +1019,28 @@ class DirectGuardWorker(OffloadingWorker):
         self._check()
         if job_id in self._active or job_id in self._finished:
             raise ValueError("Duplicate direct GPU job ID")
-        mapping = self.layout.map_indices(spec.keys, gpu_spec)
-        full_mapping = None
-        if self.actor.single:
-            rank = self.config.parallel.rank
+        if self._pack_once:
+            mapping, full_mapping = self.layout.map_low(
+                spec.keys, gpu_spec, self.config.parallel.rank, load=kind == "load"
+            )
             if kind == "load":
-                if len(set(mapping.values())) != len(mapping):
-                    raise ValueError("Duplicate GPU destination in replicated MLA load")
-                full_mapping = mapping
-            mapping = {
-                k: row for k, row in mapping.items() if self.actor.owner(k) == rank
-            }
+                self._packed_loads += 1
+            else:
+                self._packed_stores += 1
+        else:
+            mapping = self.layout.map_indices(spec.keys, gpu_spec)
+            full_mapping = None
+            if self.actor.single:
+                rank = self.config.parallel.rank
+                if kind == "load":
+                    if len(set(mapping.values())) != len(mapping):
+                        raise ValueError(
+                            "Duplicate GPU destination in replicated MLA load"
+                        )
+                    full_mapping = mapping
+                mapping = {
+                    k: row for k, row in mapping.items() if self.actor.owner(k) == rank
+                }
         shared = self.use_readers and kind == "load"
         if shared and (
             full_mapping is None
@@ -1130,3 +1208,9 @@ class DirectGuardWorker(OffloadingWorker):
                 "Direct Guard shutdown retains GPU buffers until native quiescence"
             )
         self._check()
+        if self._pack_once:
+            print(
+                f"DIRECT_PACK_ONCE {self.config.parallel.rank} "
+                f"{self._packed_loads} {self._packed_stores}",
+                flush=True,
+            )

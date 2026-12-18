@@ -18,7 +18,9 @@ from pathlib import Path
 
 import msgspec
 
+from .layout import _ReaderRows
 from .local_batch import _Batch, _Cuda, _Pending
+from .ownership import low_owner
 
 _RANKS = range(4)
 _TIMEOUT = 180
@@ -246,7 +248,6 @@ class SharedReaders:
             self.active = False
 
     def _exchange(self, job_id, full_mapping, owner_slots, failed, group=None):
-        groups = [[] for _ in _RANKS]
         indices = set(full_mapping.values())
         if not (
             full_mapping
@@ -254,8 +255,12 @@ class SharedReaders:
             and all(type(k) is int and 0 < k < self.gpu.count for k in indices)
         ):
             raise ValueError("Invalid TP4 reader destination")
-        for key in full_mapping:
-            groups[self.owner(key)].append(key)
+        if type(full_mapping) is _ReaderRows and self.owner is low_owner:
+            groups = full_mapping.groups
+        else:
+            groups = [[] for _ in _RANKS]
+            for key in full_mapping:
+                groups[self.owner(key)].append(key)
         mine = groups[self.rank]
         if set(owner_slots) - set(mine):
             raise ValueError("Claim belongs to another job or owner")

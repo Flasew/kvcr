@@ -31,14 +31,19 @@ def certify(scheduler, connector, output, meta):
     for seq in tuple(active):
         if seq <= done:
             del active[seq]
-    touched = active.setdefault(before + 1, set())
+    touched, tables = active.setdefault(before + 1, (set(), []))
     touched.update(output.new_block_ids_to_zero or ())
     for copy in output.kv_cache_block_copies or ():
         touched.add(copy.src_block_id)
         touched.add(copy.dst_block_id)
+    lazy = getattr(connector, "_lazy_tables", False) is True
     for req in output.num_scheduled_tokens:
+        # vLLM 0.35 builds a fresh list of integer IDs for this group.
         (blocks,) = scheduler.kv_cache_manager.get_block_ids(req)
-        touched.update(blocks)
+        if lazy:
+            tables.append(blocks)
+        else:
+            touched.update(blocks)
     nonempty = output.total_num_scheduled_tokens > 0
     scheduler._gd35_history = step, before + int(nonempty), done, active
     if not (
@@ -53,5 +58,8 @@ def certify(scheduler, connector, output, meta):
         for job in meta.load_jobs.values()
         for block in job.dst_spec.block_ids.tolist()
     }
-    if dest and all(dest.isdisjoint(pages) for pages in active.values()):
+    if dest and all(
+        dest.isdisjoint(pages) and all(dest.isdisjoint(ids) for ids in snapshots)
+        for pages, snapshots in active.values()
+    ):
         meta._gd35_reader_seq = (before + 1, done)

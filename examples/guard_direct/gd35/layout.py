@@ -6,11 +6,13 @@
 import json
 import os
 import time
+from collections.abc import Mapping
 from pathlib import Path
+from types import MappingProxyType
 
 import numpy as np
 
-from .ownership import placement
+from .ownership import low_owner, placement
 
 
 class PackedLayout:
@@ -117,6 +119,39 @@ class PackedLayout:
             )
         ):
             raise ValueError("Unexpected or duplicate GLM key")
+        return dict(zip(keys, self._checked_ids(gpu_spec, count), strict=True))
+
+    def map_low(self, keys, gpu_spec, rank, *, load):
+        """Validate the packed single-copy layout and partition each key once."""
+        if (
+            self.owner is not low_owner
+            or self.group_ids != (0,)
+            or len(self.regions) != 1
+        ):
+            raise RuntimeError("Unexpected low-byte TP4 layout")
+        count = len(keys)
+        if not count or rank not in range(4):
+            raise ValueError("Empty or invalid TP4 job")
+        rows = self._checked_ids(gpu_spec, count)
+        if load and len(set(rows)) != count:
+            raise ValueError("Duplicate GPU destination in replicated MLA load")
+        # The rows come from the same exhaustive pointer check as map_indices.
+        # The only supported owner uses the low two bits before the group ID.
+        by_key = {}
+        groups = ([], [], [], [])
+        for key, row in zip(keys, rows, strict=True):
+            if type(key) is not bytes:
+                key = bytes(key)
+            if len(key) < 5 or not key.endswith(b"\0\0\0\0"):
+                raise ValueError("Unexpected GLM key")
+            by_key[key] = row
+            groups[key[-5] & 3].append(key)
+        if len(by_key) != count:
+            raise ValueError("Duplicate GLM key")
+        owned = {key: by_key[key] for key in groups[rank]}
+        return owned, _ReaderRows(by_key, groups) if load else None
+
+    def _checked_ids(self, gpu_spec, count):
         if gpu_spec.group_block_counts != (
             count,
         ) or gpu_spec.group_data_ref_counts != (len(self.regions),):
@@ -134,4 +169,26 @@ class PackedLayout:
             ptrs, self.addresses[:, None] + self.strides[:, None] * ids
         ):
             raise ValueError("GPU pointers span different blocks within a key")
-        return dict(zip(keys, ids.tolist(), strict=True))
+        return ids.tolist()
+
+
+class _ReaderRows(Mapping):
+    """Immutable key order and TP partitions for a single local reader job."""
+
+    __slots__ = ("_rows", "groups")
+
+    def __init__(self, by_key, groups):
+        self._rows = MappingProxyType(by_key)
+        self.groups = tuple(map(tuple, groups))
+
+    def __iter__(self):
+        return iter(self._rows)
+
+    def __getitem__(self, key):
+        return self._rows[key]
+
+    def __len__(self):
+        return len(self._rows)
+
+    def values(self):
+        return self._rows.values()

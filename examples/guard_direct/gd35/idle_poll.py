@@ -50,7 +50,7 @@ class IdlePoll(threading.Event):
                     # A saturated counter already guarantees a wakeup.
                     pass
 
-    def wait_idle(self, client):
+    def wait_idle(self, client, *, cap_ms=None):
         # Native work does not signal this event. Keep the previous 2 ms
         # bound for known operations, including independently served reads.
         # These snapshots only choose a timeout, never prove quiescence.
@@ -63,6 +63,8 @@ class IdlePoll(threading.Event):
                 pools.source_operations or not pools._source_state.completions.empty()
             )
             timeout = 2 if pending else self.max_idle_ms
+        if cap_ms is not None:
+            timeout = min(timeout, cap_ms)
         with self._write_lock:
             # A concurrent set either happened already or will see _armed.
             if self.is_set():
