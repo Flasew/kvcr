@@ -42,3 +42,14 @@ Run `python3 examples/guard_direct/check_parity.py` for a standard-library consi
 With `D35_FULL_HIT_PARTNER=1` on both stacks, a fully covered prompt can still run while one short suffix waits for another. The pending partner must fit, cannot be replaced with another target, and has only the remaining original three-pass budget. Guard used the exception once per replay. Both suffixes joined a pending partner one pass later. Neither Mooncake run used the exception.
 
 In [two additional pairs](glm53-full-hit.csv) Guard led by 0.9 ms on one deployment and lost by 38.5 ms on the other, averaging 213.60 vs 213.87 output tokens/s. These are pilots. The local observers exited after launching the second replay on each host pair. We resumed observation of the same live processes, but GPU and host samplers did not start in those two replays. The blank utilization cells reflect missing samples. All four had complete client, prompt and transfer checks. The pilot is excluded from the main comparison. The option stays off by default.
+
+## Next experiment, CPU tests only
+
+Even when neither the decode scheduling pass nor the pass spanning its retirement showed arrivals, admissions, stalls, completions, queues or pending KV work, scheduler calls took a median 0.512 ms on Guard versus 0.116 ms on Mooncake. The filter selected 844 intervals on each stack, with median decode width six. Prior actor activity and GPU transfers may still overlap an interval.
+
+Two additional options are disabled in all the measured replays above. Both leave the scheduling rule, hint protocol, metadata poll frequency and GPU fences intact.
+
+* `D35_IDLE_STORE=1` installs a connector-local vLLM 0.35.0 handler only for the fresh, single full-attention group configuration. If every scheduled row is an ongoing decode and every store cursor covers every keyed chunk, there is no candidate or cursor update. Any new request, preemption, finish, new key or outstanding retry falls through to the original selector. Check the initialization and shutdown markers for activation and skipped steps.
+* `D35_BOUNDED_DRAIN=1` bounds nonblocking receives by outstanding sent messages. It skips an empty quorum drain. A delayed duplicate is rejected on a subsequent receive. A client with no outstanding sent request will not check the socket again until it sends something. The protocol assumes exactly one response per request.
+
+The focused CPU tests are in `check_idle_store.py` and `check_bounded_drain.py`. They include comparisons with the pinned vLLM store handler and partial, out-of-order or malformed metadata replies. Live throughput and TTFT for these switches remain unmeasured.

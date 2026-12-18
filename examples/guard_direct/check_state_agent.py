@@ -146,7 +146,7 @@ class StateAgentTest(unittest.TestCase):
         self.assertFalse(self.t._pending_event_metadata)
 
     def test_opt_in_and_repeated_removal(self):
-        connector = KVCRDirectGuardConnector()
+        connector = object.__new__(KVCRDirectGuardConnector)
         connector._kv_transfer_config = NS(kv_connector_extra_config={})
         connector.original_events = iter([event(1)])
         self.assertIs(connector.take_events(), connector.original_events)

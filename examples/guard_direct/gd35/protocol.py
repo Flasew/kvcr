@@ -67,6 +67,7 @@ class MetadataClient:
         if max_pending <= 0:
             raise ValueError("max_pending must be positive")
         self._max_pending = max_pending
+        self._bounded_drain = os.getenv("D35_BOUNDED_DRAIN") == "1"
         self._next_id = 0
         self._pending: set[int] = set()
         self._outbox: deque[tuple[int, bytes]] = deque()
@@ -101,13 +102,23 @@ class MetadataClient:
 
     def drain(self) -> list[Response]:
         responses = []
-        for _ in range(self._max_pending):
+        # A dedicated DEALER gets one reply per sent request. The scheduler
+        # owns both queues. Unsent requests and requests already acknowledged
+        # cannot generate replies. Never change the number or order of polls.
+        limit = self._max_pending
+        if self._bounded_drain:
+            limit = len(self._pending) - len(self._outbox)
+        for _ in range(limit):
             try:
                 payload = self.socket.recv(zmq.NOBLOCK)
             except zmq.Again:
                 break
             response = msgspec.msgpack.decode(payload, type=Response)
-            if response.id not in self._pending:
+            if response.id not in self._pending or (
+                self._bounded_drain
+                and self._outbox
+                and response.id >= self._outbox[0][0]
+            ):
                 raise ValueError(
                     f"unknown or duplicate metadata response {response.id}"
                 )

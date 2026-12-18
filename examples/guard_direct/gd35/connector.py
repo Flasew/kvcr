@@ -18,6 +18,33 @@ class KVCRDirectGuardConnector(OffloadingConnector):
     _reserved_meta = None
     _previous_exchange = None
     _store_handoff_failed = False
+    _idle_store = None
+
+    def __init__(self, vllm_config, role, kv_cache_config):
+        super().__init__(vllm_config, role, kv_cache_config)
+        if self.connector_scheduler is not None and os.getenv("D35_IDLE_STORE") == "1":
+            from vllm.v1.kv_offload.base import StoreTrigger
+
+            from .idle_store import install
+
+            self._require_single_agg("D35_IDLE_STORE")
+            enabled = install(self.connector_scheduler)
+            if enabled:
+                self._idle_store = self.connector_scheduler._store_handlers[
+                    StoreTrigger.ON_COMPUTE
+                ]
+            print("DIRECT_IDLE_STORE enabled", int(enabled), flush=True)
+
+    def shutdown(self):
+        handler = self._idle_store
+        super().shutdown()
+        if handler is not None:
+            print(
+                "DIRECT_IDLE_STORE skipped",
+                handler.skipped_steps,
+                handler.skipped_rows,
+                flush=True,
+            )
 
     @classmethod
     def kv_cache_access(cls, kv_transfer_config):

@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Quorum for the local four-rank direct Guard. No transfer bytes pass here."""
 
+import os
 from time import monotonic
 
 from .distributed import merge, rank_hint
@@ -13,6 +14,7 @@ _LOCAL_STATUSES = (["HIT", "LOCAL_G2"], ["FETCHING", "LOCAL_G2"], ["MISS", None]
 
 class RankQuorum:
     single = False
+    _bounded_drain = False
 
     def __init__(self, config, *, max_pending):
         self.single = config.extra_config.get("direct_mla_single", False)
@@ -22,6 +24,7 @@ class RankQuorum:
                 raise ValueError("Single-copy Guard requires four owners")
             self.group_suffix = config.groups[0].group_id.to_bytes(4, "big")
         self.max_pending = max_pending
+        self._bounded_drain = os.getenv("D35_BOUNDED_DRAIN") == "1"
         self.clients = [
             MetadataClient(config, max_pending=max_pending, rank=rank)
             for rank in range(config.parallel.world_size)
@@ -168,6 +171,8 @@ class RankQuorum:
         return merge(merged, replies)
 
     def drain(self):
+        if self._bounded_drain and not self.pending:
+            return []
         for rank, client in enumerate(self.clients):
             for response in client.drain():
                 received, _ = self.pending[response.id]
