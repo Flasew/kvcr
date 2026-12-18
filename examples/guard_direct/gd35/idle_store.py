@@ -67,7 +67,9 @@ def install(scheduler):
         or cfg.blocks_per_chunk != 1
         or cfg.tokens_per_hash != 64
         or cfg.num_workers != 4
-        or cfg.retention_interval is not None
+        # vLLM 0.35 defaults to zero. Only sliding-window and Mamba groups
+        # use semantic checkpoints, and both are excluded below.
+        or cfg.retention_interval not in (None, 0)
         or cfg.num_hash_lookahead_tokens
         or scheduler._mamba_align_size is not None
     ):

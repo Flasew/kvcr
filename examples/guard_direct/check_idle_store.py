@@ -25,6 +25,11 @@ class Sliding:
         pass
 
 
+def replay_boundaries(num_prompt_tokens, num_hash_lookahead_tokens):
+    assert num_hash_lookahead_tokens == 0
+    return max(0, num_prompt_tokens - 1), num_prompt_tokens
+
+
 def load_fixture():
     root = stub.v1 + ".offloading"
     deps = {
@@ -39,7 +44,7 @@ def load_fixture():
             get_offloading_event_group_spec=None,
         ),
         "vllm.v1.core.kv_cache_utils": NS(is_mamba_prefix_caching_group=None),
-        "vllm.v1.core.kv_cache_coordinator": NS(replay_boundaries=None),
+        "vllm.v1.core.kv_cache_coordinator": NS(replay_boundaries=replay_boundaries),
         "vllm.v1.core.single_type_kv_cache_manager": NS(
             SingleTypeKVCacheManager=Full, SlidingWindowManager=Sliding
         ),
@@ -66,7 +71,9 @@ def scheduler():
     group = state.GroupOffloadConfig(
         0, 64, 64, 1, None, None, 64, NS(manager_cls=Full, params=None)
     )
-    config = state.SchedulerOffloadConfig((group,), 1, 64, 4, False, False)
+    config = state.SchedulerOffloadConfig(
+        (group,), 1, 64, 4, False, False, alignment_tokens=64, retention_interval=0
+    )
     events = Mock()
     return NS(
         config=config,
@@ -84,6 +91,7 @@ def request(config, rid):
         num_prompt_tokens=128,
         num_computed_tokens=128,
         num_tokens=129,
+        shared_prefix_boundary=0,
         kv_transfer_params=None,
         status="running",
     )
@@ -145,6 +153,7 @@ class IdleStore(unittest.TestCase):
         return jobs
 
     def test_empty_and_one_new_block_in_mixed_batch(self):
+        self.assertEqual(self.s.config.retention_interval, 0)
         self.compare(skipped=True)
         self.assertEqual(self.h.skipped_rows, 2)
         r = self.states["s"]
@@ -160,6 +169,12 @@ class IdleStore(unittest.TestCase):
         self.assertEqual(job[4]["deferred_fence_block_ids"], [38])
         self.assertIsNone(job[4]["fenced_block_ids"])
         self.compare(skipped=True)
+
+    def test_dense_retention_on_a_full_group(self):
+        s = scheduler()
+        s.config = s.config._replace(retention_interval=None)
+        s._store_handlers[KEY] = idle.OnComputeStoreHandler(s.config, s._events_tracker)
+        self.assertTrue(idle.install(s))
 
     def test_connector_installation_is_scheduler_local(self):
         class Base:
