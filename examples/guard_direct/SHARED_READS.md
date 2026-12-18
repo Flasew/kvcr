@@ -2,6 +2,8 @@
 
 # Four readers of one Guard page
 
+The [larger same-scheduler study](PARITY.md) follows up with per-owner store suppression and adjusted copy timing. It includes 12 fresh pairs and the full tuning ledger. This page preserves the earlier baseline.
+
 This experiment targets GLM-5.3 aggregate serving with vLLM 0.35 on a single TP4 group per replica. MLA replicates the same payload on the four GPUs. Keep one host slot for the group, owned by the existing hash-selected Guard rank. Change how the GPUs restore it.
 
 * The existing direct path calls `deliver` on the owner, then redistributes the page via a private NCCL group. A post-forward fence protects the order of NCCL collectives. Finishing the owner read early still leaves the exchange on the critical path.
