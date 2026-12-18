@@ -12,7 +12,7 @@ import math
 import random
 import re
 from pathlib import Path
-from statistics import mean, quantiles
+from statistics import mean, median, quantiles
 
 HERE = Path(__file__).resolve().parent
 ORDERS = {
@@ -189,6 +189,37 @@ def contrast(data, blocks, other):
         print(f"  u {'before' if first else 'after'} {ref}  {gain(ids):+.3f}%")
 
 
+def boundaries():
+    """Decode-only intervals with no new async admission in either arm."""
+    with (HERE / "glm53-boundaries.csv").open(newline="") as fp:
+        rows = list(csv.DictReader(fp))
+    expected = {
+        host + str(i) + "u": name
+        for name in ("steady", "light", "published", "paced", "immediate")
+        for host, seq in ORDERS[name].items()
+        for i in range(1, len(seq.split()) + 1)
+    }
+    assert len(rows) == len(expected) == 38
+    assert {r["case"]: r["study"] for r in rows} == expected
+    for r in rows:
+        assert r["cold_pair_tok_s"] == "57171"
+        for category in ("cross3", "clear"):
+            assert 0 < int(r[category + "_matched"]) <= int(r[category + "_eligible"])
+            assert math.isfinite(float(r[category + "_median_ms"]))
+    print("Decode intervals without new loads   cold reference 57,171 prompt tok/s")
+    for name in dict.fromkeys(expected.values()):
+        sample = [r for r in rows if r["study"] == name]
+        for category in ("cross3", "clear"):
+            matched = sum(int(r[category + "_matched"]) for r in sample)
+            eligible = sum(int(r[category + "_eligible"]) for r in sample)
+            excess = median(float(r[category + "_median_ms"]) for r in sample)
+            print(name, category, f"{matched}/{eligible}", f"{excess:+.2f} ms")
+    higher = sum(
+        float(r["cross3_median_ms"]) > float(r["clear_median_ms"]) for r in rows
+    )
+    print(f"Spanning penalty larger in {higher}/{len(rows)} pairs")
+
+
 def main():
     assert __debug__, "Run with assertions enabled"
     ledgers, flags = set(), {}
@@ -217,6 +248,7 @@ def main():
         contrast(data, blocks, "z")
         if study == "idle":
             contrast(data, blocks, "g")
+    boundaries()
     assert len(ledgers) == 118
     assert flags["u"] == dict(flags["g"], D35_BOUNDED_DRAIN="1", D35_IDLE_STORE="1")
 

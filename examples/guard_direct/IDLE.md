@@ -155,6 +155,24 @@ For each pair we matched requests with identical GPU and external prefix credits
 
 We also checked whether the store actor made the model wait before reusing pages. Of 4,340 short nonempty rank stores in the combined study, just one recorded cleanup after the earliest possible reuse fence. That occurred during preemption. A later serialized actor marker shows at least 4,254 completions had already entered the queue before the possible fence. This evidence makes shorter polling for these stores a low priority. We did not measure the actual time the worker spent waiting on the queue.
 
+### Decode time when restores span a scheduler boundary
+
+**All 38 pairs showed a larger median decode penalty when a transfer spanned a scheduler boundary.** The effect survived a restriction to pure decode steps that admitted no new restore on either side. Guard also had a smaller excess on steps with no observed nearby transfer.
+
+| Guard study | Cold pair prompt tok/s | Pairs | Spanning intervals matched | Median excess | Clear intervals matched | Median excess |
+|---|---:|---:|---:|---:|---:|---:|
+| Selected hosts | 57,171 | 8 | 61 / 61 | +6.09 ms | 1,133 / 1,144 | +0.35 ms |
+| Combined changes | 57,171 | 8 | 54 / 54 | +4.76 ms | 1,157 / 1,172 | +0.36 ms |
+| Local inventory | 57,171 | 8 | 62 / 62 | +5.36 ms | 1,229 / 1,243 | +0.34 ms |
+| Native 16-page DMA | 57,171 | 8 | 86 / 86 | +6.03 ms | 1,107 / 1,124 | +0.47 ms |
+| No timer | 57,171 | 6 | 28 / 28 | +4.95 ms | 817 / 835 | +0.33 ms |
+
+We applied the same timing rule as in the previous comparison to the five complete follow-ups. For each Guard output-retirement interval, subtract the median in the paired Mooncake run at the same decode width. A control interval can be reused. For each category, take the median per pair and then the median across pairs. Counts show matched over eligible intervals. We exclude unmatched widths without imputing values.
+
+A spanning interval has a shared restore in progress from at least 2 ms before to at least 3 ms after the scheduler entry starting the interval. For a shared load we count from the latest of claim acquisition, CUDA eligibility, intentional enqueue delay and preceding cleanup through last-rank cleanup. A clear interval has no recorded restore or store activity from 1 ms before entry through the next entry. Other steps are omitted from this contrast. The comparison uses CPU timestamps, not the start and end of a GPU copy. The Mooncake control has no comparable per-transfer receipts, so it can include transfers from prior steps.
+
+**Causal limit.** Longer processing can itself extend the measured cleanup interval. Width matching leaves context, earlier work and host stalls uncontrolled. The width-matched penalties cannot be summed, converted to a throughput forecast or attributed uniquely to DMA. The result motivates collecting the actual model input, graph, large DMA and host completion timelines on both stacks. The no-timer arm has only 28 eligible spanning intervals, despite a consistent direction by pair. [Per-pair values](glm53-boundaries.csv)
+
 ## How much can cache hits still buy?
 
 Only 659,200 positions require computation under perfect prefix reuse. At 57,171 fresh prompt positions/s, those positions would take **11.53 s**. Dividing the fixed output count by this interval gives **274.1 output tokens/s** with zero cost for decoding, cached context, dependencies, transfer or queueing. This is an optimistic compute reference. It is neither a measured oracle policy nor a guarantee that 274.1 is attainable.
