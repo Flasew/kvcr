@@ -12,6 +12,7 @@ class _Join:
     _previous_hold = False
     _held_steps = 0
     _allow_loads = False
+    _full_hit_wait = None
 
     def _build_kv_connector_meta(self, connector, scheduler_output):
         meta = super()._build_kv_connector_meta(connector, scheduler_output)
@@ -132,14 +133,88 @@ class _Join:
             >= 5
         )
 
+    def _full_hit_partner(self):
+        """Allow a bounded join alongside an exact, unreplayed prompt hit.
+
+        Called after _window() checks decode work, failures and the shared
+        hold budget. Never park a full hit: vLLM promotes a successful one
+        and rewinds its last token for sampling even on a throttled step.
+        """
+        prior, self._full_hit_wait = self._full_hit_wait, None
+        if (
+            os.getenv("D35_FULL_HIT_PARTNER") != "1"
+            or os.getenv("D35_SCAN_LOADS") != "1"
+            or getattr(self, "prefix_replay_tokens", None) != 0
+        ):
+            return False
+        # Predict room for the holders. Actual allocation and any recovery
+        # are still vLLM's responsibility. Each running decode costs a slot.
+        running = len(self.running)
+        occupied = running + self.num_waiting_for_streaming_input
+        if occupied + len(self.kv_holding_waiting) > self.max_num_active_reqs:
+            return False
+        ready = None
+        pending = {}
+        full = 0
+        for req in self.kv_holding_waiting:
+            if (
+                req.status != RequestStatus.WAITING_FOR_REMOTE_KVS
+                or req.num_tokens != req.num_prompt_tokens
+            ):
+                return False
+            left = req.num_tokens - req.num_computed_tokens
+            if left == 0 and req.num_tokens > 1:
+                full += 1
+            elif not 1 < left < 4096:
+                return False
+            elif req.request_id in self.finished_recving_kv_req_ids:
+                if ready is not None:  # A second short is ready. Run now.
+                    return False
+                ready = (req.request_id, left)
+            else:
+                pending[req.request_id] = left
+        if ready is None or not pending:
+            return False
+
+        free = self.kv_cache_manager.block_pool.get_num_free_blocks() * self.block_size
+        if self.waiting:
+            # Preserve a possible ordinary-queue batch on this very pass.
+            head = self.waiting.peek_request()
+            if (
+                head.status != RequestStatus.WAITING
+                or head.num_preemptions
+                or ready[1] + head.num_prompt_tokens <= free
+            ):
+                return False
+        cap = min(
+            self.max_num_scheduled_tokens, self.scheduler_config.max_num_batched_tokens
+        )
+        room = min(4095, free, cap - running - full) - ready[1]
+        targets = {rid for rid, left in pending.items() if left <= room}
+        # The full hit may disappear during the first hold. Keep waiting
+        # only for the original opportunity, never for a replacement.
+        if prior is not None:
+            anchor, previous = prior
+            if ready != anchor:
+                return False
+            targets &= previous
+        if not targets:
+            return False
+        self._full_hit_wait = (ready, targets)
+        return True
+
     def _partner(self):
         """Wait for short work only when there is a signal it could join."""
+        if self._full_hit_wait is not None:
+            return self._full_hit_partner()
         ready = 0
         pending = False
         for req in self.kv_holding_waiting:
             if req.status != RequestStatus.WAITING_FOR_REMOTE_KVS:
                 return False
             left = req.num_tokens - req.num_computed_tokens
+            if left == 0:
+                return self._full_hit_partner()
             if not 1 < left < 4096:
                 return False
             if req.request_id in self.finished_recving_kv_req_ids:
@@ -179,6 +254,8 @@ class _Join:
         )
         if hold and window and os.getenv("D35_PARTNER") == "1":
             hold = self._partner()
+        elif self._full_hit_wait is not None:
+            self._full_hit_wait = None
         self._held_steps = self._held_steps + 1 if hold else 0
         self._previous_hold = hold
         if not hold:
@@ -190,6 +267,9 @@ class _Join:
         self._allow_loads = bool(window) and os.getenv("D35_SCAN_LOADS") == "1"
         try:
             return super().schedule(throttle_prefills=True)
+        except BaseException:
+            self._full_hit_wait = None
+            raise
         finally:
             self._allow_loads = False
             self.prefill_capacity_bound = old

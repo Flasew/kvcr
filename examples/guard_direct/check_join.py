@@ -167,6 +167,147 @@ class JoinTest(unittest.TestCase):
                 s.schedule()
         self.assertFalse(s._allow_loads)
 
+    def _full_case(self):
+        env = patch.dict(
+            "os.environ",
+            D35_JOIN_WINDOW="3",
+            D35_SCAN_LOADS="1",
+            D35_PARTNER="1",
+            D35_FULL_HIT_PARTNER="1",
+        )
+        env.start()
+        self.addCleanup(env.stop)
+        s = self.s
+        s.running *= 5
+        s.max_num_scheduled_tokens = s.scheduler_config.max_num_batched_tokens = 16384
+        s.num_waiting_for_streaming_input = s.prefix_replay_tokens = 0
+        s.max_num_active_reqs = 32
+        s.block_size = 64
+        s.kv_cache_manager = NS(block_pool=NS(get_num_free_blocks=lambda: 64))
+        for req in s.kv_holding_waiting:
+            req.num_prompt_tokens = req.num_tokens
+        full = NS(**{**vars(s.kv_holding_waiting[0]), "request_id": 2})
+        full.num_computed_tokens = full.num_tokens
+        s.kv_holding_waiting.append(full)
+        return s
+
+    def test_full_hit_native_service(self):
+        s = self._full_case()
+        ready, pending, full = s.kv_holding_waiting
+        s.finished_recving_kv_req_ids.add(full.request_id)
+
+        def schedule(throttle_prefills):
+            self.assertTrue(throttle_prefills)
+            self.assertFalse(s._handle_blocked_waiting_request(ready))
+            self.assertTrue(s._handle_blocked_waiting_request(full))
+            self.assertEqual(s.finished_recving_kv_req_ids, {0, 2})
+            self.assertEqual(full.num_computed_tokens, full.num_tokens)
+
+        with patch.object(Base, "schedule", side_effect=schedule):
+            s.schedule()
+        self.assertFalse(s._allow_loads)
+        # Native service removed the full hit. Release when a second
+        # short is ready, even though more short transfers are pending.
+        s.kv_holding_waiting.pop()
+        s.kv_holding_waiting.append(NS(**{**vars(pending), "request_id": 3}))
+        s.finished_recving_kv_req_ids.add(pending.request_id)
+        self.assertFalse(s.schedule()[0])
+        self.assertIsNone(s._full_hit_wait)
+
+    def test_full_hit_shared_budget(self):
+        s = self._full_case()
+        ready, pending, full = s.kv_holding_waiting
+        for limit in range(1, 5):
+            for used in range(limit + 1):
+                with patch.dict("os.environ", D35_JOIN_WINDOW=str(limit)):
+                    s.kv_holding_waiting = [ready, pending, full]
+                    s._held_steps = used
+                    for expected in range(used + 1, limit + 1):
+                        self.assertTrue(s.schedule()[0])
+                        self.assertEqual(s._held_steps, expected)
+                        s.kv_holding_waiting = [ready, pending]
+                    self.assertFalse(s.schedule()[0])
+                    self.assertIsNone(s._full_hit_wait)
+                    self.assertEqual(s._held_steps, 0)
+
+    def test_full_hit_no_new_targets(self):
+        s = self._full_case()
+        ready, pending, full = s.kv_holding_waiting
+        replacement = NS(**{**vars(pending), "request_id": 3})
+        self.assertTrue(s.schedule()[0])
+        s.kv_holding_waiting = [ready, replacement]
+        self.assertFalse(s.schedule()[0])
+        s.kv_holding_waiting = [ready, pending, full]
+        self.assertTrue(s.schedule()[0])
+        s.kv_holding_waiting = [replacement, pending]
+        s.finished_recving_kv_req_ids = {replacement.request_id}
+        self.assertFalse(s.schedule()[0])
+
+    def test_full_hit_end_on_lost_eligibility(self):
+        s = self._full_case()
+        self.assertTrue(s.schedule()[0])
+        s.running.pop()
+        self.assertFalse(s.schedule()[0])
+        self.assertIsNone(s._full_hit_wait)
+        self.assertEqual(s._held_steps, 0)
+
+    def test_full_hit_no_solo_or_ordinary_probe(self):
+        s = self._full_case()
+        ready, pending, full = s.kv_holding_waiting
+        head = NS(status="waiting", num_preemptions=0, num_prompt_tokens=1024)
+        s.waiting = NS(peek_request=lambda: head)
+        self.assertFalse(s.schedule()[0])  # Ordinary batch may already fit.
+        s.kv_holding_waiting = [ready, full]
+        self.assertFalse(s.schedule()[0])
+        s.kv_holding_waiting = [pending, full]
+        s.finished_recving_kv_req_ids = {full.request_id}
+        self.assertFalse(s.schedule()[0])
+        s.kv_holding_waiting = [ready, pending, full]
+        s.finished_recving_kv_req_ids.add(ready.request_id)
+        head.num_prompt_tokens = 8192
+        self.assertTrue(s.schedule()[0])
+
+    def test_full_hit_capacity_and_exclusions(self):
+        s = self._full_case()
+        ready, pending, full = s.kv_holding_waiting
+        for flag in ("D35_FULL_HIT_PARTNER", "D35_SCAN_LOADS"):
+            with patch.dict("os.environ", {flag: "0"}):
+                self.assertFalse(s.schedule()[0])
+        for obj, attr, value in (
+            (s, "prefix_replay_tokens", 64),
+            (s, "deferred_loads", {2: True}),
+            (s, "failed_recving_kv_req_ids", {1}),
+            (s, "_aborted_kv_loads", {0}),
+            (s, "max_num_active_reqs", 7),
+            (s, "max_num_scheduled_tokens", 869),
+            (s.scheduler_config, "max_num_batched_tokens", 869),
+            (s.kv_cache_manager.block_pool, "get_num_free_blocks", lambda: 13),
+            (s, "running", s.running[:4]),
+            (full, "num_preemptions", 1),
+            (full, "num_prompt_tokens", full.num_tokens - 1),
+            (full, "num_computed_tokens", full.num_tokens - 1),
+            (full, "num_computed_tokens", full.num_tokens + 1),
+            (pending, "num_computed_tokens", pending.num_tokens - 4096),
+            (pending, "status", "waiting"),
+        ):
+            with self.subTest(attr=attr), patch.object(obj, attr, value):
+                self.assertFalse(s.schedule()[0])
+                self.assertIsNone(s._full_hit_wait)
+        # The existing short width cutoff applies to the proposed pair.
+        pending.num_computed_tokens = pending.num_tokens - (4096 - 432)
+        self.assertFalse(s.schedule()[0])
+        pending.num_computed_tokens += 1
+        self.assertTrue(s.schedule()[0])
+
+    def test_full_hit_release_on_error(self):
+        s = self._full_case()
+        with patch.object(Base, "schedule", side_effect=RuntimeError):
+            with self.assertRaises(RuntimeError):
+                s.schedule()
+        self.assertIsNone(s._full_hit_wait)
+        self.assertFalse(s._allow_loads)
+        self.assertTrue(s.prefill_capacity_bound)
+
     def test_single_decoding_pass(self):
         self.assertEqual(self.s.schedule(), (True, False))
         self.assertTrue(self.s.prefill_capacity_bound)
