@@ -6,7 +6,7 @@
 
 The same build had led by 0.50 tokens/s in the original comparison. Across all 24 pairs it won 14 and averaged 0.23 tokens/s behind. That combined number is descriptive. We used the original results to choose a configuration and reserved the fresh pairs to test it.
 
-In a [follow-up test](diagnostic/README.md), routing one real restore through the existing TP4 exchange beat a single Mooncake control by 1.64% but increased median TPOT by 8.13 ms. That control was the slowest of five on the deployment. The [timing breakdown](diagnostic/exposure.svg) shows how a faster replay can expose more tokens to long prefill rounds.
+The [first real restore pilot](diagnostic/README.md) beat one Mooncake control by 1.64%. In [six fresh runs](diagnostic/replica/README.md) the two orders gave different results. The two comparisons against Mooncake were −3.09% and +0.65%. The change improved throughput in both comparisons with unchanged Guard, but it raised token-weighted TPOT by 5.92 ms on average. The [timing breakdown](diagnostic/exposure.svg) explains how more tokens can land in long prefill rounds.
 
 ![Guard minus Mooncake with matched 95% intervals for output throughput, median time per token and two measures of first-token latency](overview.svg)
 

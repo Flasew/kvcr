@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1190" height="343" viewBox="0 0 1190 343" role="img">
+<title>First restore versus both controls in two live blocks</title>
+<rect width="1190" height="343" fill="white" />
+<text x="24" y="30" fill="#4e6675" font-family="DejaVu Sans,sans-serif" font-size="14" font-weight="bold" text-anchor="start">GLM-5.3   /   AGGREGATED SERVING   •   2 × TP4 GB200</text>
+<text x="1166" y="30" fill="#4e6675" font-family="DejaVu Sans,sans-serif" font-size="14" font-weight="bold" text-anchor="end">COLD PREFILL   57,171 FRESH POSITIONS/S PER PAIR</text>
+<text x="24" y="73" fill="#102c40" font-family="DejaVu Sans,sans-serif" font-size="27" font-weight="bold" text-anchor="start">One-time restore minus control</text>
+<text x="1166" y="70" fill="#4e6675" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="normal" text-anchor="end">Higher output rate and lower latency favor the change.</text>
+<text x="24" y="119" fill="#102c40" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="start">Control</text>
+<text x="180" y="119" fill="#102c40" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="start">Run IDs</text>
+<line x1="24" y1="134" x2="1166" y2="134" stroke="#cad7de" stroke-width="1" />
+<line x1="24" y1="223" x2="1166" y2="223" stroke="#cad7de" stroke-width="1" />
+<text x="24" y="164" fill="#102c40" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="normal" text-anchor="start">Mooncake</text>
+<text x="180" y="164" fill="#102c40" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="normal" text-anchor="start">87r − 87z</text>
+<text x="402" y="119" fill="#102c40" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="middle">Output rate (%)</text>
+<line x1="368" y1="135" x2="368" y2="310" stroke="#4e6675" stroke-width="1" />
+<line x1="368" y1="158" x2="306.18" y2="158" stroke="#ac571f" stroke-width="10" />
+<text x="500" y="164" fill="#ac571f" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">−3.09</text>
+<text x="622" y="119" fill="#102c40" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="middle">Weighted TPOT (ms)</text>
+<line x1="588" y1="135" x2="588" y2="310" stroke="#4e6675" stroke-width="1" />
+<line x1="588" y1="158" x2="646.12" y2="158" stroke="#ac571f" stroke-width="10" />
+<text x="720" y="164" fill="#ac571f" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">+7.26</text>
+<text x="842" y="119" fill="#102c40" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="middle">Send TTFT p99 (s)</text>
+<line x1="808" y1="135" x2="808" y2="310" stroke="#4e6675" stroke-width="1" />
+<line x1="808" y1="158" x2="746.92" y2="158" stroke="#087b70" stroke-width="10" />
+<text x="940" y="164" fill="#087b70" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">−1.10</text>
+<text x="1062" y="119" fill="#102c40" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="middle">Ready TTFT p99 (s)</text>
+<line x1="1028" y1="135" x2="1028" y2="310" stroke="#4e6675" stroke-width="1" />
+<line x1="1028" y1="158" x2="1056.4" y2="158" stroke="#ac571f" stroke-width="10" />
+<text x="1160" y="164" fill="#ac571f" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">+0.51</text>
+<text x="24" y="206" fill="#102c40" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="normal" text-anchor="start">Mooncake</text>
+<text x="180" y="206" fill="#102c40" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="normal" text-anchor="start">88r − 88z</text>
+<line x1="368" y1="200" x2="381.0" y2="200" stroke="#087b70" stroke-width="10" />
+<text x="500" y="206" fill="#087b70" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">+0.65</text>
+<line x1="588" y1="200" x2="612.38" y2="200" stroke="#ac571f" stroke-width="10" />
+<text x="720" y="206" fill="#ac571f" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">+3.05</text>
+<line x1="808" y1="200" x2="826.29" y2="200" stroke="#ac571f" stroke-width="10" />
+<text x="940" y="206" fill="#ac571f" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">+0.33</text>
+<line x1="1028" y1="200" x2="1046.74" y2="200" stroke="#ac571f" stroke-width="10" />
+<text x="1160" y="206" fill="#ac571f" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">+0.34</text>
+<text x="24" y="252" fill="#102c40" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="normal" text-anchor="start">Usual Guard</text>
+<text x="180" y="252" fill="#102c40" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="normal" text-anchor="start">87r − 97r</text>
+<line x1="368" y1="246" x2="373.14" y2="246" stroke="#087b70" stroke-width="10" />
+<text x="500" y="252" fill="#087b70" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">+0.26</text>
+<line x1="588" y1="246" x2="648.56" y2="246" stroke="#ac571f" stroke-width="10" />
+<text x="720" y="252" fill="#ac571f" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">+7.57</text>
+<line x1="808" y1="246" x2="762.06" y2="246" stroke="#087b70" stroke-width="10" />
+<text x="940" y="252" fill="#087b70" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">−0.83</text>
+<line x1="1028" y1="246" x2="1086.69" y2="246" stroke="#ac571f" stroke-width="10" />
+<text x="1160" y="252" fill="#ac571f" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">+1.05</text>
+<text x="24" y="294" fill="#102c40" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="normal" text-anchor="start">Usual Guard</text>
+<text x="180" y="294" fill="#102c40" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="normal" text-anchor="start">88r − 98r</text>
+<line x1="368" y1="288" x2="381.1" y2="288" stroke="#087b70" stroke-width="10" />
+<text x="500" y="294" fill="#087b70" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">+0.66</text>
+<line x1="588" y1="288" x2="622.12" y2="288" stroke="#ac571f" stroke-width="10" />
+<text x="720" y="294" fill="#ac571f" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">+4.27</text>
+<line x1="808" y1="288" x2="816.48" y2="288" stroke="#ac571f" stroke-width="10" />
+<text x="940" y="294" fill="#ac571f" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">+0.15</text>
+<line x1="1028" y1="288" x2="1015.16" y2="288" stroke="#087b70" stroke-width="10" />
+<text x="1160" y="294" fill="#087b70" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">−0.23</text>
+<text x="24" y="332" fill="#4e6675" font-family="DejaVu Sans,sans-serif" font-size="15" font-weight="normal" text-anchor="start">Each vertical line marks zero. The two contrasts in a block share a single first-restore run.</text>
+</svg>
