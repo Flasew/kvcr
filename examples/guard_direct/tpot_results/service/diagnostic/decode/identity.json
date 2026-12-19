@@ -1,0 +1,24 @@
+{
+  "fork": {
+    "inputs": {
+      "examples/guard_direct/gd35/protocol.py": "566bc8770cc4d7f000d193cf4ac460d2d804f144c0ffc21d97059ddeb1843806",
+      "examples/guard_direct/gd35/tp.py": "72fafdfdfee41b5b3fc4c6191ab9b4d52d8dfc20ccf5edb10751a4ec1b0a487a"
+    },
+    "outputs": {
+      "examples/guard_direct/gd35/protocol.py": "726a398a97e17d55bc51d2306c73a6f69452dd019dcbc76b4f38efae83f867c9",
+      "examples/guard_direct/gd35/tp.py": "0ba9a3b43196ec3f45f013fa2094aab8df0895cb59e129315d6259b9d704fc06"
+    },
+    "patch": "55ca8e6a131b59eb22060fa9490a8dce3bd47539ec4090dfbc1acb08e2f06a2a"
+  },
+  "measured": {
+    "inputs": {
+      "examples/guard_direct/gd35/protocol.py": "a752b25de03ad6b2d760d4c48aab6a0ae4e6be21ece5864c6cdffebfc40a3626",
+      "examples/guard_direct/gd35/tp.py": "81c7d59a4c797b16de518929e4e20461b35f1e5373317eecf333151eb0deabb9"
+    },
+    "outputs": {
+      "examples/guard_direct/gd35/protocol.py": "9c20f327ffd4422985dd456471518531ba9917d09203d78bc35c4ba18e85fc4d",
+      "examples/guard_direct/gd35/tp.py": "70a80a9bdaf7c011d04bbc29389010f11d10bfae86c84b3147e8d0110fc7fca2"
+    },
+    "patch": "3519a83e38e291a521482c774ad0755e7d23527c7176d8a3b50af54165dbd6fb"
+  }
+}

@@ -110,6 +110,8 @@ The pilot’s 69 extra tokens in large-prefill rounds exceeded every paired diff
 
 [Token counts and elapsed times](rounds.csv) · [Reconstruct the breakdown](repeat.py)
 
+[Matching individual decode intervals](decode/README.md) on the same replica, batch width, similar context and nearby restores left **0.390 ms of extra time** in 506 comparisons with no pending KV work or recorded Guard transfer. This is the median across 24 replay pairs. Reusing a single encoded poll for all four ranks saved only 5.59 µs per cycle in a fixed CPU test. The patch remains experimental.
+
 ### Integrity checks
 
 All 13 clients completed the same trace with zero client errors. The [worker logs](activation.csv) show 4 preemptions. 85z recorded 3 on replica 1 at scheduler step 68. 86r recorded 1 on replica 1 at scheduler step 46. All preemptions count toward the measured time. Each Guard job passed the four-rank checks. We verified 40 geometry messages across the enabled replicas and zero in the controls. The offline owner reconstruction used 4 cached-page reoffers in 92r. Those extra offers were inferred after the run.

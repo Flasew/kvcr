@@ -1,0 +1,96 @@
+--- a/examples/guard_direct/gd35/protocol.py
++++ b/examples/guard_direct/gd35/protocol.py
+@@ -110,6 +110,25 @@
+         self._pending.add(request_id_number)
+         self._outbox.append((request_id_number, payload))
+         return request_id_number
++
++    @staticmethod
++    def queue_same_poll(clients):
++        """Enqueue the same immutable wire bytes on four idle DEALERs."""
++        number = clients[0]._next_id
++        for c in clients:
++            if c._closed:
++                raise RuntimeError("metadata client is closed")
++            if c._pending or c._outbox or c._next_id != number:
++                raise RuntimeError("Inconsistent idle TP metadata sequence")
++            if len(c._pending) >= c._max_pending:
++                raise BufferError("metadata request window is full")
++        payload = msgspec.msgpack.encode(Request(number, "poll"))
++        entry = (number, payload)
++        for c in clients:
++            c._next_id += 1
++            c._pending.add(number)
++            c._outbox.append(entry)
++        return number
+
+     def flush(self) -> None:
+         while self._outbox:
+--- a/examples/guard_direct/gd35/tp.py
++++ b/examples/guard_direct/gd35/tp.py
+@@ -15,6 +15,7 @@
+ class RankQuorum:
+     single = False
+     _bounded_drain = False
++    _shared_poll = False
+     _compact_ready = False
+
+     def __init__(self, config, *, max_pending):
+@@ -28,6 +29,15 @@
+             self.group_suffix = config.groups[0].group_id.to_bytes(4, "big")
+         self.max_pending = max_pending
+         self._bounded_drain = os.getenv("D35_BOUNDED_DRAIN") == "1"
++        self._shared_poll = os.getenv("D35_SHARED_POLL") == "1"
++        if self._shared_poll and not (
++            self.single
++            and self._bounded_drain
++            and config.extra_config.get("d35_family") == "glm53"
++            and config.parallel.world_size == config.parallel.tp_size == 4
++            and os.getenv("D35_ROLE") == "agg"
++        ):
++            raise ValueError("D35_SHARED_POLL requires bounded GLM-5.3 aggregate TP4")
+         self.clients = [
+             MetadataClient(config, max_pending=max_pending, rank=rank)
+             for rank in range(config.parallel.world_size)
+@@ -45,6 +55,20 @@
+             raise ValueError("missing or unexpected hint")
+         if len(self.pending) >= self.max_pending:
+             raise BufferError("TP metadata window is full")
++        if (
++            self._shared_poll
++            and kind == "poll"
++            and request_id == ""
++            and type(keys) is tuple
++            and not keys
++            and not self.pending
++            and self._fast_sent is None
++        ):
++            number = MetadataClient.queue_same_poll(self.clients)
++            # None identifies a standalone poll. Empty striped queries use
++            # an empty bytearray and must still pass ordinary validation.
++            self.pending[number] = {}, None
++            return number
+         if self._fast_sent is not None:
+             sent = monotonic()
+         order = b""
+@@ -223,6 +247,20 @@
+             replies, order = self.pending[number]
+             if len(replies) < len(self.clients):
+                 break
++            if order is None:
++                # Each client's drain already checked the ID and send state.
++                # Only four exactly empty typed replies can skip owner merging.
++                empty = Response(id=number)
++                if (
++                    replies[0] == empty
++                    and replies[1] == empty
++                    and replies[2] == empty
++                    and replies[3] == empty
++                ):
++                    ready.append(empty)
++                    del self.pending[number]
++                    continue
++                order = b""
+             ready.append(
+                 self._merge([replies[i] for i in range(len(self.clients))], order)
+             )
