@@ -5,6 +5,11 @@ SPDX-License-Identifier: Apache-2.0
 
 # Direct Guard for GLM-5.3 on vLLM 0.35.0
 
+The [matched TPOT study](tpot_results/TPOT.md) covers 96 new aggregate
+replays. It compares the input gate, finish-aware scheduling, Python
+progress notifications and an optional NIXL wait. It includes paired plots,
+anonymous run ledgers and the [reproduction script](tpot_results/check_tpot.py).
+
 This experimental connector moves KV pages between GPU memory and KVCR Guard
 through NIXL. It allocates zero bytes for a vLLM CPU primary. Each of four TP
 workers owns its own Guard and GPU registrations on one host.
