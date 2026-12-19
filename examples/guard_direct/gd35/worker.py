@@ -133,6 +133,8 @@ class _StoreDispatch:
 
 
 class DirectIOActor(threading.Thread):
+    _compact_hit = None
+
     def __init__(
         self,
         config,
@@ -184,6 +186,12 @@ class DirectIOActor(threading.Thread):
         self.jobs = OrderedDict()
         self.single = config.extra_config.get("direct_mla_single", False)
         self.owner = placement(config)
+        from .protocol import compact_ready
+
+        if compact_ready(config):
+            from kvcr.types import CacheTier, QueryStatus
+
+            self._compact_hit = (QueryStatus.HIT, CacheTier.LOCAL_G2)
         if getattr(layout, "owner", self.owner) is not self.owner:
             raise ValueError("Guard actor and packed layout owners differ")
         self.load_order = deque()
@@ -191,6 +199,7 @@ class DirectIOActor(threading.Thread):
         self.fanout = None
         self.readers = None
         self.operation_jobs = {}
+        self._notice = None
         self.inventory = []
         self.pending_stats = {}
         self._replies: deque[list[bytes]] = deque()
@@ -231,6 +240,45 @@ class DirectIOActor(threading.Thread):
 
         envelope = msgspec.convert(hint, type=KvHintsEnvelope)
         self.client.submit_hint(envelope, request_id)
+
+    def _enqueue_inventory(self, event):
+        # The caller API serializes this sink with metadata handling on the
+        # I/O actor. Mark before appending. Only this actor clears the notice.
+        if self._notice is not None:
+            self._notice.mark(True)
+        self.inventory.append(
+            dict(keys=list(event.keys), removed=event.removed, tier=event.tier.name)
+        )
+
+    def _notice_busy(self):
+        # Snapshots only veto a skip. Job completion and inventory still use
+        # their original queues and the scheduler checks its own live jobs.
+        core = self.client._core
+        progress = core._progress
+        pools = core._local_dram._pools
+        return bool(
+            self.inventory
+            or self.pending_stats
+            or self._replies
+            or self.jobs
+            or self.operation_jobs
+            or self._store_waits
+            or self.hazards.active
+            or not self.incoming.empty()
+            or core._outstanding_operations
+            or core._completion_queue
+            or core._inventory_events
+            or core._pending_progress_items
+            or core._background_items
+            or progress._in_flight_ops
+            or progress._active_transfers
+            or progress._completed_backlog
+            or progress._caller_backlog
+            or not progress._submissions.empty()
+            or not progress._completed.empty()
+            or pools.source_operations
+            or not pools._source_state.completions.empty()
+        )
 
     def _create_client(self):
         # Each TP rank owns a separate process. Set its device before KVCR
@@ -277,9 +325,7 @@ class DirectIOActor(threading.Thread):
         def inventory(event):
             if event.tier is not CacheTier.LOCAL_G2:
                 raise RuntimeError("Unexpected direct inventory tier")
-            self.inventory.append(
-                dict(keys=list(event.keys), removed=event.removed, tier=event.tier.name)
-            )
+            self._enqueue_inventory(event)
 
         from .place import endpoint
 
@@ -365,6 +411,12 @@ class DirectIOActor(threading.Thread):
             if wanted != actual:
                 raise RuntimeError("Direct Guard LRU activation mismatch")
             print(f"DIRECT_COMPACT_LRU {rank} {actual}", flush=True)
+        if self._notice is not None or self._compact_hit is not None:
+            print(
+                f"DIRECT_METADATA {rank} {int(self._notice is not None)} "
+                f"{int(self._compact_hit is not None)}",
+                flush=True,
+            )
         remote = core._remote_fw_dram
         if remote._framework_pinning or remote._options.opportunistic_query:
             raise RuntimeError("Direct requires Guard sources and confirmed queries")
@@ -470,13 +522,22 @@ class DirectIOActor(threading.Thread):
                     else:
                         raise ValueError("Unknown native metric type")
 
+        if self._notice is not None and self.pending_stats:
+            self._notice.mark(True)
+
     def _flush_replies(self, socket):
+        sent = False
         for _ in range(min(16, len(self._replies))):
             try:
                 socket.send_multipart(self._replies[0], flags=zmq.NOBLOCK)
             except zmq.Again:
                 break
             self._replies.popleft()
+            sent = True
+        if self._notice is not None and (sent or self._replies):
+            # Clear only after sending the sequenced payload. An outstanding
+            # reply or actor operation always vetoes suppression.
+            self._notice.mark(self._notice_busy())
 
     def _metadata(self, socket):
         self._flush_replies(socket)
@@ -493,15 +554,31 @@ class DirectIOActor(threading.Thread):
                 kind = message["kind"]
                 request = message.get("request_id")
                 if kind == "query":
-                    response["statuses"] = [
-                        [s.name, t.name if t is not None else None]
-                        for s, t in self.client.query_ready(
-                            message["keys"], request, timeout_ms=5000
-                        )
-                    ]
-                    response["observations"] = self.client.query_ready_observations(
-                        message["keys"], request
+                    keys = message["keys"]
+                    rows = self.client.query_ready(keys, request, timeout_ms=5000)
+                    compact = (
+                        self._compact_hit is not None
+                        and rows
+                        and len(rows) == len(keys)
+                        and rows.count(self._compact_hit) == len(keys)
                     )
+                    if not compact:
+                        response["statuses"] = [
+                            [s.name, t.name if t is not None else None] for s, t in rows
+                        ]
+                    observations = self.client.query_ready_observations(keys, request)
+                    if (
+                        compact
+                        and len(observations) == len(keys)
+                        and observations.count(None) == len(keys)
+                    ):
+                        # Compress only exact local positives. Keep the ordinary
+                        # query, expiry, inventory ordering and error path.
+                        response["local_hits"] = len(keys)
+                    else:
+                        if compact:
+                            response["statuses"] = [["HIT", "LOCAL_G2"] for _ in rows]
+                        response["observations"] = observations
                 elif kind == "hint":
                     self._submit_hint(message["hint"], request)
                 elif kind == "finish":
@@ -988,6 +1065,10 @@ class DirectIOActor(threading.Thread):
             socket.setsockopt(zmq.SNDHWM, 256)
             socket.setsockopt(zmq.RCVHWM, 256)
             socket.bind(self.endpoint)
+            if os.getenv("D35_QUIET_POLL") == "1":
+                from .protocol import notice_writer
+
+                self._notice = notice_writer(self.config)
             if self.client_factory is None:
                 self._proof()
             if self.idle_poll is not None:
@@ -1013,12 +1094,22 @@ class DirectIOActor(threading.Thread):
                 self._poll()
                 self._launch()
                 self._stats()
+                if (
+                    self._notice is not None
+                    and not self._notice.value
+                    and self._notice_busy()
+                ):
+                    self._notice.mark(True)
                 self._wait()
             self._stats(force=True)
         except BaseException:
             self.error = traceback.format_exc()
             self.ready.set()
         finally:
+            if self._notice is not None:
+                self._notice.mark(True)
+                self._notice.close()
+                self._notice = None
             if self.store_waiter is not None:
                 self.store_waiter.shutdown(wait=True, cancel_futures=True)
             if self.idle_poll is not None:

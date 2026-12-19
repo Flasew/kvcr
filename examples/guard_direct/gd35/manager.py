@@ -189,6 +189,19 @@ class DirectGuardManager(OffloadingManager):
         ):
             raise ValueError("D35_QUERY_AHEAD requires the pinned GLM TP4 probe")
 
+        self._quiet_ok = False
+        self._notices = None
+        if os.getenv("D35_QUIET_POLL") == "1":
+            if (
+                self._store_candidates is None
+                or not self._client._bounded_drain
+                or os.getenv("D35_IDLE_STORE") != "1"
+            ):
+                raise ValueError("Quiet polling requires the bounded idle GLM stack")
+            from .protocol import PollHints
+
+            self._notices = PollHints(config)
+
     def _state(self, request_id: str) -> _RequestState:
         if self._closed:
             raise RuntimeError("direct manager is closed")
@@ -882,6 +895,7 @@ class DirectGuardManager(OffloadingManager):
     def on_schedule_end(self, context):
         if self._closed:
             return
+        quiet, self._quiet_ok = self._quiet_ok, False
         self._drain_before_lookup = self._early.probe_all
         for state in self._requests.values():
             self._expire_observations(state)
@@ -931,7 +945,38 @@ class DirectGuardManager(OffloadingManager):
                     state.touched.clear()
                     self._forget_unused(state, keys)
             if self._poll_id is None:
-                self._poll_id = self._client.request("poll")
+                notices = self._notices
+                if (
+                    notices is not None
+                    and quiet
+                    and not self._post_store_poll
+                    and self._store_poll_id is None
+                    and not self._active_stores
+                    and not self._controls
+                    and not self._queries
+                    and not self._finishes
+                    and not self._events
+                    and not self._client.pending
+                    and not any(c._pending or c._outbox for c in self._client.clients)
+                    and not any(
+                        s.inflight
+                        or s.deferred_requery
+                        or s.queued
+                        or s.hint_pending
+                        or s.touched
+                        for s in self._requests.values()
+                    )
+                    and not context.new_req_ids
+                    and not context.preempted_req_ids
+                    and notices.clean(self._clock())
+                ):
+                    # No messages outstanding on any sequenced rank channel.
+                    notices.skipped += 1
+                else:
+                    self._poll_id = self._client.request("poll")
+                    if notices is not None:
+                        notices.sent += 1
+                        notices.deadline = self._clock() + 0.05
                 if self._post_store_poll:
                     self._controls.add(self._poll_id)
                     if self._skip_ready:
@@ -971,6 +1016,14 @@ class DirectGuardManager(OffloadingManager):
     def shutdown(self):
         if not self._closed:
             self._closed = True
+            if self._notices is not None:
+                print(
+                    "DIRECT_QUIET_POLL",
+                    self._notices.skipped,
+                    self._notices.sent,
+                    flush=True,
+                )
+                self._notices.close()
             self._client.close()
             if self._sender is not None:
                 self._sender.close()

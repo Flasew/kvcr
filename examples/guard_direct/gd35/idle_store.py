@@ -16,6 +16,7 @@ class IdleStoreHandler(OnComputeStoreHandler):
 
     skipped_steps = 0
     skipped_rows = 0
+    _quiet_manager = None
 
     def _empty_decode(self, output, states):
         if (
@@ -44,7 +45,25 @@ class IdleStoreHandler(OnComputeStoreHandler):
         return True
 
     def build_store_jobs(self, scheduler_output, req_states, sink):
-        if self._empty_decode(scheduler_output, req_states):
+        eligible = self._empty_decode(scheduler_output, req_states)
+        if self._quiet_manager is not None:
+            # The core's request flag alone misses offloading job IDs.
+            # Read the pinned sink before vLLM resets the per-step tables.
+            scheduler = getattr(sink, "_scheduler", None)
+            self._quiet_manager._quiet_ok = (
+                eligible
+                and not scheduler_output.has_pending_kv_transfers
+                and not scheduler_output.has_sync_kv_loads
+                and scheduler is not None
+                and scheduler.manager is self._quiet_manager
+                and not scheduler._job_statuses
+                and not scheduler._reset_fence
+                and not scheduler._current_batch_load_jobs
+                and not scheduler._current_batch_sync_loads
+                and not scheduler._current_batch_jobs_to_flush
+                and not sink.jobs
+            )
+        if eligible:
             self.skipped_steps += 1
             self.skipped_rows += len(scheduler_output.num_scheduled_tokens)
             return
@@ -82,5 +101,8 @@ def install(scheduler):
         or group.requires_cow_source
     ):
         return False
-    handlers[StoreTrigger.ON_COMPUTE] = IdleStoreHandler(cfg, scheduler._events_tracker)
+    replacement = IdleStoreHandler(cfg, scheduler._events_tracker)
+    if os.getenv("D35_QUIET_POLL") == "1":
+        replacement._quiet_manager = scheduler.manager
+    handlers[StoreTrigger.ON_COMPUTE] = replacement
     return True
