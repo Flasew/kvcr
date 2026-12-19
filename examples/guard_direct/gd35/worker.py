@@ -359,6 +359,12 @@ class DirectIOActor(threading.Thread):
             raise RuntimeError("Direct confirmed READY query APIs are not available")
         core = self.client._core
         rank = self.config.parallel.rank
+        if "KVCR_COMPACT_LRU" in os.environ:
+            wanted = os.environ["KVCR_COMPACT_LRU"]
+            actual = str(int(core._compact_lru))
+            if wanted != actual:
+                raise RuntimeError("Direct Guard LRU activation mismatch")
+            print(f"DIRECT_COMPACT_LRU {rank} {actual}", flush=True)
         remote = core._remote_fw_dram
         if remote._framework_pinning or remote._options.opportunistic_query:
             raise RuntimeError("Direct requires Guard sources and confirmed queries")

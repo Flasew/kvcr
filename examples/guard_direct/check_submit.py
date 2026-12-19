@@ -3,6 +3,7 @@
 """Exercise the actual CPU submission loop against a recording driver."""
 
 import ctypes
+import os
 import subprocess
 import sys
 import tempfile
@@ -111,9 +112,102 @@ class SubmitTests(unittest.TestCase):
             ),
         )
 
+    def test_native_event_flags(self):
+        # Compile through the real constructor. Substitute only the CUDA
+        # header, stub library and expected event flags.
+        run = subprocess.run
+        for option, expected in [("0", 6), ("1", 4)]:
+            with (
+                self.subTest(spin=option),
+                patch.dict(os.environ, D35_NATIVE_EVENT_SPIN=option),
+                tempfile.TemporaryDirectory() as folder,
+            ):
+                header = DRIVER.replace("flags != 6", f"flags != {expected}")
+                (Path(folder) / "cuda.h").write_text(header)
+
+                def compile_fake(command, **kwargs):
+                    i = command.index("-I/usr/local/cuda/include")
+                    command[i] = f"-I{folder}"
+                    self.assertEqual(command[-1], "-lcuda")
+                    return run(command[:-2], **kwargs)
+
+                with patch("subprocess.run", side_effect=compile_fake):
+                    reader = Submitter()
+                self.assertEqual(reader.native_event_spin, option == "1")
+                reader.submit(self.p, 8)
+
+    def test_reject_invalid_native_event_setting(self):
+        with patch.dict(os.environ, D35_NATIVE_EVENT_SPIN="maybe"):
+            with self.assertRaisesRegex(ValueError, "D35_NATIVE_EVENT_SPIN"):
+                Submitter()
+
+    def test_native_drain_order(self):
+        # The four 8-page batches end at 8, 16, 24 and 29 pages. Encode
+        # the sequence number of the fence actually waited on each time.
+        cases = [
+            (0, 124),  # refill on oldest, final wait on latest
+            (8, 1234),  # depth one
+            (16, 24),  # two then empty
+            (32, 124),  # no extra drain after a short last window
+        ]
+        self.enterContext(patch.dict(os.environ, D35_NATIVE_EVENT_SPIN="0"))
+        run = subprocess.run
+        for pages, waits in cases:
+            with (
+                self.subTest(drain=pages),
+                patch.dict(os.environ, D35_DMA_DRAIN_PAGES=str(pages)),
+                tempfile.TemporaryDirectory() as folder,
+            ):
+                header = DRIVER.replace(
+                    "    done = events[e];",
+                    "    static int log; log = log*10 + events[e];"
+                    f" if (events[e] == 4 && log != {waits}) return 60;"
+                    " done = events[e];",
+                )
+                (Path(folder) / "cuda.h").write_text(header)
+
+                def compile_fake(command, **kwargs):
+                    i = command.index("-I/usr/local/cuda/include")
+                    command[i] = f"-I{folder}"
+                    return run(command[:-2], **kwargs)
+
+                with patch("subprocess.run", side_effect=compile_fake):
+                    reader = Submitter()
+                self.assertEqual(reader.drain_pages, pages)
+                reader.submit(self.p, 8)
+
+    def test_invalid_drain_settings(self):
+        for drain, spin in [("-1", "0"), ("24", "0"), ("16", "1")]:
+            with (
+                self.subTest(drain=drain, spin=spin),
+                patch.dict(
+                    os.environ, D35_DMA_DRAIN_PAGES=drain, D35_NATIVE_EVENT_SPIN=spin
+                ),
+                self.assertRaises(ValueError),
+            ):
+                Submitter()
+
     def test_short_tail(self):
         self.reader.submit(self.p, 8)
         self.assertEqual(self.driver.result(), 42029)
+
+    def test_native_four_pages(self):
+        # Seven full batches and a one-page tail. The fake CUDA driver
+        # rejects any out-of-order descriptor or third pending batch.
+        self.reader.submit(self.p, 4)
+        self.assertEqual(self.driver.result(), 82029)
+
+    def test_four_pages_late_failure(self):
+        self.p.descriptors[1].buffer[26] = 9
+        with self.assertRaisesRegex(RuntimeError, "status 33"):
+            self.reader.submit(self.p, 4)
+        self.assertEqual(self.driver.result(), 52026)
+
+    def test_native_reject_nonwindow(self):
+        for n in (0, 1, 2, 3, 5, 7, 12, 64):
+            with self.subTest(n=n), self.assertRaises(ValueError):
+                self.reader.submit(self.p, n)
+        self.assertEqual(self.driver.result(), 0)
 
     def test_partial_submit_is_fatal(self):
         self.p.descriptors[1].buffer[19] = 9

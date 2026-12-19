@@ -130,6 +130,12 @@ class G3FIFOPolicy(FIFOPolicy):
         return super().decide_eviction(meta, source)
 
 
+def _lru_score(last_access: float | None, position: int) -> float:
+    timestamp = last_access if last_access is not None else -1.0
+    # Small tail-first bias at monotonic-clock scale. Epoch times amplify it.
+    return timestamp - max(position, 0) * ulp(timestamp)
+
+
 class LRUPolicy(FIFOPolicy):
     """Built-in least-recently-used eviction policy."""
 
@@ -138,10 +144,7 @@ class LRUPolicy(FIFOPolicy):
         meta: BlockMeta,
         source: CacheTier,
     ) -> float:
-        timestamp = meta.last_access if meta.last_access is not None else -1.0
-        # Small tail-first bias at monotonic-clock scale; epoch times amplify it.
-        # Very close access times can also reorder.
-        return timestamp - max(meta.position, 0) * ulp(timestamp)
+        return _lru_score(meta.last_access, meta.position)
 
 
 class G3LRUPolicy(LRUPolicy):

@@ -114,22 +114,34 @@ class SharedReaders:
         self.split = None
         self.gathered_pages = 0
         self.burst = int(os.getenv("D35_DMA_WINDOW_PAGES", "0"))
-        if self.burst not in (0, 8, 16, 32) or (
-            self.burst and (not self.blocking or os.getenv("D35_READER_TRITON") == "1")
+        native = os.getenv("D35_READER_NATIVE") == "1"
+        if self.burst not in (0, 4, 8, 16, 32) or (
+            self.burst and (not self.blocking or gather)
         ):
             raise ValueError(
-                "Windowed H2D requires blocking DMA in 8, 16 or 32 page batches"
+                "Windowed H2D requires blocking DMA in 4, 8, 16 or 32 page batches"
             )
+        # Bound this reader to eight pending pages without taking the
+        # Python GIL to refill the queue. CUDA still chooses stream order.
+        if self.burst == 4 and not native:
+            raise ValueError("Four-page DMA requires native submission")
+        self.drain = int(os.environ.get("D35_DMA_DRAIN_PAGES", "0"))
+        if self.drain and (not native or not self.burst or self.drain % self.burst):
+            raise ValueError("DMA drain must span a whole number of native bursts")
         self.submitter = None
-        if os.getenv("D35_READER_NATIVE") == "1":
+        if native:
             if not self.burst:
                 raise ValueError("Native submission requires a bounded DMA window")
             from .reader_submit import Submitter
 
             self.submitter = Submitter()
+            if self.drain and self.submitter.drain_pages != self.drain:
+                raise RuntimeError("Native DMA drain configuration changed")
         self.fences = None
         self.completion = None
         self.kernel = None
+        if self.submitter is None and os.getenv("D35_NATIVE_EVENT_SPIN", "0") != "0":
+            raise ValueError("Native event spin requires native DMA")
         try:
             self.peers = _connect(rank, self.connections)
             self._map(local)
@@ -368,7 +380,11 @@ class SharedReaders:
                     gather_percent=self.sm_percent,
                     gathered_pages=self.gathered_pages,
                     dma_window_pages=self.burst,
+                    dma_drain_pages=self.drain,
                     native_submission=self.submitter is not None,
+                    native_event_spin=(
+                        getattr(self.submitter, "native_event_spin", False) is True
+                    ),
                     jobs=self.jobs,
                     misses=self.misses,
                     pages=self.pages,

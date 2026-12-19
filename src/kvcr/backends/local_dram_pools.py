@@ -3,6 +3,7 @@
 """Local DRAM pool allocation, residency, claims, and eviction."""
 
 import logging
+import math
 import queue
 import threading
 from collections import Counter, deque
@@ -14,6 +15,7 @@ from typing import TYPE_CHECKING, Literal, cast
 import msgspec
 
 from ..config import LocalDramOptions
+from ..policy import _lru_score
 from ..runtime.policy_runtime import _EvictionQueue
 from ..runtime.progress import _OpId, _TransferRef
 from ..types import (
@@ -242,6 +244,9 @@ class _LocalDramPools:
             for (_, left_end), (right_start, _) in zip(ranges, ranges[1:])
         ):
             raise ValueError("local DRAM pools must not overlap")
+        self._single_partition = (
+            frozenset(self._regions) if self._kvcr._compact_lru else None
+        )
         self._evictable = _EvictionQueue()
         self._evictable_slots: Counter[str] = Counter()
         self._capacity_may_have_recovered = False
@@ -780,9 +785,14 @@ class _LocalDramPools:
     def _allocate_slots(
         self, layout: list[str], protected: frozenset[BlockKey], deadline: float
     ) -> tuple[list[tuple[str, int]] | None, list[BlockKey], bool]:
-        required = Counter(label.partition(":")[0] for label in layout)
         local = self._kvcr._local_dram
         waiters = local._capacity_waiters
+        if self._kvcr._compact_lru and len(layout) == 1 and not waiters:
+            label = layout[0]
+            available = self._free_slots[label.partition(":")[0]]
+            if available:
+                return [(label, available.popleft())], [], False
+        required = Counter(label.partition(":")[0] for label in layout)
         if (
             waiters
             and not local._resuming_capacity_waiters
@@ -954,11 +964,21 @@ class _LocalDramPools:
             and (key, residency.key_layout) in reserved
         ):
             return
-        score = self._kvcr._policy.eviction_score(
-            self._kvcr._block_meta(key, record, self._size_bytes(residency)),
-            CacheTier.LOCAL_G2,
-            previous_score=self._evictable.score(key, include_suspended=True),
-        )
+        score = None
+        if (
+            self._kvcr._compact_lru
+            and type(record.last_access) in (float, type(None))
+            and type(record.position) is int
+        ):
+            value = _lru_score(record.last_access, record.position)
+            if math.isfinite(value):
+                score = value
+        if score is None:
+            score = self._kvcr._policy.eviction_score(
+                self._kvcr._block_meta(key, record, self._size_bytes(residency)),
+                CacheTier.LOCAL_G2,
+                previous_score=self._evictable.score(key, include_suspended=True),
+            )
         # eviction_score may call back into KVCR and drop, replace or claim this
         # copy. Queue the score only if it still describes the key's copy.
         current = self._kvcr._block_record_map.get(key)
@@ -972,7 +992,9 @@ class _LocalDramPools:
             self._unscored.add(key)
             return
         self._unscored.discard(key)
-        pools = frozenset(pool for pool, _ in residency.pool_counts)
+        pools = self._single_partition or frozenset(
+            pool for pool, _ in residency.pool_counts
+        )
         if self._evictable.insert(key, score, pools):
             self._capacity_may_have_recovered = True
             evictable_slots = self._evictable_slots

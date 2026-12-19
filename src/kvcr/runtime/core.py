@@ -240,6 +240,15 @@ class _KVCRCore:
         local_dram_config = backend_configs.local_dram
         g3_config = backend_configs.g3
         policy = bindings.policy
+        # The built-in LRU has no custom admission, alignment or first-ingest
+        # hooks. Always run the normal path for a caller-supplied policy.
+        self._compact_lru = (
+            policy is None
+            and g3_config is None
+            and local_dram_config is not None
+            and len(self.pool_layouts) == 1
+            and os.getenv("KVCR_COMPACT_LRU") == "1"
+        )
         if policy is None:
             policy = G3LRUPolicy() if g3_config is not None else LRUPolicy()
         configured_tiers = set()
@@ -710,13 +719,16 @@ class _KVCRCore:
                     ):
                         tier = local_dram._pools if residency is not None else g3
                         tier._residency_observer(key, record)
+                if self._compact_lru:
+                    continue
                 size_bytes = (
                     local_dram._pools._size_bytes(record.local_dram)
                     if record.local_dram is not None
                     else g3._size_bytes(record.g3)
                 )
                 blocks.append(self._block_meta(key, record, size_bytes))
-            self._policy.on_align_sequence(blocks, use_current_time)
+            if not self._compact_lru:
+                self._policy.on_align_sequence(blocks, use_current_time)
             for key in records:
                 if local_dram is not None:
                     local_dram._pools._make_evictable(key)

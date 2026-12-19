@@ -3,6 +3,7 @@
 """TP4 Unix IPC and native fetch claims with file-backed pools and fake CUDA."""
 
 import ctypes
+import json
 import os
 import sys
 import tempfile
@@ -348,6 +349,106 @@ class Readers(unittest.TestCase):
     def test_peer_disconnect(self):
         self.readers[0].connections.close()
         self.assert_fatal()
+
+
+class NarrowNativeWindow(unittest.TestCase):
+    def test_four_page_exchange(self):
+        # Use the normal IPC fixture, including a held final reader, actual
+        # host-slot claims and a rank which contributes no source pages.
+        self.enterContext(
+            patch.dict(
+                os.environ,
+                D35_DMA_WINDOW_PAGES="4",
+                D35_READER_NATIVE="1",
+                D35_READER_BLOCKING="1",
+                D35_READER_TRITON="0",
+            )
+        )
+        self.enterContext(patch("gd35.reader_submit.Submitter", side_effect=Mock))
+        fixture = Readers("test_real_claims_and_rank_local_rows")
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+
+        def emulate(cuda):
+            def copy(pending, burst):
+                self.assertEqual(burst, 4)
+                cuda.launch(pending)
+                cuda.synchronize()
+
+            return copy
+
+        for reader in fixture.readers:
+            reader.submitter.submit.side_effect = emulate(reader.cuda)
+        fixture.check_claims()
+        for reader in fixture.readers:
+            reader.submitter.submit.assert_called_once()
+
+    def test_drain_receipts(self):
+        self.enterContext(
+            patch.dict(
+                os.environ,
+                D35_DMA_WINDOW_PAGES="16",
+                D35_DMA_DRAIN_PAGES="48",
+                D35_READER_NATIVE="1",
+                D35_READER_BLOCKING="1",
+                D35_READER_TRITON="0",
+            )
+        )
+        self.enterContext(
+            patch("gd35.reader_submit.Submitter", return_value=Mock(drain_pages=48))
+        )
+        fixture = Readers("test_real_claims_and_rank_local_rows")
+        self.addCleanup(fixture.doCleanups)
+        with patch("builtins.print") as output:
+            fixture.setUp()
+            fixture.doCleanups()
+        observed = [
+            json.loads(call.args[1])
+            for call in output.call_args_list
+            if call.args[0] == "DIRECT_SHARED_READERS"
+        ]
+        for stage in ("start", "stop"):
+            rs = [r for r in observed if r["stage"] == stage]
+            self.assertEqual(sorted(r["reader_rank"] for r in rs), list(RANKS))
+            self.assertTrue(all(r["dma_window_pages"] == 16 for r in rs))
+            self.assertTrue(all(r["dma_drain_pages"] == 48 for r in rs))
+            self.assertFalse(any(r["native_event_spin"] for r in rs))
+
+    def test_invalid_drain_alignment(self):
+        self.enterContext(
+            patch.dict(
+                os.environ,
+                D35_DMA_WINDOW_PAGES="32",
+                D35_DMA_DRAIN_PAGES="48",
+                D35_READER_NATIVE="1",
+                D35_READER_BLOCKING="1",
+                D35_READER_TRITON="0",
+            )
+        )
+        fixture = Readers("test_real_claims_and_rank_local_rows")
+        self.addCleanup(fixture.doCleanups)
+        with self.assertRaisesRegex(ValueError, "whole number"):
+            fixture.setUp()
+
+    def test_incompatible_modes(self):
+        with patch.dict(os.environ, D35_DMA_WINDOW_PAGES="4"):
+            for native, blocking in [("0", "1"), ("1", "0")]:
+                with (
+                    self.subTest(native=native, blocking=blocking),
+                    patch.dict(
+                        os.environ,
+                        D35_READER_NATIVE=native,
+                        D35_READER_BLOCKING=blocking,
+                        D35_READER_TRITON="0",
+                    ),
+                    patch.object(readers, "_connect") as connect,
+                ):
+                    fixture = Readers("test_real_claims_and_rank_local_rows")
+                    self.addCleanup(fixture.doCleanups)
+                    with self.assertRaisesRegex(ValueError, "Four-page|Windowed H2D"):
+                        fixture.setUp()
+                    fixture.doCleanups()
+                    connect.assert_not_called()
 
 
 if __name__ == "__main__":

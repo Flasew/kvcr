@@ -386,19 +386,20 @@ class _LocalDram:
             if residency is None:
                 declaration = op.key_layout or tuple(layout)
                 local_layout = declared_local if declared_local is not None else layout
-                size_bytes = sum(
-                    self._pools._regions[label.partition(":")[0]][2]
-                    for label in local_layout
-                )
-                decision = self._kvcr._policy.decide_ingest(
-                    self._kvcr._block_meta(key, record, size_bytes),
-                    CacheTier.FW_G2,
-                    required_local=op.claim_on_ready,
-                    framework_hints=op.hints,
-                )
-                if decision[0] is PlacementAction.DROP:
-                    op.results[key] = _DROPPED_RESULT
-                    continue
+                if not self._kvcr._compact_lru:
+                    size_bytes = sum(
+                        self._pools._regions[label.partition(":")[0]][2]
+                        for label in local_layout
+                    )
+                    decision = self._kvcr._policy.decide_ingest(
+                        self._kvcr._block_meta(key, record, size_bytes),
+                        CacheTier.FW_G2,
+                        required_local=op.claim_on_ready,
+                        framework_hints=op.hints,
+                    )
+                    if decision[0] is PlacementAction.DROP:
+                        op.results[key] = _DROPPED_RESULT
+                        continue
                 locations, evicted_keys, eviction_pending = self._pools._allocate_slots(
                     local_layout, op.keys, op.deadline
                 )
@@ -867,7 +868,7 @@ class _LocalDram:
                             refs = dst_descriptors[start:offset]
                         self._pools._publish_source(key, residency, refs)
                     record.last_access = now
-                    if not was_ready:
+                    if not was_ready and not self._kvcr._compact_lru:
                         self._kvcr._on_ingest(
                             self._kvcr._block_meta(
                                 key, record, self._pools._size_bytes(residency)

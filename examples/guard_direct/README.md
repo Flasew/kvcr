@@ -5,6 +5,9 @@ SPDX-License-Identifier: Apache-2.0
 
 # Direct Guard for GLM-5.3 on vLLM 0.35.0
 
+See [restore queue controls](RESTORE.md) for optional native DMA and
+local LRU settings and the four-host transfer tests.
+
 The [shared store event study](tpot_results/shared/README.md) compares
 Guard and native Mooncake on two host pairs, including the separate
 effects on TPOT and throughput.

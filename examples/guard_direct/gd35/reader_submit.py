@@ -3,6 +3,7 @@
 """CPU submission loop for pinned, claimed host slots on the CUDA 13 driver."""
 
 import ctypes
+import os
 import subprocess
 import tempfile
 from pathlib import Path
@@ -10,6 +11,16 @@ from pathlib import Path
 
 class Submitter:
     def __init__(self):
+        setting = os.environ.get("D35_NATIVE_EVENT_SPIN", "0")
+        if setting not in ("0", "1"):
+            raise ValueError("Expected D35_NATIVE_EVENT_SPIN=0 or 1")
+        self.native_event_spin = setting == "1"
+        drain = os.environ.get("D35_DMA_DRAIN_PAGES", "0")
+        if drain not in ("0", "4", "8", "16", "32", "48", "64"):
+            raise ValueError("Unsupported D35_DMA_DRAIN_PAGES")
+        self.drain_pages = int(drain)
+        if self.drain_pages and self.native_event_spin:
+            raise ValueError("Periodic DMA drains require blocking CUDA events")
         # Build once when the reader starts. No cross-process library cache,
         # imports on the copy path or fallback after an ambiguous CUDA error.
         with tempfile.TemporaryDirectory(prefix="gd35-copy-") as folder:
@@ -19,6 +30,8 @@ class Submitter:
                     "cc",
                     "-std=c11",
                     "-O3",
+                    *(["-DGD35_NATIVE_EVENT_SPIN"] if self.native_event_spin else []),
+                    f"-DGD35_DMA_DRAIN_PAGES={self.drain_pages}",
                     "-fPIC",
                     "-shared",
                     "-I/usr/local/cuda/include",
@@ -42,7 +55,7 @@ class Submitter:
         src, dst, sizes = pending.descriptors
         if (
             pending.direction != "deliver"
-            or burst not in (8, 16, 32)
+            or burst not in (4, 8, 16, 32)
             or not pending.stream.cuda_stream
             or not src.numel()
             or any(
