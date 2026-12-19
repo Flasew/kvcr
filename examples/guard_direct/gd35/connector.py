@@ -21,9 +21,12 @@ class KVCRDirectGuardConnector(OffloadingConnector):
     _idle_store = None
     _host_hits = False
     _input_gate = False
+    _shared_store_event = False
 
     def __init__(self, vllm_config, role, kv_cache_config):
         super().__init__(vllm_config, role, kv_cache_config)
+        if os.getenv("D35_SHARED_STORE_EVENT") == "1":
+            self._enable_shared_store_event()
         self._lazy_tables = os.getenv("D35_LAZY_TABLES") == "1"
         self._input_gate = os.getenv("D35_READER_INPUT_GATE") == "1"
         if self._lazy_tables and self.connector_scheduler is not None:
@@ -145,6 +148,19 @@ class KVCRDirectGuardConnector(OffloadingConnector):
         for request_id in connector_output.failed_recving or ():
             self.connector_scheduler.manager.mark_load_failure(request_id)
         super().update_connector_output(connector_output)
+
+    def _enable_shared_store_event(self):
+        self._require_single_agg("D35_SHARED_STORE_EVENT")
+        if (
+            os.getenv("D35_IDLE_POLL") != "1"
+            or os.getenv("D35_STORE_WAKE") != "1"
+            or os.getenv("D35_STORE_HANDOFF") == "1"
+        ):
+            raise ValueError(
+                "D35_SHARED_STORE_EVENT requires idle poll and store wake "
+                "with the native deferred store queue"
+            )
+        self._shared_store_event = True
 
     def _require_single_agg(self, option):
         extra = self._kv_transfer_config.kv_connector_extra_config
@@ -272,7 +288,28 @@ class KVCRDirectGuardConnector(OffloadingConnector):
             self.connector_worker.worker.wait(self._previous_exchange)
             self._previous_exchange = None
         # vLLM submits deferred stores and flushes conflicting writes first.
-        super().handle_preemptions(kv_connector_metadata)
+        if (
+            self._shared_store_event
+            and not kv_connector_metadata.jobs_to_flush
+            and len(self.connector_worker._unsubmitted_store_jobs) > 1
+        ):
+            bridge = self.connector_worker
+            try:
+                if not bridge._is_store_writer:
+                    raise RuntimeError("Deferred stores on a non-writer")
+                bridge.worker.submit_deferred_stores(
+                    bridge._unsubmitted_store_jobs,
+                    super().handle_preemptions,
+                    kv_connector_metadata,
+                )
+            except BaseException:
+                # vLLM clears its list only after the last submission. A
+                # prefix may already have been deposited when an RPC fails.
+                self._store_handoff_failed = True
+                bridge._unsubmitted_store_jobs.clear()
+                raise
+        else:
+            super().handle_preemptions(kv_connector_metadata)
         meta = kv_connector_metadata
         ids = getattr(meta, "_gd35_async", None)
         if ids is None:

@@ -95,6 +95,43 @@ class Keys:
         return external_hash(get_offload_block_hash(key))
 
 
+class _StoreDispatch:
+    """Fence exactly one synchronous vLLM dispatch of prior-step writes."""
+
+    def __init__(self, rows):
+        self.rows = rows
+        self.expected = tuple(rows)
+        self.first = self.expected[0][0]
+        self.size = len(self.expected)
+        self.published = 0
+        self.thread = threading.get_ident()
+        self.stream = self.handle = self.event = self.wait = None
+
+    def marker(self, job_id, spec, stream, device):
+        import torch
+
+        if self.published >= len(self.expected):
+            raise RuntimeError("Extra deferred store")
+        if (
+            len(self.rows) != self.size
+            or self.rows[self.published] is not self.expected[self.published]
+        ):
+            raise RuntimeError("Deferred store queue changed")
+        jid, _, dst = self.expected[self.published]
+        if job_id != jid or spec is not dst or stream.device.index != device:
+            raise RuntimeError("Deferred store identity or device changed")
+        if self.event is None:
+            # The pinned bridge only resolves CPU pointers between these
+            # submissions. All writes precede this first record.
+            self.stream = stream
+            self.handle = stream.cuda_stream
+            self.event = torch.cuda.Event(blocking=True)
+            self.event.record(stream)
+        elif stream.device != self.stream.device or stream.cuda_stream != self.handle:
+            raise RuntimeError("Deferred store stream changed")
+        return self.event
+
+
 class DirectIOActor(threading.Thread):
     def __init__(
         self,
@@ -516,8 +553,17 @@ class DirectIOActor(threading.Thread):
 
     def _store_ready(self, job):
         wait = self._store_waits.get(job.job_id)
+        dispatch = getattr(job, "_store_dispatch", None)
+        if dispatch is not None:
+            if job.ready_event is not dispatch.event:
+                raise RuntimeError("Deferred store fence changed")
+            # Only the I/O actor accesses dispatch.wait. Even a late arrival
+            # must observe a failed synchronize before any successful query.
+            if wait is None and dispatch.wait is not None:
+                wait = self._store_waits[job.job_id] = dispatch.wait
         if wait is not None:
             if not wait.done():
+                job._store_waited = True
                 return False
             # A completion callback is only a wakeup. Keep CUDA errors fatal
             # and require a positive query on the owning actor before deposit.
@@ -529,6 +575,9 @@ class DirectIOActor(threading.Thread):
         if job.ready_event.query():
             return True
         wait = self.store_waiter.submit(job.ready_event.synchronize)
+        if dispatch is not None:
+            dispatch.wait = wait
+            job._store_wait_launched = True
         self._store_waits[job.job_id] = wait
         job._store_waited = True
         wait.add_done_callback(lambda _: self.wakeup.set())
@@ -763,6 +812,13 @@ class DirectIOActor(threading.Thread):
                 timings.update(
                     store_wake=True, store_waited=getattr(job, "_store_waited", False)
                 )
+                dispatch = getattr(job, "_store_dispatch", None)
+                if dispatch is not None:
+                    timings.update(
+                        store_event_first=dispatch.first,
+                        store_event_jobs=dispatch.size,
+                        store_wait_launched=getattr(job, "_store_wait_launched", False),
+                    )
             if job.owner_slots is not None:
                 if job.hint is not None:
                     timings.update(peer_reader=True)
@@ -994,6 +1050,7 @@ class DirectIOActor(threading.Thread):
 
 class DirectGuardWorker(OffloadingWorker):
     _pack_once = False
+    _store_dispatch = None
     forward_gate: ForwardGate | None = None
     store_ready = None
     use_readers = False
@@ -1024,10 +1081,48 @@ class DirectGuardWorker(OffloadingWorker):
         if not self.actor.is_alive() and not self.actor.stop_requested.is_set():
             raise RuntimeError("Direct Guard I/O actor stopped unexpectedly")
 
+    def submit_deferred_stores(self, rows, submit, meta):
+        if (
+            self._store_dispatch is not None
+            or self.store_ready is not None
+            or self.reader_group is not None
+            or self.forward_gate is not None
+            or not self.actor.single
+            or self.actor.store_waiter is None
+            or meta.jobs_to_flush
+            or len(rows) < 2
+        ):
+            raise RuntimeError("Invalid deferred store dispatch")
+        # This model thread is the sole producer. Keep one slot spare and
+        # wake per job under queue pressure so put() cannot await our wake.
+        q = self.actor.incoming
+        if q.qsize() + len(rows) >= q.maxsize:
+            return submit(meta)
+        self._store_dispatch = dispatch = _StoreDispatch(rows)
+        try:
+            submit(meta)
+            if rows or dispatch.published != len(dispatch.expected):
+                raise RuntimeError("Incomplete deferred store dispatch")
+        finally:
+            self._store_dispatch = None
+            dispatch.rows = dispatch.expected = ()
+            dispatch.stream = None
+            # On partial failure the native queue still owns the valid prefix.
+            if dispatch.published:
+                self.actor.wakeup.set()
+
     def _submit(self, job_id, kind, spec, gpu_spec):
         import torch
 
         self._check()
+        dispatch = self._store_dispatch
+        if dispatch is not None and (
+            kind != "store"
+            or threading.get_ident() != dispatch.thread
+            or self.store_ready is not None
+            or self.actor.store_waiter is None
+        ):
+            raise RuntimeError("Interleaved deferred store dispatch")
         if job_id in self._active or job_id in self._finished:
             raise ValueError("Duplicate direct GPU job ID")
         if self._pack_once:
@@ -1080,8 +1175,11 @@ class DirectGuardWorker(OffloadingWorker):
             stream = torch.cuda.current_stream(self.layout.device_index)
             if handoff:
                 self.store_ready.wait(stream)
-            ready = torch.cuda.Event(blocking=True)
-            ready.record(stream)
+            if dispatch is None:
+                ready = torch.cuda.Event(blocking=True)
+                ready.record(stream)
+            else:
+                ready = dispatch.marker(job_id, spec, stream, self.layout.device_index)
         elif handoff:
             # Every store in the step holds the same recorded event. A later
             # step creates its own event, even while these jobs are pending.
@@ -1128,9 +1226,14 @@ class DirectGuardWorker(OffloadingWorker):
         if self.reader_group is not None and kind == "load":
             self.reader_group.append(job)
             return True
+        if dispatch is not None:
+            job._store_dispatch = dispatch
         self.actor.incoming.put(job, timeout=5)
         self._active.add(job_id)
-        self.actor.wakeup.set()
+        if dispatch is None:
+            self.actor.wakeup.set()
+        else:
+            dispatch.published += 1
         return True
 
     def submit_reader_group(self, ids):
