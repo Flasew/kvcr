@@ -4,6 +4,8 @@
 
 [Full serving comparison](../README.md) · [Pilot clients](clients.csv) · [Per-replica checks](activation.csv) · [Wall time](timing.csv)
 
+**The [queue and warmup experiments](queues/README.md) did not produce a consistent win.** The gap persisted with 32 CUDA connections on both stacks. Warming a full private exchange before serving won one of two pairs and increased weighted TPOT in both.
+
 **Most of the matched decode gap was [inside the CUDA graph](device/README.md).** With the usual Guard setup we measured a median 80 µs more in replay and 8 µs more outside it across 26 matched steps. These instrumented replays are separate from the throughput results.
 
 **The [six-run replication](replica/README.md) split the two comparisons with Mooncake.** The change gained 0.26% and 0.66% against unchanged Guard, with higher weighted TPOT in both runs. The earlier pilot follows.
