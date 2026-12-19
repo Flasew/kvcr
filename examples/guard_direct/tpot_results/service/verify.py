@@ -9,7 +9,7 @@ two-arm data. All reported differences are the left replay minus its reference.
 import argparse
 import csv
 import math
-from collections import defaultdict
+from collections import Counter, defaultdict
 from itertools import accumulate, combinations
 from pathlib import Path
 from statistics import mean, median
@@ -100,7 +100,28 @@ INTERVALS = (
     ).split()
     + [f"{p}_{s}" for p in ("ranks", "next") for s in STATES]
 )
+# Only the metadata study can require an immediate restart with mixed visibility.
+# Both event tables use local step numbers, never request or worker job IDs.
+RESTART_FIELDS = (
+    WORKER
+    + "store_step preempt_step restart_step stored_pages gpu_pages recomputed_suppressed".split()
+)
+EVENTS = {
+    "immediate-restarts": RESTART_FIELDS
+    + ["recomputed_pages", "recomputed_submitted", "reconstructed_reoffers"]
+    + [f"{k}_r{i}" for k in ("stored", "gpu", "late") for i in range(4)]
+    + [f"delta_r{i}_ms" for i in range(4)],
+    "restored-restarts": RESTART_FIELDS
+    + [
+        "restore_step",
+        "restored_pages",
+        "owner",
+        "elapsed_ms",
+        "cleanup_before_restore_ms",
+    ],
+}
 SCHEMA = {
+    **EVENTS,
     "endpoints": ENDPOINTS,
     "workers": WORKER + OWNER + READERS,
     "cpu": CPU,
@@ -118,6 +139,7 @@ FLOAT = (
         if k.endswith(("_ms", "_pct", "_s")) and k != "cold_pair_tok_s"
     }
     | {"mean_width"}
+    | {k for fields in EVENTS.values() for k in fields if k.endswith("_ms")}
     | set(CPU[len(WORKER) :]) - {"pre_samples", "active_samples"}
 )
 
@@ -247,9 +269,81 @@ def check_owner(u, fresh_tokens):
     assert 64 * distinct <= fresh_tokens <= 64 * (distinct + u["recomputed_pages"])
 
 
+def check_immediate(row):
+    """Predict repeated owner submissions from the first store alone."""
+    assert 0 < row["store_step"] < row["preempt_step"] == row["restart_step"] - 1
+    assert 0 < row["gpu_pages"] < row["stored_pages"]
+    stored = gpu = suppressed = submitted = reoffers = 0
+    repeats = []
+    for i in range(4):
+        n, cut = row[f"stored_r{i}"], row[f"gpu_r{i}"]
+        late = row[f"late_r{i}"]
+        assert n > 0 and 0 <= cut <= n
+        assert late == int(row[f"delta_r{i}_ms"] > 0)
+        stored += n
+        gpu += cut
+        submitted += (n - cut) * late
+        suppressed += (n - cut) * (1 - late)
+        reoffers += cut * late
+        repeats.append(n * late)
+    assert stored == row["stored_pages"] and gpu == row["gpu_pages"]
+    assert stored - gpu == row["recomputed_pages"] == submitted + suppressed
+    assert suppressed == row["recomputed_suppressed"] > 0
+    assert submitted == row["recomputed_submitted"]
+    assert reoffers == row["reconstructed_reoffers"] and sum(repeats) > 0
+    return repeats
+
+
+def check_restarts(ep, workers, tables):
+    """One preemption may suppress multiple pages. Reconcile every suppressed page."""
+    seen = set()
+    events = Counter()
+    hidden = Counter()
+    for name in EVENTS:
+        for row in tables[name]:
+            c, w = row["case"], row["worker"]
+            u = workers[c, w]
+            key = c, w, row["preempt_step"]
+            assert key not in seen
+            seen.add(key)
+            events[c] += 1
+            hidden[c, w] += row["recomputed_suppressed"]
+            if name == "immediate-restarts":
+                repeated = check_immediate(row)
+                # The narrow immediate rule covers one recomputed suffix.
+                assert row["recomputed_pages"] == u["recomputed_pages"]
+                assert row["recomputed_submitted"] == u["recomputed_submitted"]
+                assert row["reconstructed_reoffers"] <= u["reconstructed_reoffers"]
+                assert row["stored_pages"] <= u["distinct_fresh_pages"]
+                assert ep[c][f"fresh{w}"] == 64 * u["distinct_fresh_pages"]
+                for rank, extra in enumerate(repeated):
+                    distinct = u[f"distinct_pages_r{rank}"]
+                    assert row[f"stored_r{rank}"] <= distinct
+                    assert distinct + extra <= u[f"stored_pages_r{rank}"]
+            else:
+                assert (
+                    0
+                    < row["store_step"]
+                    < row["preempt_step"]
+                    < row["restore_step"]
+                    < row["restart_step"] - 1
+                )
+                assert row["stored_pages"] == row["recomputed_suppressed"] == 1
+                assert 0 < row["cleanup_before_restore_ms"] < row["elapsed_ms"]
+                assert 0 < row["restored_pages"] <= u["load_pages"]
+                assert (
+                    0 <= row["owner"] < 4 and u[f"distinct_pages_r{row['owner']}"] > 0
+                )
+    for (c, w), u in workers.items():
+        assert events[c] <= ep[c]["preemptions"]
+        assert hidden[c, w] == u["recomputed_suppressed"]
+
+
 def check_workers(study, ep, tables):
     workers = indexed(tables["workers"], "case", "worker")
     assert set(workers) == {(c, w) for c in ep if not c.endswith("z") for w in range(2)}
+    if study == "metadata":
+        check_restarts(ep, workers, tables)
     sizes = defaultdict(list)
     gated = defaultdict(int)
     for (c, w, n), r in indexed(tables["sizes"], "case", "worker", "pages").items():
@@ -292,12 +386,12 @@ def check_workers(study, ep, tables):
         assert u["max_assigned"] <= u["capacity_per_rank"] == 2488
         check_owner(u, ep[c][f"fresh{w}"])
         if w == 1:
-            # The audited restart case suppresses only one terminal page
-            # per preemption. No other suppression of a fresh repeat qualifies.
-            assert (
-                sum(workers[c, i]["recomputed_suppressed"] for i in range(2))
-                <= ep[c]["preemptions"]
-            )
+            if study != "metadata":
+                # Prior studies only allowed the one-terminal-page case.
+                assert (
+                    sum(workers[c, i]["recomputed_suppressed"] for i in range(2))
+                    <= ep[c]["preemptions"]
+                )
             assert (
                 64 * (workers[c, 0]["load_pages"] + u["load_pages"])
                 == ep[c]["external_tokens"] + ep[c]["resumed_tokens"]
@@ -535,21 +629,27 @@ def derive(study, tables, preview=False):
     return dict(contrasts=contrasts, summary=summary, **result)
 
 
-def read(path, fields):
+def read(path, fields, allow_empty=False):
     with path.open(newline="", encoding="utf-8") as f:
         rows = csv.DictReader(f)
         assert rows.fieldnames == list(fields), path.name
         data = list(rows)
-    assert data and all(None not in r and None not in r.values() for r in data)
+    assert (allow_empty or data) and all(
+        None not in r and None not in r.values() for r in data
+    )
     return data
 
 
 def verify(folder, study, preview=False):
     tables = {
-        name: [project(r, fields) for r in read(folder / (name + ".csv"), fields)]
+        name: [
+            project(r, fields)
+            for r in read(folder / (name + ".csv"), fields, name in EVENTS)
+        ]
         for name, fields in SCHEMA.items()
         if {"intervals": "phase", "metadata-counts": "metadata"}.get(name, study)
         == study
+        and (name not in EVENTS or study == "metadata")
     }
     for name, wanted in derive(study, tables, preview).items():
         saved = read(folder / (name + ".csv"), wanted[0])

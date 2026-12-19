@@ -1,0 +1,2 @@
+case,worker,cold_pair_tok_s,store_step,preempt_step,restart_step,stored_pages,gpu_pages,recomputed_suppressed,recomputed_pages,recomputed_submitted,reconstructed_reoffers,stored_r0,stored_r1,stored_r2,stored_r3,gpu_r0,gpu_r1,gpu_r2,gpu_r3,late_r0,late_r1,late_r2,late_r3,delta_r0_ms,delta_r1_ms,delta_r2_ms,delta_r3_ms
+17r,0,57171,35,37,38,13,3,4,10,6,2,3,4,1,5,1,1,0,1,1,0,0,1,0.533057,-0.069632,-0.741826,0.615361

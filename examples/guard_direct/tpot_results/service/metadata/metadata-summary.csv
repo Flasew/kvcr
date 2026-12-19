@@ -1,0 +1,4 @@
+group,cold_pair_tok_s,worker_replays,active_ranks,idle_steps,skipped_polls,sent_polls,compact_queries,compact_rank_replies,compact_keys,poll_skip_pct,workers_skipping,workers_packing
+1,57171,12,48,1113,238,2026,806,3248,205204,10.512367491166078,12,12
+2,57171,12,48,1200,327,1982,833,3344,210189,14.161974880900823,12,12
+all,57171,24,96,2313,565,4008,1639,6592,415393,12.355127924775859,24,24

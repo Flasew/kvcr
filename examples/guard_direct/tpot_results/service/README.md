@@ -1,75 +1,127 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-# GLM-5.3 aggregate serving with a bounded restore queue
+# Can Direct Guard beat Mooncake on aggregated GLM-5.3?
 
-**Direct Guard with shared store events averaged 215.64 output tokens/s against Mooncake’s 215.14.** Guard won 7 of 12 paired replays. Its mean lead was positive on both deployments and in both execution orders. The 95% interval for Guard minus Mooncake ran from −0.58 to +1.59 tokens/s. The data leave a small loss plausible. Median request time per output token (TPOT) was **2.97 ms higher** on Guard.
+**The initial lead disappeared on fresh replays.** Direct Guard with a 32-page restore window and shared store events averaged **215.05 output tokens/s** against **216.02 for Mooncake** in the reversed-order comparison. Guard won 7 of 12 pairs. Four losses exceeded 4 tokens/s. The mean difference was −0.97 tokens/s (−0.45%), with a paired 95% interval of −2.79 to +0.80. The data support neither a reliable throughput win nor a claim of equivalence.
 
-![Mean Guard minus matched Mooncake differences and paired bootstrap intervals](overview.svg)
+The same build had led by 0.50 tokens/s in the original comparison. Across all 24 pairs it won 14 and averaged 0.23 tokens/s behind. That combined number is descriptive. We used the original results to choose a configuration and reserved the fresh pairs to test it.
 
-Each measurement served the same 217 dependent requests at concurrency 32 on two TP4 GB200 replicas. The two independent deployments ran concurrently, each testing one condition at a time. The controls used native Mooncake Store with the existing event naming adapter. Both engines used vLLM 0.35.0, GLM-5.3 NVFP4, the same live router and the same finish-aware bounded-wait scheduler. Each rank had 10 GiB of GPU KV and 8 GiB of host KV. Guard kept its existing copy-only peer hints and single-owner MLA storage. The live router could make different decisions as the two systems progressed.
+![Guard minus Mooncake with matched 95% intervals for output throughput, median time per token and two measures of first-token latency](overview.svg)
 
-## Why change the restore queue?
+## What stayed fixed
 
-With a rolling pair of 16-page submissions, the reader can queue more work before the previous copies drain. Small model inputs on another stream can wait through several refills. In a [four-host transfer experiment](../../RESTORE.md), draining the queue after every 32 pages reduced the average host p95 of the slowest rank’s 64 KiB input from 8.09 to 1.45 ms. The 256-page restore alone cost 0.40 ms more on average.
+Each live replay served the same 217 dependent requests at concurrency 32 on **two TP4 GB200 replicas**. Each rank had 10 GiB of GPU KV and 8 GiB of host KV. Both stacks used GLM-5.3 NVFP4, vLLM 0.35.0, the same live router and the same finish-aware bounded-wait scheduler. Guard used single-owner MLA storage, shared readers and the existing copy-only peer hints. The control used native Mooncake Store with the existing event naming adapter.
 
-We tested two Guard configurations against fresh controls. **R** combined a single outstanding 32-page submission with compact accounting for the default local LRU. **R′** added one shared CUDA readiness event per eligible dispatch and rank. Individual jobs retained their own claims, hazards and completion records. R′ saved [6,528 of 11,296 events](joint_queue/store-summary.csv). The two series ran at different times. The change in their margins cannot isolate the effect of sharing events.
+The two deployments ran independently. Each compared one stack at a time on the same hosts. Every replay started fresh engines with empty caches. Timing ran from the start of the client through its last response, excluding model loading. The router was free to react to each run’s timing. A pair can therefore differ in assignment, cache location and batching.
 
-## Live client results
+## What we changed
 
-Each row averages per-replay statistics. Each measured replay starts with empty caches. Timing covers the client through its last response and excludes model loading. Cold prefill is the measured pair rate in fresh prompt positions/s. Output rate divides 3,161 generated tokens by client seconds. Weighted TPOT divides total time after first tokens by the remaining 2,944 output tokens.
+- **R** limits each reader to one outstanding 32-page submission and uses compact local LRU accounting. Draining after 32 pages gives small model inputs a chance to run between large restores. In a [four-host transfer test](../../RESTORE.md), this reduced the average host p95 of the slowest rank’s 64 KiB input from 8.09 to 1.45 ms. The 256-page restore alone took 0.40 ms longer.
+- **R′** lets eligible deferred stores in one dispatch share a CUDA readiness event on each rank. Each job keeps its claims, hazards and completion record. Guard saved [6,528 of 11,296 events](joint_queue/store-summary.csv) originally and [6,512 of 11,280](retest/store-summary.csv) in the repeat.
+- **R′ + metadata** skips a poll when the worker has no work requiring attention and compresses a fully local reply into a hit count. It [skipped 565 of 4,573 polls](metadata/metadata-summary.csv) and compressed 6,592 rank replies covering 415,393 keys. Median time per output token rose by 3.33 ms relative to its own Mooncake control. I would leave these [optional settings](../../METADATA.md) off for this workload.
 
-| Configuration | Pairs | Cold prefill/s | Output/s | Median TPOT ms | Weighted ms | TPOT p95 ms | TPOT p99 ms | Send p99 s | Ready p99 s | GPU busy |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| R | 16 | 57,171 | 215.11 | 34.98 | 81.14 | 390.61 | 462.31 | 4.493 | 8.212 | 96.48% |
-| Mooncake for R | 16 | 57,171 | 215.35 | 33.97 | 80.04 | 391.55 | 441.90 | 4.683 | 8.147 | 96.66% |
-| R′ | 12 | 57,171 | 215.64 | 37.63 | 81.51 | 397.96 | 462.12 | 4.579 | 8.202 | 96.74% |
-| Mooncake for R′ | 12 | 57,171 | 215.14 | 34.65 | 80.88 | 401.47 | 483.24 | 4.727 | 8.118 | 96.41% |
+The [selection rule](METHODS.md#choice-of-replication) favored R′ after the early metadata improvement failed to appear on both deployments. We finished all 12 metadata pairs. Each deployment then ran six new R′ pairs, reversing the execution order within each original block. The repeated comparison used no metadata changes.
 
-**Time to first token (TTFT)** has two clocks. Send TTFT starts at HTTP dispatch. Ready TTFT starts when the request’s dependencies clear and includes waiting for a client slot. With 217 requests, each p99 is the third-slowest observation on its clock. Different requests can determine the two tails. R′ reduced mean send p99 by 147 ms [−610, +314] and increased ready p99 by 84 ms [−53, +224]. Neither change has a clear direction across repetitions.
+## Live serving results
 
-| Guard minus control | Cold prefill/s | Output/s [95%] | Wins | First deployment | Second deployment | Guard first | Control first | Leave one pair out |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| [R](refill/uncertainty.csv) | 57,171 | −0.23 [−1.67, +1.29] | 7/16 | +1.49 | −1.96 | −0.71 | +0.24 | −0.71 to +0.11 |
-| [R′](joint_queue/uncertainty.csv) | 57,171 | +0.50 [−0.58, +1.59] | 7/12 | +0.08 | +0.93 | +0.51 | +0.50 | +0.12 to +0.86 |
+Each row averages per-replay metrics. Compare each Guard row with the Mooncake row immediately below. Output rate divides 3,161 generated tokens by client seconds. Median, p95 and p99 TPOT summarize individual requests. Weighted TPOT divides total post-first-token time by the remaining 2,944 tokens. Cold prefill is the measured rate of fresh prompt positions per second across both replicas.
 
-All columns after wins measure output tokens/s differences. The bootstrap enumerates complete matched blocks with replacement separately within each deployment. The two-sided paired sign-flip probabilities were 0.797 and 0.420. The unit of comparison is a cold pair, even when the trace repeats thousands of tokens. The intervals describe these deployments. Tuning across several studies on this trace creates selection bias.
+| Serving stack | Cold prefill/s | Output/s | Median TPOT ms | Weighted ms | p95 ms | p99 ms | Send p99 s | Ready p99 s | GPU busy |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| R | 57,171 | 215.11 | 34.98 | 81.14 | 390.61 | 462.31 | 4.493 | 8.212 | 96.48% |
+| Mooncake | 57,171 | 215.35 | 33.97 | 80.04 | 391.55 | 441.90 | 4.683 | 8.147 | 96.66% |
+| R′ original | 57,171 | 215.64 | 37.63 | 81.51 | 397.96 | 462.12 | 4.579 | 8.202 | 96.74% |
+| Mooncake | 57,171 | 215.14 | 34.65 | 80.88 | 401.47 | 483.24 | 4.727 | 8.118 | 96.41% |
+| R′ + metadata | 57,171 | 214.07 | 37.10 | 82.05 | 409.06 | 470.89 | 4.579 | 8.343 | 96.84% |
+| Mooncake | 57,171 | 214.75 | 33.78 | 80.74 | 396.29 | 462.75 | 4.644 | 8.276 | 96.36% |
+| R′ reversed | 57,171 | 215.05 | 35.02 | 81.81 | 402.80 | 478.40 | 4.608 | 8.214 | 96.88% |
+| Mooncake | 57,171 | 216.02 | 34.54 | 80.33 | 398.68 | 467.13 | 4.510 | 8.143 | 96.48% |
 
-![Shared-event and 32-page Guard against Mooncake by deployment block](joint_queue/results.svg)
+**Time to first token (TTFT)** starts at HTTP dispatch for the send metric. Ready TTFT starts when dependencies clear, so it includes waiting for a client slot. With 217 requests the p99 is the third-slowest request on each clock. Different requests can set the two tails. Subtracting those percentiles cannot recover a request’s queue time.
 
-[Per-block plot for R](refill/results.svg) · [Earlier store-event study](../shared/README.md) · [Methods and field definitions](METHODS.md)
+In the repeat, Guard’s send p99 was 98 ms higher [−203, +378] and ready p99 was 71 ms higher [−72, +209]. Median TPOT was 0.48 ms higher [−2.34, +3.53]. Weighted TPOT was 1.49 ms higher [−1.02, +4.14]. The intervals span zero for all four metrics.
 
-## What determined the last response?
+![Reversed-order comparison with one point per stack in each matched block](retest/results.svg)
 
-We measured successive step retirements on each replica. A one-position round schedules one position per sequence and can include a prompt’s final token. Mixed rounds include multi-position work. Edges cover client time outside those intervals. Half the gap between the replicas’ final response times converts the two-replica mean to the last completion. The four components sum to the change in client wall time, within rounding.
+[Original R′ pairs](joint_queue/results.svg) · [R pairs](refill/results.svg) · [Metadata pairs](metadata/results.svg) · [Earlier store event study](../shared/README.md)
 
-| Guard minus control | Cold prefill/s | One-position ms | Mixed ms | Edges ms | Half finish gap ms | Client ms |
-|---|---:|---:|---:|---:|---:|---:|
-| [R](refill/timing.csv) | 57,171 | +38.1 | −63.0 | +23.9 | +16.8 | +15.7 |
-| [R′](joint_queue/timing.csv) | 57,171 | +24.9 | −90.4 | +28.8 | +1.0 | −35.7 |
+### Throughput sensitivity
 
-R′ gained time in mixed rounds, even as the median request waited longer between tokens. Fewer one-position rounds saved 29.6 ms, but their longer duration added 54.5 ms. The split uses the count difference times the average duration and the duration difference times the average count. The mixed-round contribution to the median TPOT difference was +2.60 ms. Batching can reduce the time to drain the workload while leaving individual requests waiting for a longer prefill.
+The following differences are Guard minus Mooncake in output tokens/s. Positive values favor Guard. Each block has equal weight. The intervals resample complete blocks within each deployment. The final columns give the range of estimates from leaving one pair out and a two-sided sign-flip probability.
 
-**Copy interference fell.** In the [instrumented study](phase/interval-summary.csv), two-job restores averaged 441–442 pages. When any rank remained in the native copy call at retirement, the following one-position round took 14.28 ms on average over 17 observations. It took 11.65 ms over the other 23. The native call includes host waits and time to reacquire the Python interpreter. Timing instrumentation changed throughput by −1.14 tokens/s against its own Guard control over four blocks. We kept those runs out of the serving comparisons.
+| Study | Cold prefill/s | Output/s [95%] | Wins | Deployment 1 | Deployment 2 | Guard first | Mooncake first | Omit one pair | Flip p |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [R](refill/uncertainty.csv) | 57,171 | −0.23 [−1.67, +1.29] | 7/16 | +1.49 | −1.96 | −0.71 | +0.24 | −0.71 to +0.11 | 0.797 |
+| [R′ original](joint_queue/uncertainty.csv) | 57,171 | +0.50 [−0.58, +1.59] | 7/12 | +0.08 | +0.93 | +0.51 | +0.50 | +0.12 to +0.86 | 0.420 |
+| [R′ + metadata](metadata/uncertainty.csv) | 57,171 | −0.67 [−3.44, +2.01] | 6/12 | +0.16 | −1.51 | −0.67 | −0.68 | −1.36 to +0.09 | 0.653 |
+| [R′ reversed](retest/uncertainty.csv) | 57,171 | −0.97 [−2.79, +0.80] | 7/12 | −2.42 | +0.49 | −1.14 | −0.79 | −1.40 to −0.43 | 0.374 |
 
-In uninstrumented replays, we used the wider host interval from submission until cleanup. For two-job restores overlapping the next one-position round, its mean was 14.75 ms in the earlier per-job study, [12.08 ms on R](refill/two_jobs.csv) and [12.27 ms on R′](joint_queue/two_jobs.csv). When both jobs finished before the next interval the means were 11.59, 11.54 and 11.83 ms. Job size and batch composition vary. These are associations across studies.
+The repeat split sharply by deployment. Guard won 2 of 6 on the first and 5 of 6 on the second. Both deployment means were positive in the original R′ study. Changing execution order also changes when a trial runs, so these studies cannot separate order from changing host conditions. Every leave-one-out estimate for the replication was negative.
 
-**Two delays remain.** Across [418 quiet decode matches](joint_queue/quiet.csv), R′ took 0.38 ms longer at the median, including a 0.26 ms difference in scheduler call time. The median difference was positive in all twelve blocks. Before any model step, the first local backend ingress to first scheduler entry averaged 55.10 ms on R′ and 26.98 ms on Mooncake. Most of this delay preceded the scheduler receiving a request. There were no peer-hint blocks in the initial burst.
+## Why did the lead disappear?
 
-**Cache coverage is nearly saturated.** Of 2,962,816 prompt positions, 659,200 are compulsory and 2,303,616 potentially reusable. R′ reused 99.984% of the latter against Mooncake’s 99.981%. Recovering the remaining 368 fresh positions on R′ would equate to 6.4 ms at the measured cold rate. This conversion assumes balanced, fully exposed compute. It cannot predict the impact of different placement or overlap. With 96–97% sampled GPU busy time, throughput can still change when the same amount of work runs in fewer rounds.
+**The per-round penalty stayed, while the batching advantage shrank.** In the original comparison, fewer one-position rounds saved 29.6 ms and mixed rounds saved 90.4 ms. In the repeat, extra one-position rounds cost 22.5 ms and the mixed-round saving fell to 24.6 ms. Longer one-position rounds cost about 50 ms in both studies. They include one position per sequence and sometimes the last prompt token. Mixed rounds include multi-position work.
+
+![Elapsed time difference by component on both host pairs in the original and the reversed comparison](time.svg)
+
+All timing entries below are milliseconds. Positive values mean Guard took longer. Round count and duration split the one-position time difference. Edges include client time before and after observed rounds. We average the replicas and add half the gap between their last responses to recover the final client time.
+
+| Study | Cold prefill/s | Round count | Round duration | Mixed rounds | Edges | Half finish gap | Client time |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [R](refill/timing.csv) | 57,171 | −13.0 | +51.0 | −63.0 | +23.9 | +16.8 | +15.7 |
+| [R′ original](joint_queue/timing.csv) | 57,171 | −29.6 | +54.5 | −90.4 | +28.8 | +1.0 | −35.7 |
+| [R′ + metadata](metadata/timing.csv) | 57,171 | −54.9 | +104.4 | −29.9 | +39.6 | −10.2 | +49.0 |
+| [R′ reversed](retest/timing.csv) | 57,171 | +22.5 | +50.5 | −24.6 | +2.3 | +16.3 | +67.0 |
+
+The first deployment spent an extra 119 ms on the number of one-position rounds in the repeat. On the second, this term saved 74 ms. Longer rounds cost Guard time on both deployments. In [279 matched quiet decoder intervals](retest/quiet.csv), the median difference was +0.27 ms, including a +0.26 ms difference in scheduler calls. Scheduler work can overlap execution, so these medians cannot identify the cause of the wall-time difference.
+
+The interval from first backend receipt to first scheduler step averaged 55.10 vs 26.98 ms originally, then 36.58 vs 35.02 ms in the repeat. The startup penalty varied by deployment and time. It was smaller in the slower comparison.
+
+## How much more could prefix reuse buy?
+
+Of 2,962,816 prompt positions, 659,200 require fresh computation and 2,303,616 can be reused. Extra fresh counts recomputed positions above that minimum. Decode rounds count steps emitting post-first tokens across the two replicas. Fresh skew is the absolute difference in fresh positions between replicas. Preemptions are totals across each series. The other columns are means.
+
+| Study | Cold prefill/s | Reusable positions hit | Extra fresh | Decode rounds | Tokens/round | Fresh skew | Preemptions |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| R′ original | 57,171 | 99.984% | 368.0 | 369.4 | 7.98 | 11,920 | 1 |
+| Mooncake | 57,171 | 99.981% | 448.0 | 375.1 | 7.86 | 18,144 | 4 |
+| R′ reversed | 57,171 | 99.994% | 149.3 | 373.0 | 7.90 | 17,835 | 0 |
+| Mooncake | 57,171 | 99.978% | 517.3 | 370.0 | 7.98 | 13,179 | 2 |
+
+Guard reached 99.994% reuse in the repeat. Its remaining 149 fresh positions per replay represent **2.6 ms at the measured cold prefill rate**, against a measured 67 ms average deficit. This is a scale estimate assuming balanced, exposed compute. It says little about the value of having KV on the right GPU before demand. GPU busy samples near 97% can include small batches and overlapping copies.
+
+One example is [block 56](retest/endpoints.csv). Guard reused every eligible position yet lost 6.15 output tokens/s. It ran 384 decode rounds against 347, and the fresh work split differed by 25,216 positions across replicas against Mooncake’s 3,264. The same scheduling rules can produce different batches as requests and restored prefixes become ready.
+
+## Did host memory migration explain the losses?
+
+The [host samples](host-samples.csv) identified migration waits on Guard in blocks 52, 53 and 55 and on Mooncake in block 67. The first two coincided with large Guard losses. Guard won block 55 and lost block 56 without an observed migration wait. Across the eight unflagged pairs Guard still trailed by 0.55 tokens/s. In the original R′ study the corresponding seven pairs averaged −0.36 tokens/s. Every primary comparison retains all blocks.
+
+![Throughput differences on all 52 pairs by observed Linux migration wait state](sensitivity.svg)
+
+This is a post hoc sensitivity check. The observer can miss short stalls, and each stack’s memory accesses can influence which runs show a flag. Removing flagged runs cannot establish how the system would behave without those waits.
 
 ## Verification and limitations
 
-The 12 diagnostic and 56 comparison replays passed the client and rank checks. The offline audit reconstructed the source and owner accounting. We verified TP4 ownership, the UCX RC path on each rank and the same scheduler source. All completed measurements were retained, including preemptions and host stalls. Interrupted observers resumed the original clients.
+We verified 104 serving replays in these four comparisons and 12 diagnostic replays in the separate [copy timing study](phase_study.svg). We checked the scheduler source, TP4 ownership, pinned H2D transfers, UCX RC on each Guard rank, worker accounting, client completion and token counts. Interrupted observers resumed the original clients. We preserved preemptions, timing extremes and both execution orders.
 
-One preemption exposed a counting error in the initial audit. The worker had stored a terminal page before preemption and computed it again on restart. The original checker expected a second store. The [reconstructed sequence](joint_queue/restart.csv) places prior store completion 10.5 ms before the restore step and 144.0 ms before the resumed computation. Suppression of that duplicate reconciles all 11,010 page offers, 5,750 skips and 5,260 submissions for that replica, including every later per-rank job count. We added that specific case to the offline check. The worker did not log the exact readiness snapshot, so this is a reconstruction.
+Two preemptions required more detailed offline accounting. In [P3R](joint_queue/restart.csv), an earlier store completed 10.5 ms before a restore. A terminal page was recomputed after that restore and its duplicate store was suppressed. In [17R](metadata/immediate-restarts.csv), a request stored 13 pages, was preempted and resumed immediately with three GPU pages. Of ten recomputed pages, six were submitted again and four suppressed. Two cached pages were reoffered. The reconstruction reconciles the per-rank records. The scheduler’s exact inventory at the decision time was unobserved. In the repeat, worker 0 of 65R had four reconstructed reoffers and no recomputed pages.
 
-Generated text varied across repeated runs. [R′ and its paired controls](joint_queue/agreement-summary.csv) agreed on 80.99% of first tokens and 12.10% of entire outputs. Repeated Mooncake runs on the same deployment agreed on 81.01% and 13.23%. For [R](refill/agreement-summary.csv) those comparisons were 80.79% and 12.27% versus 82.21% and 12.01%. Agreement rates and job checks do not establish byte-identical KV tensors or output equivalence.
+**Output agreement.** The table compares each Guard run to its paired control and every pair of Mooncake repeats on the same deployment. The first two percentages refer to the initial generated token and the last two to the complete output. These rates describe variability. They cannot prove byte-identical KV or output equivalence.
 
-Run the following in this directory using Python 3.10 or later. These checks rebuild the client contrasts, uncertainty estimates, timing sums and worker accounting from the published aggregates. The per-request traces remain private.
+| Study | Cold prefill/s | Guard vs control, first | Control repeats, first | Guard vs control, complete | Control repeats, complete |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [R](refill/agreement-summary.csv) | 57,171 | 80.79% | 82.21% | 12.27% | 12.01% |
+| [R′ original](joint_queue/agreement-summary.csv) | 57,171 | 80.99% | 81.01% | 12.10% | 13.23% |
+| [R′ + metadata](metadata/agreement-summary.csv) | 57,171 | 78.92% | 78.59% | 12.37% | 12.49% |
+| [R′ reversed](retest/agreement-summary.csv) | 57,171 | 80.57% | 80.43% | 11.79% | 12.26% |
+
+See [methods and field definitions](METHODS.md) for the timing splits, polling rules, host samples, reoffer limitations and bootstrap assumptions. Repeated tuning on one workload limits generalization. The public data contain anonymized aggregates. Private per-request traces are excluded.
+
+Run the following checks in this directory with Python 3.10 or later.
 
 ```bash
-python3 -B verify.py
+python3 -B verify.py --include-metadata
+python3 -B verify_retest.py
 python3 -B check_timing.py
+python3 -B check_host.py
 ```
-
-[Diagnostic plot](phase_study.svg) · [Guard settings](../../RESTORE.md) · [Shared store events](../shared/METHODS.md)

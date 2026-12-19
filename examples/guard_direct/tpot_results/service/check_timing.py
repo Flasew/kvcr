@@ -101,6 +101,6 @@ def check(folder):
 if __name__ == "__main__":
     if not __debug__:
         raise RuntimeError("Run with assertions enabled")
-    for name in ["refill", "joint_queue", "metadata", "grace", "retest"]:
+    for name in ["refill", "joint_queue", "metadata", "grace", "retest", "meta_retest"]:
         if (HERE / name).is_dir():
             check(HERE / name)
