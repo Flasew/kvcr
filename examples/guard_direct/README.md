@@ -5,6 +5,10 @@ SPDX-License-Identifier: Apache-2.0
 
 # Direct Guard for GLM-5.3 on vLLM 0.35.0
 
+The [shared store event study](tpot_results/shared/README.md) compares
+Guard and native Mooncake on two host pairs, including the separate
+effects on TPOT and throughput.
+
 The [matched TPOT study](tpot_results/TPOT.md) covers 96 new aggregate
 replays. It compares the input gate, finish-aware scheduling, Python
 progress notifications and an optional NIXL wait. It includes paired plots,
