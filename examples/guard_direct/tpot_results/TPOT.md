@@ -2,6 +2,8 @@
 
 # Can Direct Guard lower decode latency and beat Mooncake?
 
+[Follow-up analysis of twelve matched replays](decode/README.md) separates the time spent on one-position rounds from the number of those rounds. It also tracks KV restores still pending at retirement.
+
 **The input gate helped, but Direct Guard has yet to beat Mooncake consistently.** In the fresh six-block comparison gated Guard reached **214.14 vs 215.39 output tokens/s** (−0.58%, two wins). Median TPOT was essentially tied at **33.49 vs 33.53 ms**. There was a tradeoff before the first token. Dispatch p99 improved by 265 ms while readiness p99 worsened by 125 ms.
 
 I would keep the sample callback and input gate, and use the finish rule on both stacks. The progress port did not improve serving. The separate NIXL experiment saved almost eight CPU cores per TP4 worker and won three of eight throughput comparisons against Mooncake across two deployments. It is an option for CPU cost. The evidence does not justify enabling it by default for latency.
