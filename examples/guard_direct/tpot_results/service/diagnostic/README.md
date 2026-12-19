@@ -96,6 +96,20 @@ Relative to 86z, send p99 improved by 1.207 seconds. Ready p99 rose by 224 ms. G
 
 **How much confidence should we place in this win?** Mooncake 86z was the slowest of five controls on the deployment. The median was 215.32 output tokens/s. The 215.29 measured with a real restore also trailed the two earlier unchanged Guard runs, which averaged 216.35. The matched result is real, but these other runs weaken the case that the transfer caused it. Repeat with both controls and reverse the order before adopting it.
 
+### Which delay repeats across the earlier 24 pairs?
+
+![Paired one-position intervals and large-prefill contributions to time per output token](repeat.svg)
+
+In each one-position round, every scheduled request advances by one position. We exclude each request’s first token. Each later token gets the time between its round’s completion and the previous round’s completion. A round with eight such tokens contributes eight observations to this average. These intervals include host and device work, including time near restores. They cannot isolate the GPU kernel or the connector.
+
+**Guard took longer per token in these rounds in all 24 pairs** from the two earlier comparisons. The average gap was 0.464 ms in the original comparison and 0.467 ms with reversed order. The median across pairs was 0.425 ms. In the separate first-restore pilot the gap was 0.298 ms. The pilot sits inside the earlier range of 0.242 to 1.365 ms. We need both controls on each deployment to tell whether the transfer changed this gap.
+
+For weighted TPOT, divide each category’s summed token intervals by all 2,944 output tokens after the first responses. This counts how often each token encountered that work. Across the 24 pairs, Guard’s weighted TPOT averaged **1.056 ms higher**. One-position rounds contributed 0.275 ms, rounds with fewer than 4,096 fresh prompt positions and some multi-position work contributed 0.721 ms, and larger prefills contributed 0.069 ms. Gaps and the client timing residual contributed −0.009 ms. The small-prefill contribution fell from 1.396 to 0.045 ms across the two series.
+
+The pilot’s 69 extra tokens in large-prefill rounds exceeded every paired difference in the earlier series, which ranged from −66 to +63. To estimate the contribution of those extra tokens, multiply 69 by the average of the two interval lengths and divide by 2,944. This gives +11.47 ms per output token. The shorter intervals in Guard offset 1.84 ms at the average token count. The resulting +9.63 ms describes that replay. The contribution changed sign between the two earlier series.
+
+[Token counts and elapsed times](rounds.csv) · [Reconstruct the breakdown](repeat.py)
+
 ### Integrity checks
 
 All 13 clients completed the same trace with zero client errors. The [worker logs](activation.csv) show 4 preemptions. 85z recorded 3 on replica 1 at scheduler step 68. 86r recorded 1 on replica 1 at scheduler step 46. All preemptions count toward the measured time. Each Guard job passed the four-rank checks. We verified 40 geometry messages across the enabled replicas and zero in the controls. The offline owner reconstruction used 4 cached-page reoffers in 92r. Those extra offers were inferred after the run.
@@ -125,7 +139,7 @@ Dynamo imports an error translator on this path. The low thread CPU time is cons
 
 ## Reproduce the comparisons
 
-Run `python3 -B check.py` from this directory. The public check verifies the tables, pairing, geometry-message counts, per-owner totals, first-burst joins, and the wall-time decomposition. With Matplotlib installed, run `python3 -B plot.py`, `python3 -B transition.py` `python3 -B cold.py` and `python3 -B memory.py`. Run `python3 -B why.py` for the client latency breakdown. These scripts read only the deidentified data in this directory.
+Run `python3 -B check.py` from this directory. The public check verifies the tables, pairing, geometry-message counts, per-owner totals, first-burst joins, and the wall-time decomposition. With Matplotlib installed, run `python3 -B plot.py`, `python3 -B transition.py`, `python3 -B cold.py` and `python3 -B memory.py`. Run `python3 -B why.py` for the client latency breakdown. Run `python3 -B repeat.py` for the 24 earlier pairs and pilot. The comparison uses the deidentified endpoint tables in the neighboring joint_queue and retest directories.
 
 The isolated [early](fanout_probe/header.patch) and [late](late_probe/late.patch) patches apply in that order to the [serving implementation](https://github.com/Flasew/kvcr/commit/0a1b758c53e229790a94d10693718e5913b4d8be). The exported patches normalize blank context lines. We applied these copies and verified the patched file hashes against the benchmark sources. The [first real restore experiment](first_restore/README.md) is a separate opt-in patch. Source, job, request, placement and rank checks use the private archives, which contain request identifiers and host details.
 
