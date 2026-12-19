@@ -1,0 +1,16 @@
+{
+  "files": {
+    "examples/guard_direct/gd35/connector.py": "4588ecbac84b567c8318088f2088989a76e0d44be22430440e58f72899633391",
+    "examples/guard_direct/gd35/readers.py": "e179fbd4c1a7527e4bcf68bfc902065a5910f08d01cfcfd50e71ba9d94e5eb24",
+    "examples/guard_direct/gd35/worker.py": "98912c2326a79689314dd5525a72296a8b7f38d6b266f30d5fb2a67b4a80dd1a"
+  },
+  "inputs": {
+    "examples/guard_direct/gd35/connector.py": "7cc82671fe2d3ff3eb40b98da2353fd65561723a59b8ee0e7d4045c89b15a85d",
+    "examples/guard_direct/gd35/readers.py": "0f2e9f85f52fd006ebe8dbbf4a8deccf4ce3ee497ca919f014c4b2569ce49024",
+    "examples/guard_direct/gd35/worker.py": "b37691efccf7c384fbd1d29fe3511faba1552bae2b7ed21a88a33f8b3232f986"
+  },
+  "parent": "c840dc33d14941e16d0c129f7942a08af0de2301124f44410ad1b35637fb3d57",
+  "plan": "918babe80fc9808f5f4a606998cdddec64d0ef9da982640076e8e84d4f6b83c9",
+  "sha256": "1bd14e56705517a80c1c7f9f2bb3f159fae3e2fc5afde7ad9c02469bad449626",
+  "live_patch_sha256": "cd94b6a78e304d578691b0a6c0144f6397262cd7261e97098114d665e8b45558"
+}

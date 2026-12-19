@@ -1,0 +1,9 @@
+# Does a real restore change steady decode time?
+
+Freeze this separate deployment extension before the Mooncake control 86z begins. Compare 89r, a fresh cold Guard client, to the immediately preceding native Mooncake client 86z on the same G/H replicas. 86z belongs to the post-capture study and is shared. Never run a second client for this control. Every trial is a fresh engine and empty cache. The trial uses the original five-field 250 ms GPU sampler exactly as 86z does. It runs only with enough time to release both pods. No additional requests or calibration traffic.
+
+Everything except the first eligible transfer path is fixed to the R′ setup. Use vLLM 0.35.0 on two TP4 GB200 replicas serving GLM-5.3 NVFP4 with the same bounded-wait scheduler, router, copy-only hint mode, concurrency 32, 217 dependent requests, 3,161 outputs and physical 10 GiB GPU KV / 8 GiB host KV per rank. Cold prefill measures 57,171 fresh prompt positions/s across the pair.
+
+Route the first eligible singleton restore on a nonempty decode-only step, with at least 32 pages, through the existing owner delivery path and private exchange. Require the disjointness proof, forward release and all four successful receipts. Check that subsequent eligible reads use the normal shared protocol. Charge all costs to the client.
+
+Report every completed client and compare the two throughput rates, send and ready TTFT p99, median and weighted TPOT, preemptions and output agreement. For each replica, record total delivery latency and time from last forward readiness to last cleanup. Compare quiet single-decoder round durations after that transfer to 86z and, descriptively, to earlier unchanged runs 92r and 93r. Report if no intervals qualify. Include migration observations and all activation failures. This fixed-order one-pair exploratory comparison cannot establish a reliable win. The proposed six-client study remains independent.

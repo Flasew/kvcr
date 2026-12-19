@@ -1,0 +1,237 @@
+<?xml version="1.0" encoding="utf-8" standalone="no"?>
+<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN"
+  "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">
+<svg xmlns:xlink="http://www.w3.org/1999/xlink" width="921.6pt" height="518.4pt" viewBox="0 0 921.6 518.4" xmlns="http://www.w3.org/2000/svg" version="1.1">
+ <metadata>
+  <rdf:RDF xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:cc="http://creativecommons.org/ns#" xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+   <cc:Work>
+    <dc:type rdf:resource="http://purl.org/dc/dcmitype/StillImage"/>
+    <dc:format>image/svg+xml</dc:format>
+    <dc:creator>
+     <cc:Agent>
+      <dc:title>Matplotlib v3.11.2, https://matplotlib.org/</dc:title>
+     </cc:Agent>
+    </dc:creator>
+   </cc:Work>
+  </rdf:RDF>
+ </metadata>
+ <defs>
+  <style type="text/css">*{stroke-linejoin: round; stroke-linecap: butt}</style>
+ </defs>
+ <g id="figure_1">
+  <g id="patch_1">
+   <path d="M 0 518.4
+L 921.6 518.4
+L 921.6 0
+L 0 0
+z
+" style="fill: #ffffff"/>
+  </g>
+  <g id="axes_1">
+   <g id="patch_2">
+    <path d="M 175.104 355.6224
+L 440.5248 355.6224
+L 440.5248 168.9984
+L 175.104 168.9984
+z
+" style="fill: #ffffff"/>
+   </g>
+   <g id="patch_3">
+    <path d="M 341.697906 196.618752
+L 239.683734 196.618752
+L 239.683734 178.702848
+L 341.697906 178.702848
+z
+" clip-path="url(#p5d9e8e022d)" style="fill: #087b70"/>
+   </g>
+   <g id="patch_4">
+    <path d="M 341.697906 233.943552
+L 380.93943 233.943552
+L 380.93943 216.027648
+L 341.697906 216.027648
+z
+" clip-path="url(#p5d9e8e022d)" style="fill: #ac571f"/>
+   </g>
+   <g id="patch_5">
+    <path d="M 341.697906 271.268352
+L 228.870566 271.268352
+L 228.870566 253.352448
+L 341.697906 253.352448
+z
+" clip-path="url(#p5d9e8e022d)" style="fill: #087b70"/>
+   </g>
+   <g id="patch_6">
+    <path d="M 341.697906 308.593152
+L 364.335247 308.593152
+L 364.335247 290.677248
+L 341.697906 290.677248
+z
+" clip-path="url(#p5d9e8e022d)" style="fill: #ac571f"/>
+   </g>
+   <g id="patch_7">
+    <path d="M 341.697906 345.917952
+L 358.452671 345.917952
+L 358.452671 328.002048
+L 341.697906 328.002048
+z
+" clip-path="url(#p5d9e8e022d)" style="fill: #ac571f"/>
+   </g>
+   <g id="matplotlib.axis_1"/>
+   <g id="matplotlib.axis_2"/>
+   <g id="line2d_1">
+    <path d="M 341.697906 355.6224
+L 341.697906 168.9984
+" clip-path="url(#p5d9e8e022d)" style="fill: none; stroke: #4e6675; stroke-linecap: square"/>
+   </g>
+   <g id="text_1">
+    <text style="font-size: 10.5px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #102c40" x="164.487168" y="190.388749" transform="rotate(-0 164.487168 190.388749)">Round count</text>
+   </g>
+   <g id="text_2">
+    <text style="font-weight: 700; font-size: 9.4px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #087b70" x="233.313635" y="190.102597" transform="rotate(-0 233.313635 190.102597)">-180.6</text>
+   </g>
+   <g id="text_3">
+    <text style="font-size: 10.5px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #102c40" x="164.487168" y="227.713549" transform="rotate(-0 164.487168 227.713549)">Round duration</text>
+   </g>
+   <g id="text_4">
+    <text style="font-weight: 700; font-size: 9.4px; font-family: 'DejaVu Sans'; text-anchor: start; fill: #ac571f" x="387.309529" y="227.427397" transform="rotate(-0 387.309529 227.427397)">+69.5</text>
+   </g>
+   <g id="text_5">
+    <text style="font-size: 10.5px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #102c40" x="164.487168" y="265.038349" transform="rotate(-0 164.487168 265.038349)">Mixed work</text>
+   </g>
+   <g id="text_6">
+    <text style="font-weight: 700; font-size: 9.4px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #087b70" x="222.500467" y="264.752197" transform="rotate(-0 222.500467 264.752197)">-199.8</text>
+   </g>
+   <g id="text_7">
+    <text style="font-size: 10.5px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #102c40" x="164.487168" y="302.363149" transform="rotate(-0 164.487168 302.363149)">Outside trace</text>
+   </g>
+   <g id="text_8">
+    <text style="font-weight: 700; font-size: 9.4px; font-family: 'DejaVu Sans'; text-anchor: start; fill: #ac571f" x="370.705347" y="302.076997" transform="rotate(-0 370.705347 302.076997)">+40.1</text>
+   </g>
+   <g id="text_9">
+    <text style="font-size: 10.5px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #102c40" x="164.487168" y="339.687949" transform="rotate(-0 164.487168 339.687949)">Half finish gap</text>
+   </g>
+   <g id="text_10">
+    <text style="font-weight: 700; font-size: 9.4px; font-family: 'DejaVu Sans'; text-anchor: start; fill: #ac571f" x="364.82277" y="339.401797" transform="rotate(-0 364.82277 339.401797)">+29.7</text>
+   </g>
+  </g>
+  <g id="axes_2">
+   <g id="patch_8">
+    <path d="M 608.256 355.6224
+L 873.6768 355.6224
+L 873.6768 168.9984
+L 608.256 168.9984
+z
+" style="fill: #ffffff"/>
+   </g>
+   <g id="patch_9">
+    <path d="M 650.791385 196.618752
+L 649.835561 196.618752
+L 649.835561 178.702848
+L 650.791385 178.702848
+z
+" clip-path="url(#pb51d2ec507)" style="fill: #087b70"/>
+   </g>
+   <g id="patch_10">
+    <path d="M 650.791385 233.943552
+L 645.802796 233.943552
+L 645.802796 216.027648
+L 650.791385 216.027648
+z
+" clip-path="url(#pb51d2ec507)" style="fill: #087b70"/>
+   </g>
+   <g id="patch_11">
+    <path d="M 650.791385 271.268352
+L 814.565543 271.268352
+L 814.565543 253.352448
+L 650.791385 253.352448
+z
+" clip-path="url(#pb51d2ec507)" style="fill: #ac571f"/>
+   </g>
+   <g id="patch_12">
+    <path d="M 650.791385 308.593152
+L 650.791385 308.593152
+L 650.791385 290.677248
+L 650.791385 290.677248
+z
+" clip-path="url(#pb51d2ec507)" style="fill: #ac571f"/>
+   </g>
+   <g id="patch_13">
+    <path d="M 650.791385 345.917952
+L 651.011776 345.917952
+L 651.011776 328.002048
+L 650.791385 328.002048
+z
+" clip-path="url(#pb51d2ec507)" style="fill: #ac571f"/>
+   </g>
+   <g id="matplotlib.axis_3"/>
+   <g id="matplotlib.axis_4"/>
+   <g id="line2d_2">
+    <path d="M 650.791385 355.6224
+L 650.791385 168.9984
+" clip-path="url(#pb51d2ec507)" style="fill: none; stroke: #4e6675; stroke-linecap: square"/>
+   </g>
+   <g id="text_11">
+    <text style="font-size: 10.5px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #102c40" x="597.639168" y="190.388749" transform="rotate(-0 597.639168 190.388749)">One position</text>
+   </g>
+   <g id="text_12">
+    <text style="font-weight: 700; font-size: 9.4px; font-family: 'DejaVu Sans'; text-anchor: start; fill: #087b70" x="657.161484" y="190.102597" transform="rotate(-0 657.161484 190.102597)">-0.06</text>
+   </g>
+   <g id="text_13">
+    <text style="font-size: 10.5px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #102c40" x="597.639168" y="227.713549" transform="rotate(-0 597.639168 227.713549)">Smaller prefill</text>
+   </g>
+   <g id="text_14">
+    <text style="font-weight: 700; font-size: 9.4px; font-family: 'DejaVu Sans'; text-anchor: start; fill: #087b70" x="657.161484" y="227.427397" transform="rotate(-0 657.161484 227.427397)">-0.29</text>
+   </g>
+   <g id="text_15">
+    <text style="font-size: 10.5px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #102c40" x="597.639168" y="265.038349" transform="rotate(-0 597.639168 265.038349)">Larger prefill</text>
+   </g>
+   <g id="text_16">
+    <text style="font-weight: 700; font-size: 9.4px; font-family: 'DejaVu Sans'; text-anchor: start; fill: #ac571f" x="820.935642" y="264.752197" transform="rotate(-0 820.935642 264.752197)">+9.63</text>
+   </g>
+   <g id="text_17">
+    <text style="font-size: 10.5px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #102c40" x="597.639168" y="302.363149" transform="rotate(-0 597.639168 302.363149)">No token</text>
+   </g>
+   <g id="text_18">
+    <text style="font-weight: 700; font-size: 9.4px; font-family: 'DejaVu Sans'; text-anchor: start; fill: #ac571f" x="657.161484" y="302.076997" transform="rotate(-0 657.161484 302.076997)">0</text>
+   </g>
+   <g id="text_19">
+    <text style="font-size: 10.5px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #102c40" x="597.639168" y="339.687949" transform="rotate(-0 597.639168 339.687949)">Client residual</text>
+   </g>
+   <g id="text_20">
+    <text style="font-weight: 700; font-size: 9.4px; font-family: 'DejaVu Sans'; text-anchor: start; fill: #ac571f" x="657.381875" y="339.401797" transform="rotate(-0 657.381875 339.401797)">+0.01</text>
+   </g>
+  </g>
+  <g id="text_21">
+   <text style="font-weight: 700; font-size: 20px; font-family: 'DejaVu Sans'; text-anchor: start; fill: #102c40" x="46.08" y="48.223294" transform="rotate(-0 46.08 48.223294)">Why did throughput rise while token latency got worse?</text>
+  </g>
+  <g id="text_22">
+   <text style="font-size: 10.6px; font-family: 'DejaVu Sans'; text-anchor: start; fill: #4e6675" x="46.08" y="78.44033" transform="rotate(-0 46.08 78.44033)">First real restore 89r minus Mooncake 86z   /   Two TP4 replicas   /   Cold prefill 57,171 fresh positions/s   /   One shared control</text>
+  </g>
+  <g id="text_23">
+   <text style="font-weight: 700; font-size: 14px; font-family: 'DejaVu Sans'; text-anchor: start; fill: #087b70" x="46.08" y="138.939666" transform="rotate(-0 46.08 138.939666)">Client wall time   -241.2 ms</text>
+  </g>
+  <g id="text_24">
+   <text style="font-weight: 700; font-size: 14px; font-family: 'DejaVu Sans'; text-anchor: start; fill: #ac571f" x="492.1344" y="138.939666" transform="rotate(-0 492.1344 138.939666)">Weighted TPOT   +9.29 ms</text>
+  </g>
+  <g id="text_25">
+   <text style="font-weight: 700; font-size: 11.4px; font-family: 'DejaVu Sans'; text-anchor: start; fill: #102c40" x="46.08" y="402.129773" transform="rotate(-0 46.08 402.129773)">Guard ran 33 fewer one-position rounds. Mixed work took 200 ms less across the replica mean.</text>
+  </g>
+  <g id="text_26">
+   <text style="font-size: 10.6px; font-family: 'DejaVu Sans'; text-anchor: start; fill: #4e6675" x="46.08" y="435.09953" transform="rotate(-0 46.08 435.09953)">409 of 2,944 subsequent Guard tokens shared a round with at least 4,096 prefill positions, compared with 340 for Mooncake.</text>
+  </g>
+  <g id="text_27">
+   <text style="font-size: 10.6px; font-family: 'DejaVu Sans'; text-anchor: start; fill: #4e6675" x="46.08" y="464.64833" transform="rotate(-0 46.08 464.64833)">A mixed round counts once per worker on the left. On the right, every decoder sharing that round experiences its latency.</text>
+  </g>
+  <g id="text_28">
+   <text style="font-size: 9.6px; font-family: 'DejaVu Sans'; text-anchor: start; fill: #4e6675" x="46.08" y="492.900525" transform="rotate(-0 46.08 492.900525)">Lower values favor Guard in both panels. This decomposition describes the observed schedule and cannot isolate the effect of the transfer.</text>
+  </g>
+ </g>
+ <defs>
+  <clipPath id="p5d9e8e022d">
+   <rect x="175.104" y="168.9984" width="265.4208" height="186.624"/>
+  </clipPath>
+  <clipPath id="pb51d2ec507">
+   <rect x="608.256" y="168.9984" width="265.4208" height="186.624"/>
+  </clipPath>
+ </defs>
+</svg>

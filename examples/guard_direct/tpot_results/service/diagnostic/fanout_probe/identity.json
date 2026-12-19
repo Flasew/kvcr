@@ -1,0 +1,15 @@
+{
+  "files": {
+    "examples/guard_direct/gd35/fanout.py": "1f7f7493d5ec0f40680e5f2340987293e109e57a8761851f73d650d4b3eeb0b1",
+    "examples/guard_direct/gd35/readers.py": "0f2e9f85f52fd006ebe8dbbf4a8deccf4ce3ee497ca919f014c4b2569ce49024",
+    "examples/guard_direct/gd35/worker.py": "b37691efccf7c384fbd1d29fe3511faba1552bae2b7ed21a88a33f8b3232f986"
+  },
+  "inputs": {
+    "examples/guard_direct/gd35/fanout.py": "605c7c4f670f81464f5ab21be06e94a453a2137990f787fc02e343ef1091ad33",
+    "examples/guard_direct/gd35/readers.py": "c9d93bea57c0d82d8557b497432ce57ced986a6a3928f476d2e6095d76bbccdb",
+    "examples/guard_direct/gd35/worker.py": "4f0e6ba971e22b430aeba7f2e6136373d1ba63e47d84cc8d05e2d248f6da6433"
+  },
+  "plan": "d1dbdfa0fe60938b53fcdb88048b174df889138c7e09f920bf2cab91a6b4723c",
+  "sha256": "c840dc33d14941e16d0c129f7942a08af0de2301124f44410ad1b35637fb3d57",
+  "live_patch_sha256": "38813204e54f9480fccdadfd2f24505b1bee6ab5df786be206456514bbd0e0c4"
+}

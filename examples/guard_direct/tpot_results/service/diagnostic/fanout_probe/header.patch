@@ -1,0 +1,105 @@
+diff --git a/examples/guard_direct/gd35/fanout.py b/examples/guard_direct/gd35/fanout.py
+--- a/examples/guard_direct/gd35/fanout.py
++++ b/examples/guard_direct/gd35/fanout.py
+@@ -45,6 +45,34 @@
+             torch.index_select(self.scratch, 0, index, out=self.send[:1])
+             self.scratch.index_copy_(0, index, self.send[:1])
+             self.stream.synchronize()
++
++    def verify_header(self, page_bytes):
++        """Check the private TP4 control path before accepting work."""
++        import threading
++
++        import torch
++
++        with (
++            torch.cuda.device(self.device),
++            torch.cuda.stream(self.stream),
++            torch.inference_mode(),
++        ):
++            try:
++                # The first phase of _exchange uses six int64 words per rank.
++                # Only scratch dimensions are inspected. No live KV is read.
++                rows, words = self.send.shape
++                capacity, stride = self.scratch.shape
++                fields = [self.rank, self.CHUNK, rows, words, capacity, stride]
++                header = torch.tensor(fields, dtype=torch.int64, device=self.device)
++                headers = header.new_empty((4, 6))
++                self.group._allgather_base(headers, header).wait()
++                n, width = self.CHUNK, page_bytes // 8
++                expected = [[r, n, n, width, 4 * n, width] for r in range(4)]
++                if headers.tolist() != expected or page_bytes % 8 or width <= 0:
++                    raise RuntimeError("Inconsistent TP4 fanout rank or geometry")
++            finally:
++                self.stream.synchronize()
++        return threading.get_native_id()
+
+     def exchange(self, job_id, full_mapping, failed, total_keys):
+         import torch
+diff --git a/examples/guard_direct/gd35/readers.py b/examples/guard_direct/gd35/readers.py
+--- a/examples/guard_direct/gd35/readers.py
++++ b/examples/guard_direct/gd35/readers.py
+@@ -78,7 +78,7 @@
+ class SharedReaders:
+     """One ordered executor per rank, completely independent of model NCCL."""
+
+-    def __init__(self, rank, layout, client):
++    def __init__(self, rank, layout, client, *, verify_header=False):
+         local = client._pool_hold
+         if not (
+             isinstance(local, _Batch)
+@@ -162,7 +162,8 @@
+                 )
+                 if self.sm_percent != 100:
+                     self.split = _Split(self.cuda, self.kernel, self.sm_percent)
+-            self._barrier(b"pinned")
++            # Reject mixed modes before any rank enters the optional collective.
++            self._barrier(b"pinned+header" if verify_header else b"pinned")
+         except BaseException:
+             self.close()
+             raise
+diff --git a/examples/guard_direct/gd35/worker.py b/examples/guard_direct/gd35/worker.py
+--- a/examples/guard_direct/gd35/worker.py
++++ b/examples/guard_direct/gd35/worker.py
+@@ -183,6 +183,16 @@
+         self.endpoint = endpoint
+         self.jobs = OrderedDict()
+         self.single = config.extra_config.get("direct_mla_single", False)
++        header = os.getenv("D35_FANOUT_HEADER", "0")
++        if header != "0" and not (
++            header == "1"
++            and self.single
++            and config.extra_config.get("d35_family") == "glm53"
++            and os.getenv("D35_ROLE") == "agg"
++            and os.getenv("D35_READERS") == "1"
++        ):
++            raise ValueError("D35_FANOUT_HEADER=1 requires aggregate GLM TP4 readers")
++        self._verify_header = header == "1"
+         self.owner = placement(config)
+         if getattr(layout, "owner", self.owner) is not self.owner:
+             raise ValueError("Guard actor and packed layout owners differ")
+@@ -971,10 +981,23 @@
+                     from .readers import SharedReaders
+
+                     self.readers = SharedReaders(
+-                        self.config.parallel.rank, self.layout, self.client
++                        self.config.parallel.rank,
++                        self.layout,
++                        self.client,
++                        verify_header=self._verify_header,
+                     )
+                 self.executor = ThreadPoolExecutor(
+                     max_workers=1, thread_name_prefix="mla"
+                 )
++                if self._verify_header:
++                    thread = self.executor.submit(
++                        self.fanout.verify_header, self.layout.page_bytes
++                    ).result()
++                    print(
++                        f"DIRECT_FANOUT_HEADER {self.fanout.rank} "
++                        f"{self.layout.page_bytes} {self.fanout.CHUNK} 48 "
++                        f"{threading.get_native_id()} {thread}",
++                        flush=True,
++                    )
+             if self.endpoint is None:
+                 from .protocol import metadata_endpoint

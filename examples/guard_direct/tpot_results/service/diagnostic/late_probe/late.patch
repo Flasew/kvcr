@@ -1,0 +1,151 @@
+diff --git a/examples/guard_direct/gd35/connector.py b/examples/guard_direct/gd35/connector.py
+--- a/examples/guard_direct/gd35/connector.py
++++ b/examples/guard_direct/gd35/connector.py
+@@ -22,9 +22,14 @@
+     _host_hits = False
+     _input_gate = False
+     _shared_store_event = False
++    _late_header_state = None
++    _late_capture_seen = False
+
+     def __init__(self, vllm_config, role, kv_cache_config):
+         super().__init__(vllm_config, role, kv_cache_config)
++        if os.getenv("D35_LATE_HEADER") == "1" and self.connector_worker is not None:
++            self._require_single_agg("D35_LATE_HEADER")
++            self._late_header_state = "pending"
+         if os.getenv("D35_SHARED_STORE_EVENT") == "1":
+             self._enable_shared_store_event()
+         self._lazy_tables = os.getenv("D35_LAZY_TABLES") == "1"
+@@ -64,6 +69,24 @@
+             )
+             self._source_calls = self._linear_calls = self._linear_tokens = 0
+             print("DIRECT_HOST_HITS enabled", int(self._host_hits), flush=True)
++
++    def reset_capture_state(self):
++        super().reset_capture_state()
++        self._late_capture_seen = True
++
++    def on_kv_cache_ready(self):
++        super().on_kv_cache_ready()
++        if self._late_header_state is None:
++            return
++        if self._late_header_state != "pending":
++            raise RuntimeError("Repeated late header")
++        self._late_header_state = "failed"
++        # vLLM 0.35 calls notify_kv_cache_ready on all ranks and synchronizes
++        # each device before this hook. Exclude deferred capture and live work.
++        if not self._late_capture_seen or self.has_connector_metadata():
++            raise RuntimeError("Expected a completed capture before first dispatch")
++        self.connector_worker.worker.verify_late_header()
++        self._late_header_state = "verified"
+
+     def shutdown(self):
+         handler = self._idle_store
+@@ -277,6 +300,8 @@
+                     meta._gd35_reader_offset_us = shift
+
+     def handle_preemptions(self, kv_connector_metadata):
++        if self._late_header_state not in (None, "verified"):
++            raise RuntimeError("Late header verification missing")
+         if self._store_handoff_failed:
+             raise RuntimeError("Cannot resume a failed Guard store handoff")
+         if self._overlap_meta is not None or self._reserved_meta is not None:
+diff --git a/examples/guard_direct/gd35/readers.py b/examples/guard_direct/gd35/readers.py
+--- a/examples/guard_direct/gd35/readers.py
++++ b/examples/guard_direct/gd35/readers.py
+@@ -78,7 +78,7 @@
+ class SharedReaders:
+     """One ordered executor per rank, completely independent of model NCCL."""
+
+-    def __init__(self, rank, layout, client, *, verify_header=False):
++    def __init__(self, rank, layout, client, *, verify_header=False, late_header=False):
+         local = client._pool_hold
+         if not (
+             isinstance(local, _Batch)
+@@ -163,7 +163,8 @@
+                 if self.sm_percent != 100:
+                     self.split = _Split(self.cuda, self.kernel, self.sm_percent)
+             # Reject mixed modes before any rank enters the optional collective.
+-            self._barrier(b"pinned+header" if verify_header else b"pinned")
++            tag = b"pinned+header" if verify_header else b"pinned"
++            self._barrier(b"pinned+late" if late_header else tag)
+         except BaseException:
+             self.close()
+             raise
+diff --git a/examples/guard_direct/gd35/worker.py b/examples/guard_direct/gd35/worker.py
+--- a/examples/guard_direct/gd35/worker.py
++++ b/examples/guard_direct/gd35/worker.py
+@@ -193,6 +193,19 @@
+         ):
+             raise ValueError("D35_FANOUT_HEADER=1 requires aggregate GLM TP4 readers")
+         self._verify_header = header == "1"
++        late = os.getenv("D35_LATE_HEADER", "0")
++        if late != "0" and not (
++            late == "1"
++            and header == "0"
++            and self.single
++            and config.extra_config.get("d35_family") == "glm53"
++            and os.getenv("D35_ROLE") == "agg"
++            and os.getenv("D35_READERS") == "1"
++        ):
++            raise ValueError(
++                "Late header requires aggregate GLM readers without early probe"
++            )
++        self._late_header = late == "1"
+         self.owner = placement(config)
+         if getattr(layout, "owner", self.owner) is not self.owner:
+             raise ValueError("Guard actor and packed layout owners differ")
+@@ -985,6 +998,7 @@
+                         self.layout,
+                         self.client,
+                         verify_header=self._verify_header,
++                        late_header=self._late_header,
+                     )
+                 self.executor = ThreadPoolExecutor(
+                     max_workers=1, thread_name_prefix="mla"
+@@ -1109,6 +1123,45 @@
+             raise RuntimeError("Direct Guard I/O actor failed:\n" + self.actor.error)
+         if not self.actor.is_alive() and not self.actor.stop_requested.is_set():
+             raise RuntimeError("Direct Guard I/O actor stopped unexpectedly")
++
++    def verify_late_header(self):
++        """Called by the model thread only at the engine's startup rendezvous."""
++        self._check()
++        a = self.actor
++        if (
++            not a._late_header
++            or a._verify_header
++            or not a.ready.is_set()
++            or a.stop_requested.is_set()
++            or self._active
++            or self._finished
++            or a.jobs
++            or a.load_order
++            or not a.incoming.empty()
++            or a.readers is None
++            or a.readers.active
++            or a.readers.closed
++            or a.readers.poisoned
++            or a.readers.jobs
++        ):
++            raise RuntimeError("Late header outside idle startup")
++
++        def verify():
++            # All model workers must have finished startup device work before
++            # any executor enters the private group. Use the normal socket owner.
++            a.readers._barrier(b"post-capture-header")
++            return a.fanout.verify_header(self.layout.page_bytes)
++
++        begin = time.monotonic_ns()
++        thread = a.executor.submit(verify).result(timeout=60)
++        elapsed = time.monotonic_ns() - begin
++        self._check()
++        print(
++            f"DIRECT_LATE_HEADER {a.fanout.rank} {self.layout.page_bytes} "
++            f"{a.fanout.CHUNK} 48 {threading.get_native_id()} {a.native_id} "
++            f"{thread} {elapsed}",
++            flush=True,
++        )
+
+     def submit_deferred_stores(self, rows, submit, meta):
+         if (

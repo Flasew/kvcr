@@ -1,0 +1,6 @@
+case,cold_pair_tok_s,control,match,subset,requests,same_first,same_output,first_pct,whole_pct
+86r,57171,86z,Same round,all,217,178,30,82.02764976958525,13.824884792626728
+86r,57171,86z,Same round,external,92,73,9,79.34782608695652,9.782608695652174
+86r,57171,86z,Same round,non_external,125,105,21,84.0,16.8
+86r,57171,86z,Same round,control_external,91,72,8,79.12087912087912,8.791208791208792
+86r,57171,86z,Same round,both_external,81,64,8,79.01234567901234,9.876543209876543

@@ -1,0 +1,92 @@
+diff --git a/examples/guard_direct/gd35/connector.py b/examples/guard_direct/gd35/connector.py
+--- a/examples/guard_direct/gd35/connector.py
++++ b/examples/guard_direct/gd35/connector.py
+@@ -22,9 +22,15 @@
+     _host_hits = False
+     _input_gate = False
+     _shared_store_event = False
++    _first_restore_pending = False
+
+     def __init__(self, vllm_config, role, kv_cache_config):
++        first = os.getenv("D35_FIRST_RESTORE", "0")
++        if first not in ("0", "1"):
++            raise ValueError("D35_FIRST_RESTORE must be 0 or 1")
+         super().__init__(vllm_config, role, kv_cache_config)
++        if first == "1":
++            self._enable_first_restore()
+         if os.getenv("D35_SHARED_STORE_EVENT") == "1":
+             self._enable_shared_store_event()
+         self._lazy_tables = os.getenv("D35_LAZY_TABLES") == "1"
+@@ -173,6 +179,47 @@
+             and self._vllm_config.cache_config.cache_dtype == "fp8_ds_mla"
+         ):
+             raise ValueError(f"{option} requires single-copy GLM-5.3 aggregate TP4")
++
++    def _enable_first_restore(self):
++        self._require_single_agg("D35_FIRST_RESTORE")
++        if (
++            os.getenv("D35_OVERLAP") != "1"
++            or os.getenv("D35_READERS") != "1"
++            or os.getenv("D35_PEER_READERS") != "1"
++            or os.getenv("D35_N196") != "prefetch"
++            or os.getenv("D35_EARLY_READERS") != "1"
++            or os.getenv("D35_SUBMIT_AFTER") != "sample"
++            or any(os.getenv(k) for k in ("D35_MOVES", "D35_RETENTION", "D35_ACTIONS"))
++            or any(
++                os.getenv(k, "0") != "0"
++                for k in (
++                    "D35_NEXT_FENCE",
++                    "D35_READER_GROUP",
++                    "D35_FANOUT_HEADER",
++                    "D35_LATE_HEADER",
++                )
++            )
++        ):
++            raise ValueError("D35_FIRST_RESTORE requires ungrouped copy-only readers")
++        # Only the scheduler makes this decision, once for the entire TP group.
++        self._first_restore_pending = self.connector_scheduler is not None
++
++    @staticmethod
++    def _decode_only(output):
++        counts = output.num_scheduled_tokens
++        cached = output.scheduled_cached_reqs
++        details = output.iteration_details
++        # Exclude single-token prefill, including a fully cached prompt.
++        # vLLM 0.35 includes outstanding output placeholders in this counter.
++        return (
++            not output.scheduled_new_reqs
++            and output.total_num_scheduled_tokens == len(counts) > 0
++            and all(n == 1 for n in counts.values())
++            and (details is None or details.num_prefill_tokens == 0)
++            and len(counts) == len(cached.req_ids) == len(cached.num_output_tokens)
++            and counts.keys() == set(cached.req_ids)
++            and all(n > 0 for n in cached.num_output_tokens)
++        )
+
+     def _mark_overlap(self, output, meta):
+         """Certify reserved pages before dispatch to the pinned MP workers."""
+@@ -224,6 +271,24 @@
+             )
+             meta._gd35_readers = local or peer
+             meta._gd35_peer_readers = peer
++            if (
++                self._first_restore_pending
++                and meta._gd35_readers
++                and len(jobs) == 1
++                and len(pages) >= 32
++                and self._decode_only(output)
++            ):
++                # Keep the verified reservation and normal async order. Use
++                # the existing owner delivery, forward gate and TP4 wait on
++                # this job only. No reader certificate has been issued yet.
++                self._first_restore_pending = False
++                meta._gd35_readers = meta._gd35_peer_readers = False
++                print(
++                    f"DIRECT_FIRST_RESTORE {meta._gd35_async[0]} {len(pages)} "
++                    f"{output.total_num_scheduled_tokens} {int(peer)}",
++                    flush=True,
++                )
++                return
+             # Decide over the entire ordered schedule, never over a rank's
+             # subset of keys or the set of claims it happens to have ready.
+             if (

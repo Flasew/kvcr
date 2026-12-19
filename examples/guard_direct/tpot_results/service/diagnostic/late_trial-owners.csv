@@ -1,0 +1,3 @@
+study,case,arm,replica,cold_pair_tok_s,steps,rows,eligible_steps,eligible_rows,skipped_steps,skipped_rows,store_jobs,load_jobs,offers,suppressed,submitted,reconstructed_reoffers,load_pages,max_assigned,capacity_per_rank,stored_pages_r0,stored_pages_r1,stored_pages_r2,stored_pages_r3,load_pages_r0,load_pages_r1,load_pages_r2,load_pages_r3,recomputed_pages,recomputed_submitted,recomputed_suppressed
+late_trial,86r,r,0,57171,177,1496,82,719,82,719,109,48,11961,7026,4935,0,10951,1366,2488,1198,1243,1249,1245,2607,2794,2828,2722,0,0,0
+late_trial,86r,r,1,57171,182,1692,89,758,89,758,127,45,11957,6592,5365,0,8409,1613,2488,1356,1303,1320,1386,2125,2105,2031,2148,0,0,0

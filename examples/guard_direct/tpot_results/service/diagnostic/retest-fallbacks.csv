@@ -1,0 +1,6 @@
+study,case,worker,cold_pair_tok_s,ordinal,step,token_count,pages,duration_ms
+retest,53r,0,57171,1,203,0,257,9.068143
+retest,56r,1,57171,1,209,0,297,9.64902
+retest,62r,0,57171,1,207,0,355,12.582741
+retest,67r,0,57171,1,193,0,207,8.763844
+retest,67r,0,57171,2,193,0,315,11.755537
