@@ -28,10 +28,12 @@ from ..runtime.control_channels import (
     KVCRMsgFramingError,
     KVCRServiceError,
 )
+from ..runtime.instance import InstanceEndpoint
 from ..runtime.progress import _STARTUP_TIMEOUT_SECONDS
 from . import memmap
 from .guard import _Guard, _Lease, _Phase
 from .health import _serve_health
+from .instance_router import InstanceRouter
 from .memory import (
     _OPEN_FLAGS,
     _POOL_PREFIX,
@@ -86,6 +88,7 @@ class _PoolRegistry:
         compatibility_digest: str,
         heartbeat_timeout_seconds: float | None = None,
         startup_timeout_seconds: int | None = None,
+        instance: InstanceEndpoint | None = None,
     ) -> None:
         self._pool_dir = Path(pool_dir).resolve()
         if not self._pool_dir.is_dir():
@@ -115,6 +118,7 @@ class _PoolRegistry:
                         functools.partial(self._guard_failed, rank),
                         compatibility_digest=compatibility_digest,
                         guard_index=rank,
+                        instance=instance,
                         pool_sizes_bytes=pool_sizes_bytes,
                         owner=owner,
                         refusing=self._refusing.is_set,
@@ -529,6 +533,8 @@ class _ThreadingUnixServer(
 class _KVCRService:
     """Lifecycle wrapper used by the CLI and focused tests."""
 
+    _router: InstanceRouter | None = None
+
     def __init__(
         self,
         socket_path: str | os.PathLike[str],
@@ -539,6 +545,7 @@ class _KVCRService:
         journal_bytes: int = _DEFAULT_JOURNAL_BYTES,
         heartbeat_timeout_seconds: float | None = None,
         startup_timeout_seconds: int | None = None,
+        instance: InstanceEndpoint | None = None,
     ) -> None:
         try:
             probe_pidfd = os.pidfd_open(os.getpid())
@@ -547,6 +554,8 @@ class _KVCRService:
                 "KVCR-Service requires pidfd_open (Linux 5.3+)"
             ) from error
         os.close(probe_pidfd)
+        if instance is not None and instance.guard_count != guard_count:
+            raise ValueError("Guard count does not match endpoint")
         self.socket_path = Path(socket_path).resolve()
         if not self.socket_path.parent.is_dir():
             raise ValueError(
@@ -563,6 +572,7 @@ class _KVCRService:
             compatibility_digest,
             heartbeat_timeout_seconds,
             startup_timeout_seconds,
+            instance=instance,
         )
         try:
             self._server = _ThreadingUnixServer(
@@ -570,6 +580,8 @@ class _KVCRService:
             )
             socket_stat = self.socket_path.stat(follow_symlinks=False)
             self._socket_identity = (socket_stat.st_dev, socket_stat.st_ino)
+            if instance is not None:
+                self._router = InstanceRouter(instance, self._server.fail)
         except BaseException:
             self._release_partial_construction()
             raise
@@ -581,6 +593,9 @@ class _KVCRService:
         if server is not None:
             with contextlib.suppress(OSError):
                 server.server_close()
+        if hasattr(self, "_socket_identity"):
+            with contextlib.suppress(OSError):
+                _unlink_if_identity(self.socket_path, self._socket_identity)
         with contextlib.suppress(BufferError, OSError):
             self._registry.close()
 
@@ -591,6 +606,8 @@ class _KVCRService:
         if self._server._fatal_error is not None:
             return 503, "service failed"
         now = time.monotonic()
+        if self._router is not None and now - self._router.last_progress > timeout:
+            return 503, "control router stalled"
         progress = self._server._last_progress
         if progress is not None and now - progress > timeout:
             return 503, "service stalled"
@@ -625,6 +642,8 @@ class _KVCRService:
         if self._closed:
             return
         first_error: BaseException | None = None
+        if self._router is not None:
+            self._router.close()
         try:
             self._server.close_connections()
         except OSError as error:
@@ -718,6 +737,9 @@ def _parse_pool_sizes_gb(value: str) -> tuple[int, ...]:
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse and validate the service's command line."""
     parser = argparse.ArgumentParser()
+    parser.add_argument("--instance-host")
+    parser.add_argument("--instance-port", type=int)
+    parser.add_argument("--private-base", type=int)
     parser.add_argument("--socket-path", required=True)
     parser.add_argument("--pool-dir", required=True)
     parser.add_argument("--guard-count", type=int, required=True)
@@ -760,6 +782,19 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=os.environ.get("KVCR_LOG_LEVEL", "INFO"),
     )
     args = parser.parse_args(argv)
+    args.instance = None
+    if args.instance_host is not None:
+        try:
+            args.instance = InstanceEndpoint(
+                args.instance_host,
+                args.instance_port if args.instance_port is not None else 17771,
+                args.private_base if args.private_base is not None else 27771,
+                args.guard_count,
+            )
+        except ValueError as error:
+            parser.error(str(error))
+    elif args.instance_port is not None or args.private_base is not None:
+        parser.error("instance ports require --instance-host")
     if args.guard_count < 1:
         parser.error("--guard-count must be at least 1")
     if args.health_port is not None and not 1 <= args.health_port <= 65535:
@@ -826,6 +861,7 @@ def main() -> None:
                     args.socket_path,
                     args.pool_dir,
                     guard_count=args.guard_count,
+                    instance=args.instance,
                     pool_sizes_bytes=args.pool_sizes_bytes,
                     compatibility_digest=args.compatibility_digest,
                     heartbeat_timeout_seconds=(

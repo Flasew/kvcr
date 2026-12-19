@@ -27,6 +27,7 @@ from ..config import (
     RemoteFWDramOptions,
 )
 from ..runtime.control_channels import KVCRServiceError, ZmqPeerControlChannel
+from ..runtime.instance import InstanceEndpoint, ShardChannel
 from ..runtime.core import _BlockRecord, _KVCRCore
 from ..types import BlockKey, PoolBlockLayouts
 from .memory import (
@@ -372,6 +373,7 @@ class _Guard:
         *,
         compatibility_digest: str,
         guard_index: int = 0,
+        instance: InstanceEndpoint | None = None,
         pool_sizes_bytes: tuple[int, ...],
         owner: _KVCRPoolOwner | None = None,
         refusing: Callable[[], bool] = lambda: False,
@@ -382,6 +384,7 @@ class _Guard:
             _MIN_HEARTBEAT_TIMEOUT_SECONDS <= heartbeat_timeout_seconds < float("inf")
         ):
             raise ValueError("KVCR Guard heartbeat timeout must be at least 1 s")
+        self._instance = instance
         self._spec = spec
         self._guard_index = guard_index
         # Owned here, not by the registry: one thread owns one pool group, so a
@@ -448,6 +451,10 @@ class _Guard:
         # Attaching is not thread-affine; done here so a failure surfaces
         # directly, with nothing to tear down.
         self._recovery.prepare()
+        # Fail before publishing the public listener if another instance in
+        # this namespace owns ANY private port. Claims reuse this same fd.
+        if self._instance is not None:
+            self._pool_lease.bind(self._instance.private_address(self._guard_index))
         self._thread.start()
 
     def claim(
@@ -769,6 +776,8 @@ class _Guard:
         All fallible work runs before the lease exists, and commit and refusal
         share one lock: a lease is never half-granted.
         """
+        if self._instance is not None and bind != self._instance.private_address(self._guard_index):
+            raise KVCRServiceError("Incorrect private control address for this Guard")
         listener, bound_here = self._pool_lease.bind(bind)
         granted_fd = -1
         try:
@@ -776,7 +785,10 @@ class _Guard:
             # from_shared_listener detaches its argument; give it a duplicate.
             duplicate = socket.socket(fileno=os.dup(listener.fileno()))
             try:
-                control = ZmqPeerControlChannel.from_shared_listener(duplicate)
+                if self._instance is None:
+                    control = ZmqPeerControlChannel.from_shared_listener(duplicate)
+                else:
+                    control = ShardChannel.standby(self._instance, self._guard_index, duplicate)
             except BaseException:
                 duplicate.close()
                 raise
