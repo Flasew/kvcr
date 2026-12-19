@@ -1,0 +1,238 @@
+diff --git a/examples/guard_direct/gd35/connector.py b/examples/guard_direct/gd35/connector.py
+--- a/examples/guard_direct/gd35/connector.py
++++ b/examples/guard_direct/gd35/connector.py
+@@ -3,6 +3,7 @@
+ """Adapt the direct connector to vLLM 0.35's native TP job and failure fences."""
+
+ import os
++import time
+
+ from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
+     OffloadingConnector,
+@@ -22,9 +23,14 @@
+     _host_hits = False
+     _input_gate = False
+     _shared_store_event = False
++    _fanout_state = None
++    _capture_reset_ns = 0
+
+     def __init__(self, vllm_config, role, kv_cache_config):
+         super().__init__(vllm_config, role, kv_cache_config)
++        if os.getenv("D35_DEFER_FANOUT") == "1" and self.connector_worker is not None:
++            self._require_single_agg("D35_DEFER_FANOUT")
++            self._fanout_state = "pending"
+         if os.getenv("D35_SHARED_STORE_EVENT") == "1":
+             self._enable_shared_store_event()
+         self._lazy_tables = os.getenv("D35_LAZY_TABLES") == "1"
+@@ -64,6 +70,25 @@
+             )
+             self._source_calls = self._linear_calls = self._linear_tokens = 0
+             print("DIRECT_HOST_HITS enabled", int(self._host_hits), flush=True)
++
++    def reset_capture_state(self):
++        super().reset_capture_state()
++        if self._fanout_state == "pending":
++            self._capture_reset_ns = time.monotonic_ns()
++
++    def on_kv_cache_ready(self):
++        super().on_kv_cache_ready()
++        if self._fanout_state is None:
++            return
++        if self._fanout_state != "pending":
++            raise RuntimeError("Repeated deferred fanout startup")
++        self._fanout_state = "failed"
++        # vLLM 0.35 has synchronized all preceding device work on this rank.
++        # Reject deferred graph capture and any attempt to start on demand.
++        if not self._capture_reset_ns or self.has_connector_metadata():
++            raise RuntimeError("Expected idle post-capture startup")
++        self.connector_worker.worker.initialize_fanout(self._capture_reset_ns)
++        self._fanout_state = "ready"
+
+     def shutdown(self):
+         handler = self._idle_store
+@@ -277,6 +302,8 @@
+                     meta._gd35_reader_offset_us = shift
+
+     def handle_preemptions(self, kv_connector_metadata):
++        if self._fanout_state not in (None, "ready"):
++            raise RuntimeError("Deferred fanout not ready before dispatch")
+         if self._store_handoff_failed:
+             raise RuntimeError("Cannot resume a failed Guard store handoff")
+         if self._overlap_meta is not None or self._reserved_meta is not None:
+diff --git a/examples/guard_direct/gd35/worker.py b/examples/guard_direct/gd35/worker.py
+--- a/examples/guard_direct/gd35/worker.py
++++ b/examples/guard_direct/gd35/worker.py
+@@ -132,6 +132,48 @@
+         return self.event
+
+
++def _fanout_handoff(config, layout):
++    """Agree before the eager branch can enter its first private collective."""
++    mode = os.getenv("D35_DEFER_FANOUT")
++    root = Path(os.environ["DIRECT_RUN_DIR"])
++    files = [root / f"fanout-mode-{i}" for i in range(4)]
++    if mode is None:
++        layout.wait_for_guard(config)
++        if any(path.exists() for path in files):
++            raise RuntimeError("Mismatched TP4 fanout configuration")
++        return None
++    single = config.extra_config.get("direct_mla_single", False)
++    family = config.extra_config.get("d35_family")
++    readers = os.getenv("D35_READERS", "0")
++    batching = os.getenv("D35_TP_BATCH", "0")
++    valid = (
++        mode in ("0", "1")
++        and single is True
++        and family == "glm53"
++        and os.getenv("D35_ROLE") == "agg"
++        and readers == "1"
++        and batching == "0"
++        and layout.device_index == config.parallel.rank
++        and all(
++            os.getenv(k, "0") == "0"
++            for k in ("D35_FIRST_RESTORE", "D35_FANOUT_HEADER", "D35_LATE_HEADER")
++        )
++    )
++    # run.py starts Guard only after all four atomic regions-*.json handoffs.
++    # Close our declaration first. No extra wait or communication channel.
++    record = json.dumps(
++        [mode, valid, single, family, readers, batching, layout.page_bytes]
++    )
++    with files[config.parallel.rank].open("x") as f:
++        f.write(record)
++    layout.wait_for_guard(config)
++    if any(not path.exists() or path.read_text() != record for path in files):
++        raise RuntimeError("Mismatched TP4 fanout configuration")
++    if not valid:
++        raise ValueError("Fanout experiment requires unmodified GLM aggregate readers")
++    return mode
++
++
+ class DirectIOActor(threading.Thread):
+     def __init__(
+         self,
+@@ -142,6 +184,7 @@
+         visibility=None,
+         device_setup=None,
+         endpoint=None,
++        fanout_mode=None,
+     ):
+         super().__init__(name="kvcr-direct-io", daemon=True)
+         self.config = config
+@@ -189,6 +232,7 @@
+         self.load_order = deque()
+         self.executor = None
+         self.fanout = None
++        self.fanout_mode = fanout_mode
+         self.readers = None
+         self.operation_jobs = {}
+         self.inventory = []
+@@ -949,6 +993,41 @@
+             self.idle_poll.wait_idle(self.client)
+         self.wakeup.clear()
+
++    def _construct_fanout(self, capture_ns=0, ready_ns=0):
++        """Construct exactly once. The unmodified constructor synchronizes its stream."""
++        import torch
++
++        rank = self.config.parallel.rank
++        if (
++            self.fanout is not None
++            or self.stop_requested.is_set()
++            or torch.cuda.current_device() != self.layout.device_index
++            or (self.fanout_mode == "1") != (0 < capture_ns < ready_ns)
++        ):
++            raise RuntimeError("Invalid private fanout startup")
++        before = torch.cuda.mem_get_info()[0]
++        start = time.monotonic_ns()
++        self.fanout = f = Fanout(rank, self.layout)
++        end = time.monotonic_ns()
++        after = torch.cuda.mem_get_info()[0]
++        device = torch.cuda.current_device()
++        size = self.layout.page_bytes
++        if not (
++            f.rank == rank == device == f.device == f.stream.device.index
++            and all(t.device.index == device for t in (f.rows, f.send, f.scratch))
++            and f.CHUNK == 8
++            and f.send.shape == (8, size // 8)
++            and f.scratch.shape == (32, size // 8)
++        ):
++            raise RuntimeError("Unexpected fanout device or allocation")
++        print(
++            f"DIRECT_FANOUT_INIT {rank} {self.fanout_mode} {os.getpid()} {device} "
++            f"{f.stream.device.index} {size} {f.CHUNK} {self.native_id} "
++            f"{threading.get_native_id()} {capture_ns} {ready_ns} {start} {end} "
++            f"{before} {after} END_FANOUT",
++            flush=True,
++        )
++
+     def run(self):
+         context = socket = None
+         try:
+@@ -966,7 +1045,10 @@
+                 else self._create_client()
+             )
+             if self.single:
+-                self.fanout = Fanout(self.config.parallel.rank, self.layout)
++                if self.fanout_mode is None:
++                    self.fanout = Fanout(self.config.parallel.rank, self.layout)
++                elif self.fanout_mode == "0":
++                    self._construct_fanout()
+                 if os.getenv("D35_READERS") == "1":
+                     from .readers import SharedReaders
+
+@@ -1066,9 +1148,9 @@
+
+     def __init__(self, config, kv_caches):
+         self.layout = PackedLayout(config, kv_caches)
+-        self.layout.wait_for_guard(config)
++        mode = _fanout_handoff(config, self.layout)
+         self.config = config
+-        self.actor = DirectIOActor(config, self.layout)
++        self.actor = DirectIOActor(config, self.layout, fanout_mode=mode)
+         if os.getenv("D35_PACK_ONCE") == "1":
+             if not self.actor.single or self.actor.owner is not low_owner:
+                 raise ValueError("D35_PACK_ONCE requires low-byte TP4 ownership")
+@@ -1086,6 +1168,42 @@
+             raise RuntimeError("Direct Guard I/O actor failed:\n" + self.actor.error)
+         if not self.actor.is_alive() and not self.actor.stop_requested.is_set():
+             raise RuntimeError("Direct Guard I/O actor stopped unexpectedly")
++
++    def initialize_fanout(self, capture_ns):
++        """Model thread, after device synchronization and before serving."""
++        import torch
++
++        ready_ns = time.monotonic_ns()
++        self._check()
++        a = self.actor
++        if (
++            a.fanout_mode != "1"
++            or a.fanout is not None
++            or not a.ready.is_set()
++            or a.stop_requested.is_set()
++            or self._active
++            or self._finished
++            or a.jobs
++            or a.load_order
++            or not a.incoming.empty()
++            or a.readers is None
++            or a.readers.active
++            or a.readers.closed
++            or a.readers.poisoned
++            or a.readers.jobs
++        ):
++            raise RuntimeError("Deferred fanout requires idle startup")
++
++        def initialize():
++            # Use the existing socket owner. All four devices must have cleared
++            # capture before any rank constructs its private NCCL group.
++            with torch.cuda.device(self.layout.device_index):
++                a.readers._barrier(b"post-capture-fanout")
++                a._construct_fanout(capture_ns, ready_ns)
++                a.readers._barrier(b"fanout-ready")
++
++        a.executor.submit(initialize).result(timeout=60)
++        self._check()
+
+     def submit_deferred_stores(self, rows, submit, meta):
+         if (

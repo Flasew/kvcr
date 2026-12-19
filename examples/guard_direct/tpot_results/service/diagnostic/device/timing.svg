@@ -1,0 +1,96 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1190" height="368" viewBox="0 0 1190 368" role="img">
+<title>Median paired device time inside and outside the graph</title>
+<rect width="1190" height="368" fill="white" />
+<text x="26" y="30" fill="#4e6675" font-family="DejaVu Sans,sans-serif" font-size="14" font-weight="bold" text-anchor="start">GLM-5.3   /   INSTRUMENTED DECODE    •    2 × TP4 GB200</text>
+<text x="1163" y="30" fill="#4e6675" font-family="DejaVu Sans,sans-serif" font-size="14" font-weight="bold" text-anchor="end">COLD PREFILL   57,171 FRESH POSITIONS/S PER PAIR</text>
+<text x="26" y="70" fill="#102c40" font-family="DejaVu Sans,sans-serif" font-size="26" font-weight="bold" text-anchor="start">Where does the extra time fall?</text>
+<text x="1163" y="69" fill="#4e6675" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="normal" text-anchor="end">Median paired difference (µs)    •    Positive means the first run took longer.</text>
+<text x="26" y="140" fill="#102c40" font-family="DejaVu Sans,sans-serif" font-size="17" font-weight="bold" text-anchor="start">Comparison</text>
+<text x="495" y="107" fill="#102c40" font-family="DejaVu Sans,sans-serif" font-size="17" font-weight="bold" text-anchor="middle">All matches</text>
+<text x="317" y="140" fill="#4e6675" font-family="DejaVu Sans,sans-serif" font-size="15" font-weight="bold" text-anchor="end">n</text>
+<text x="610" y="140" fill="#045f78" font-family="DejaVu Sans,sans-serif" font-size="15" font-weight="bold" text-anchor="end">Inside</text>
+<text x="693" y="140" fill="#b24c1c" font-family="DejaVu Sans,sans-serif" font-size="15" font-weight="bold" text-anchor="end">Outside</text>
+<text x="351.0" y="140" fill="#4e6675" font-family="DejaVu Sans,sans-serif" font-size="14" font-weight="normal" text-anchor="middle">−100</text>
+<line x1="351.0" y1="153" x2="351.0" y2="323" stroke-width="1" stroke="#cbd9e0" />
+<text x="406.0" y="140" fill="#4e6675" font-family="DejaVu Sans,sans-serif" font-size="14" font-weight="normal" text-anchor="middle">0</text>
+<line x1="406.0" y1="153" x2="406.0" y2="323" stroke-width="1.5" stroke="#4e6675" />
+<text x="461.0" y="140" fill="#4e6675" font-family="DejaVu Sans,sans-serif" font-size="14" font-weight="normal" text-anchor="middle">100</text>
+<line x1="461.0" y1="153" x2="461.0" y2="323" stroke-width="1" stroke="#cbd9e0" />
+<text x="516.0" y="140" fill="#4e6675" font-family="DejaVu Sans,sans-serif" font-size="14" font-weight="normal" text-anchor="middle">200</text>
+<line x1="516.0" y1="153" x2="516.0" y2="323" stroke-width="1" stroke="#cbd9e0" />
+<text x="26" y="182" fill="#102c40" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="normal" text-anchor="start">Deferred − Mooncake</text>
+<text x="317" y="182" fill="#4e6675" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="normal" text-anchor="end">31</text>
+<line x1="406" y1="171" x2="538.19" y2="171" stroke-width="3" stroke="#045f78" />
+<circle cx="538.19" cy="171" r="4" fill="#045f78" />
+<text x="610" y="182" fill="#045f78" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">+240</text>
+<line x1="406" y1="183" x2="410.76" y2="183" stroke-width="3" stroke="#b24c1c" />
+<circle cx="410.76" cy="183" r="4" fill="#b24c1c" />
+<text x="693" y="182" fill="#b24c1c" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">+9</text>
+<text x="26" y="224" fill="#102c40" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="normal" text-anchor="start">Usual − Mooncake</text>
+<text x="317" y="224" fill="#4e6675" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="normal" text-anchor="end">26</text>
+<line x1="406" y1="213" x2="450.05" y2="213" stroke-width="3" stroke="#045f78" />
+<circle cx="450.05" cy="213" r="4" fill="#045f78" />
+<text x="610" y="224" fill="#045f78" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">+80</text>
+<line x1="406" y1="225" x2="410.2" y2="225" stroke-width="3" stroke="#b24c1c" />
+<circle cx="410.2" cy="225" r="4" fill="#b24c1c" />
+<text x="693" y="224" fill="#b24c1c" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">+8</text>
+<text x="26" y="266" fill="#102c40" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="normal" text-anchor="start">Deferred − usual</text>
+<text x="317" y="266" fill="#4e6675" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="normal" text-anchor="end">28</text>
+<line x1="406" y1="255" x2="400.1" y2="255" stroke-width="3" stroke="#045f78" />
+<circle cx="400.1" cy="255" r="4" fill="#045f78" />
+<text x="610" y="266" fill="#045f78" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">−11</text>
+<line x1="406" y1="267" x2="405.87" y2="267" stroke-width="3" stroke="#b24c1c" />
+<circle cx="405.87" cy="267" r="4" fill="#b24c1c" />
+<text x="693" y="266" fill="#b24c1c" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">−0.2</text>
+<text x="26" y="308" fill="#102c40" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="normal" text-anchor="start">First restore − Mooncake</text>
+<text x="317" y="308" fill="#4e6675" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="normal" text-anchor="end">18</text>
+<line x1="406" y1="297" x2="396.42" y2="297" stroke-width="3" stroke="#045f78" />
+<circle cx="396.42" cy="297" r="4" fill="#045f78" />
+<text x="610" y="308" fill="#045f78" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">−17</text>
+<line x1="406" y1="309" x2="409.19" y2="309" stroke-width="3" stroke="#b24c1c" />
+<circle cx="409.19" cy="309" r="4" fill="#b24c1c" />
+<text x="693" y="308" fill="#b24c1c" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">+6</text>
+<text x="938" y="107" fill="#102c40" font-family="DejaVu Sans,sans-serif" font-size="17" font-weight="bold" text-anchor="middle">Separated from prefill and restores</text>
+<text x="760" y="140" fill="#4e6675" font-family="DejaVu Sans,sans-serif" font-size="15" font-weight="bold" text-anchor="end">n</text>
+<text x="1053" y="140" fill="#045f78" font-family="DejaVu Sans,sans-serif" font-size="15" font-weight="bold" text-anchor="end">Inside</text>
+<text x="1136" y="140" fill="#b24c1c" font-family="DejaVu Sans,sans-serif" font-size="15" font-weight="bold" text-anchor="end">Outside</text>
+<text x="794.0" y="140" fill="#4e6675" font-family="DejaVu Sans,sans-serif" font-size="14" font-weight="normal" text-anchor="middle">−100</text>
+<line x1="794.0" y1="153" x2="794.0" y2="323" stroke-width="1" stroke="#cbd9e0" />
+<text x="849.0" y="140" fill="#4e6675" font-family="DejaVu Sans,sans-serif" font-size="14" font-weight="normal" text-anchor="middle">0</text>
+<line x1="849.0" y1="153" x2="849.0" y2="323" stroke-width="1.5" stroke="#4e6675" />
+<text x="904.0" y="140" fill="#4e6675" font-family="DejaVu Sans,sans-serif" font-size="14" font-weight="normal" text-anchor="middle">100</text>
+<line x1="904.0" y1="153" x2="904.0" y2="323" stroke-width="1" stroke="#cbd9e0" />
+<text x="959.0" y="140" fill="#4e6675" font-family="DejaVu Sans,sans-serif" font-size="14" font-weight="normal" text-anchor="middle">200</text>
+<line x1="959.0" y1="153" x2="959.0" y2="323" stroke-width="1" stroke="#cbd9e0" />
+<text x="760" y="182" fill="#4e6675" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="normal" text-anchor="end">16</text>
+<line x1="849" y1="171" x2="982.94" y2="171" stroke-width="3" stroke="#045f78" />
+<circle cx="982.94" cy="171" r="4" fill="#045f78" />
+<text x="1053" y="182" fill="#045f78" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">+244</text>
+<line x1="849" y1="183" x2="853.96" y2="183" stroke-width="3" stroke="#b24c1c" />
+<circle cx="853.96" cy="183" r="4" fill="#b24c1c" />
+<text x="1136" y="182" fill="#b24c1c" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">+9</text>
+<text x="760" y="224" fill="#4e6675" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="normal" text-anchor="end">17</text>
+<line x1="849" y1="213" x2="894.06" y2="213" stroke-width="3" stroke="#045f78" />
+<circle cx="894.06" cy="213" r="4" fill="#045f78" />
+<text x="1053" y="224" fill="#045f78" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">+82</text>
+<line x1="849" y1="225" x2="851.68" y2="225" stroke-width="3" stroke="#b24c1c" />
+<circle cx="851.68" cy="225" r="4" fill="#b24c1c" />
+<text x="1136" y="224" fill="#b24c1c" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">+5</text>
+<text x="760" y="266" fill="#4e6675" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="normal" text-anchor="end">18</text>
+<line x1="849" y1="255" x2="843.1" y2="255" stroke-width="3" stroke="#045f78" />
+<circle cx="843.1" cy="255" r="4" fill="#045f78" />
+<text x="1053" y="266" fill="#045f78" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">−11</text>
+<line x1="849" y1="267" x2="848.94" y2="267" stroke-width="3" stroke="#b24c1c" />
+<circle cx="848.94" cy="267" r="4" fill="#b24c1c" />
+<text x="1136" y="266" fill="#b24c1c" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">−0.1</text>
+<text x="760" y="308" fill="#4e6675" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="normal" text-anchor="end">10</text>
+<line x1="849" y1="297" x2="804.53" y2="297" stroke-width="3" stroke="#045f78" />
+<circle cx="804.53" cy="297" r="4" fill="#045f78" />
+<text x="1053" y="308" fill="#045f78" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">−81</text>
+<line x1="849" y1="309" x2="851.31" y2="309" stroke-width="3" stroke="#b24c1c" />
+<circle cx="851.31" cy="309" r="4" fill="#b24c1c" />
+<text x="1136" y="308" fill="#b24c1c" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">+4</text>
+<line x1="24" y1="152" x2="1163" y2="152" stroke-width="1" stroke="#cbd9e0" />
+<line x1="24" y1="282" x2="1163" y2="282" stroke-width="1" stroke="#cbd9e0" />
+<text x="26" y="352" fill="#4e6675" font-family="DejaVu Sans,sans-serif" font-size="15" font-weight="normal" text-anchor="start">Both panels use the same scale. Each comparison selects its own matched steps. The final row uses a separate Mooncake run.</text>
+</svg>

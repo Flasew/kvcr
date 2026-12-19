@@ -4,6 +4,8 @@
 
 [Full serving comparison](../README.md) · [Pilot clients](clients.csv) · [Per-replica checks](activation.csv) · [Wall time](timing.csv)
 
+**Most of the matched decode gap was [inside the CUDA graph](device/README.md).** With the usual Guard setup we measured a median 80 µs more in replay and 8 µs more outside it across 26 matched steps. These instrumented replays are separate from the throughput results.
+
 **The [six-run replication](replica/README.md) split the two comparisons with Mooncake.** The change gained 0.26% and 0.66% against unchanged Guard, with higher weighted TPOT in both runs. The earlier pilot follows.
 
 **One real restore beat the immediately preceding Mooncake run by 1.64%**, 215.29 versus 211.81 output tokens/s. Median time per output token (TPOT) worsened by 8.13 ms. Mooncake’s rate was the lowest among five controls, and the two unchanged Guard runs averaged 216.35. This one pair does not establish a repeatable speedup.
