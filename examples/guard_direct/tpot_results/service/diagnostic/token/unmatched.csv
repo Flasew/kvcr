@@ -1,0 +1,12 @@
+campaign,phase,cold_pair_tok_s,windows,cases,positions,median_us
+standard,neither,57171,37,23,281,8209.44
+standard,natural,57171,7,7,133,7829.15
+standard,control,57171,30,22,331,7815.71
+pilot,neither,57171,3,2,36,8099.69
+pilot,natural,57171,3,2,42,7824.93
+pilot,first,57171,2,2,13,8525.19
+pilot,both,57171,1,1,14,7819.93
+pilot,control,57171,4,2,44,7781.61
+fresh,first,57171,6,4,34,8747.22
+fresh,both,57171,1,1,14,7782.80
+fresh,control,57171,6,4,83,7787.80

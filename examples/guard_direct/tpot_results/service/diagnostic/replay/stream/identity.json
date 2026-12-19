@@ -1,0 +1,10 @@
+{
+  "files": {
+    "examples/guard_direct/gd35/readers.py": "0693ff2a5e17c2031e0a2bdc357e488ade25b13536d090e4bac0478ffeb99782"
+  },
+  "inputs": {
+    "examples/guard_direct/gd35/readers.py": "c9d93bea57c0d82d8557b497432ce57ced986a6a3928f476d2e6095d76bbccdb"
+  },
+  "plan": "d1dbdfa0fe60938b53fcdb88048b174df889138c7e09f920bf2cab91a6b4723c",
+  "sha256": "ecdc0a5e5007eaa0b9b9a8700760bba1abdebc6c7033a298cbd2e42e691d09f3"
+}

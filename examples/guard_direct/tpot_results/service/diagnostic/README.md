@@ -4,6 +4,11 @@
 
 [Full serving comparison](../README.md) · [Pilot clients](clients.csv) · [Per-replica checks](activation.csv) · [Wall time](timing.csv)
 
+**[Four more pairs](replay/README.md) put the forced restore behind Mooncake by 1.16% on average.** Two wins did not offset the losses. Even the best leave-one-pair-out mean was negative. Sharing one CUDA stream averaged 5.35 output tokens/s behind Mooncake in two separate pairs.
+
+- [Matched inputs](token/README.md) narrow the historical comparison to identical prompts, generated prefixes and single-decoder positions. Only three requests contributed exact matches before the natural fallback. The new forced restore had no exact matches to its own control under these criteria.
+- [Page migration](migration/README.md) occupied more of Guard’s serving time. On the earlier 24 pairs, excess wait samples were nearly uncorrelated with the throughput difference. Comparing individual episodes with the slower replica helps distinguish a pause that delayed the client from one hidden by other work.
+
 **The [queue and warmup experiments](queues/README.md) did not produce a consistent win.** The gap persisted with 32 CUDA connections on both stacks. Warming a full private exchange before serving won one of two pairs and increased weighted TPOT in both.
 
 **Most of the matched decode gap was [inside the CUDA graph](device/README.md).** With the usual Guard setup we measured a median 80 µs more in replay and 8 µs more outside it across 26 matched steps. These instrumented replays are separate from the throughput results.

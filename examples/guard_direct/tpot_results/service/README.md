@@ -6,7 +6,9 @@
 
 The same build had led by 0.50 tokens/s in the original comparison. Across all 24 pairs it won 14 and averaged 0.23 tokens/s behind. That combined number is descriptive. We used the original results to choose a configuration and reserved the fresh pairs to test it.
 
-The [first real restore pilot](diagnostic/README.md) beat one Mooncake control by 1.64%. In [six fresh runs](diagnostic/replica/README.md) the two orders gave different results. The two comparisons against Mooncake were −3.09% and +0.65%. The change improved throughput in both comparisons with unchanged Guard, but it raised token-weighted TPOT by 5.92 ms on average. The [timing breakdown](diagnostic/exposure.svg) explains how more tokens can land in long prefill rounds.
+**A forced owner restore did not replicate the pilot gain.** In [four new pairs](diagnostic/replay/README.md), Guard won twice and lost 2.50 tokens/s on average. Its mean weighted TPOT rose 0.47 ms. Moving the first eligible restore to the existing TP4 owner path therefore stays experimental. Sharing one delivery stream also lost both comparisons. The [input-matched analysis](diagnostic/token/README.md) and [host memory measurements](diagnostic/migration/README.md) examine two possible sources of delay.
+
+The [original pilot](diagnostic/README.md) led one Mooncake control by 1.64%. In [the first replication](diagnostic/replica/README.md) the two comparisons were −3.09% and +0.65%. The [timing breakdown](diagnostic/exposure.svg) explains how more tokens can land in long prefill rounds.
 
 ![Guard minus Mooncake with matched 95% intervals for output throughput, median time per token and two measures of first-token latency](overview.svg)
 

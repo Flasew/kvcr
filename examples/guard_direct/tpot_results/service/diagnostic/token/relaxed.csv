@@ -1,0 +1,7 @@
+campaign,phase,cold_pair_tok_s,matches,guard_cases,moon_cases,guard_requests,moon_requests,exact,guard_slower,median_delta_us
+standard,neither,57171,72,14,14,8,8,26,72,380.05
+standard,natural,57171,33,5,6,5,3,14,24,16.80
+pilot,first,57171,0,0,0,0,0,0,0,
+pilot,both,57171,0,0,0,0,0,0,0,
+fresh,first,57171,8,3,3,2,2,0,8,640.50
+fresh,both,57171,3,1,2,1,2,0,1,-17.50

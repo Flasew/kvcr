@@ -1,0 +1,15 @@
+cold_pair_tok_s,worker,backing,mode,page_bytes,pmd_bytes,eligible,collapse_errno,visible
+57171,0,tmpfs,untouched,65536,536870912,0,22,0
+57171,0,tmpfs,touch,65536,536870912,0,22,0
+57171,0,tmpfs,populate,65536,536870912,0,22,0
+57171,0,memfd,untouched,65536,536870912,0,22,0
+57171,0,memfd,touch,65536,536870912,0,22,0
+57171,0,memfd,populate,65536,536870912,0,22,0
+57171,0,anon_private,touch,65536,536870912,1,0,1
+57171,1,tmpfs,untouched,65536,536870912,0,22,0
+57171,1,tmpfs,touch,65536,536870912,0,22,0
+57171,1,tmpfs,populate,65536,536870912,0,22,0
+57171,1,memfd,untouched,65536,536870912,0,22,0
+57171,1,memfd,touch,65536,536870912,0,22,0
+57171,1,memfd,populate,65536,536870912,0,22,0
+57171,1,anon_private,touch,65536,536870912,1,0,1

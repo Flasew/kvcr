@@ -1,0 +1,62 @@
+diff --git a/examples/guard_direct/gd35/readers.py b/examples/guard_direct/gd35/readers.py
+--- a/examples/guard_direct/gd35/readers.py
++++ b/examples/guard_direct/gd35/readers.py
+@@ -98,7 +98,10 @@
+         self.size = local.size
+         self.gpu = local.gpu
+         self.capacity = local.host.count
+-        self.cuda = _Cuda(self.device)
++        # Native readers use private completion events. Only the H2D queue
++        # is shared with owner deliveries. Fills remain on their own stream.
++        share = os.getenv("D35_SHARE_DELIVERY_STREAM")
++        self.cuda = local.cuda if share == "1" else _Cuda(self.device)
+         self.connections = ExitStack()
+         self.attachments = []
+         self.addresses = {rank: local.addr}
+@@ -142,6 +145,31 @@
+         self.kernel = None
+         if self.submitter is None and os.getenv("D35_NATIVE_EVENT_SPIN", "0") != "0":
+             raise ValueError("Native event spin requires native DMA")
++        phase = b"pinned"
++        if share is not None:
++            streams = (
++                local.cuda.streams["fill"],
++                local.cuda.streams["deliver"],
++                self.cuda.streams["deliver"],
++            )
++            fill, deliver, reader = (s.cuda_stream for s in streams)
++            if not (
++                share in ("0", "1")
++                and os.getenv("D35_ROLE") == "agg"
++                and os.getenv("D35_FAMILY") == "glm53"
++                and self.owner is low_owner
++                and self.submitter is not None
++                and self.blocking
++                and self.burst == self.drain == 32
++                and all(
++                    s.device.index == self.device == rank and s.cuda_stream
++                    for s in streams
++                )
++                and fill not in (deliver, reader)
++                and (deliver == reader) == (share == "1")
++            ):
++                raise ValueError("Expected GLM TP4 native blocking delivery streams")
++            phase += share.encode()
+         try:
+             self.peers = _connect(rank, self.connections)
+             self._map(local)
+@@ -162,7 +190,13 @@
+                 )
+                 if self.sm_percent != 100:
+                     self.split = _Split(self.cuda, self.kernel, self.sm_percent)
+-            self._barrier(b"pinned")
++            self._barrier(phase)
++            if share is not None:
++                print(
++                    f"DIRECT_DELIVERY_STREAM {rank} {share} {os.getpid()} "
++                    f"{self.device} {fill} {deliver} {reader} END_DELIVERY_STREAM",
++                    flush=True,
++                )
+         except BaseException:
+             self.close()
+             raise
