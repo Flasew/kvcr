@@ -1,0 +1,2 @@
+case,replica,cold_pair_tok_s,store_step,preempt_step,restore_step,restart_step,stored_pages,recomputed_suppressed,owner,gpu_pages,restored_pages,elapsed_ms,store_job,restore_job,cleanup_before_restore_ms
+p3r,1,57171,62,64,65,67,1,1,1,285,33,144.011578,98,99,10.503378

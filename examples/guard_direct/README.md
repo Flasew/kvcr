@@ -5,6 +5,10 @@ SPDX-License-Identifier: Apache-2.0
 
 # Direct Guard for GLM-5.3 on vLLM 0.35.0
 
+The [aggregate serving comparison](tpot_results/service/README.md)
+measures the impact of the restore queue and shared store events on
+throughput, time per output token and both first-token clocks.
+
 See [restore queue controls](RESTORE.md) for optional native DMA and
 local LRU settings and the four-host transfer tests.
 
