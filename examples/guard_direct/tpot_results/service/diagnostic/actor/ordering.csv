@@ -1,0 +1,45 @@
+study,case,control,cold_pair_tok_s,order,guard_cache,moon_cache,steps,guard_minus_moon_us,rate_delta
+Original Guard R′,n2r,n2z,57171,RZ,warm+warm,warm+warm,29,266.528,1.5934582312104624
+Original Guard R′,n3r,n3z,57171,ZR,warm+warm,warm+warm,40,384.288,-0.23049246606794327
+Original Guard R′,n4r,n4z,57171,ZR,warm+warm,warm+warm,22,462.832,0.9582940361073895
+Original Guard R′,n5r,n5z,57171,RZ,warm+warm,warm+warm,15,663.617,-3.370850894492719
+Original Guard R′,n6r,n6z,57171,RZ,warm+warm,warm+warm,19,298.016,-0.7092771905419113
+Original Guard R′,n7r,n7z,57171,ZR,warm+warm,warm+warm,20,446.288,2.2380481268017434
+Original Guard R′,p2r,p2z,57171,ZR,warm+warm,warm+warm,22,655.473,-1.9137872308045303
+Original Guard R′,p3r,p3z,57171,RZ,warm+warm,warm+warm,24,459.714,4.701552072190992
+Original Guard R′,p4r,p4z,57171,RZ,warm+warm,warm+warm,17,420.641,1.060328340321803
+Original Guard R′,p5r,p5z,57171,ZR,warm+warm,warm+warm,37,372.544,0.5482100418869038
+Original Guard R′,p6r,p6z,57171,ZR,warm+warm,warm+warm,19,342.464,1.383925992335918
+Original Guard R′,p7r,p7z,57171,RZ,warm+warm,warm+warm,16,359.475,-0.20559568110257942
+Original Guard R′,52r,52z,57171,ZR,warm+warm,warm+warm,22,510.304,-4.516764503541054
+Original Guard R′,53r,53z,57171,RZ,warm+warm,warm+warm,12,634.144,-6.862348492600319
+Original Guard R′,54r,54z,57171,RZ,warm+warm,warm+warm,23,396.672,-0.35777631293248646
+Original Guard R′,55r,55z,57171,ZR,warm+warm,warm+warm,12,363.184,2.8580159266709018
+Original Guard R′,56r,56z,57171,ZR,warm+warm,warm+warm,14,308.128,-6.15305687502422
+Original Guard R′,57r,57z,57171,RZ,warm+warm,warm+warm,17,220.128,0.49254132045862775
+Original Guard R′,62r,62z,57171,RZ,warm+warm,warm+warm,12,561.105,0.9190330440238199
+Original Guard R′,63r,63z,57171,ZR,warm+warm,warm+warm,20,438.402,1.6776205718946073
+Original Guard R′,64r,64z,57171,ZR,warm+warm,warm+warm,33,332.128,0.058355120691800266
+Original Guard R′,65r,65z,57171,RZ,warm+warm,warm+warm,21,487.361,-4.913406262631753
+Original Guard R′,66r,66z,57171,RZ,warm+warm,warm+warm,26,212.785,3.8523164176031344
+Original Guard R′,67r,67z,57171,ZR,warm+warm,warm+warm,14,333.889,1.3444406963194808
+One copy stream,41r,41z,57171,ZR,warm+warm,warm+warm,32,1793.718,-6.457377812390604
+One copy stream,42r,42z,57171,RZ,warm+warm,warm+warm,26,420.817,-4.244490232633268
+First owner transfer,43r,43z,57171,RZ,warm+warm,warm+warm,27,205.377,1.5010017158743665
+First owner transfer,44r,44z,57171,ZR,warm+warm,warm+warm,38,1109.3,-4.421241978207405
+First owner transfer,45r,45z,57171,ZR,warm+warm,warm+warm,22,425.792,1.8500234741844395
+First owner transfer,46r,46z,57171,RZ,warm+warm,warm+warm,47,189.09,-8.92529228092468
+Adaptive placement,47r,47z,57171,RZ,warm+warm,warm+warm,22,392.673,-2.6376020098190907
+Adaptive placement,48r,48z,57171,ZR,warm+warm,warm+warm,9,272.608,-4.769136537568244
+Adaptive placement,49r,49z,57171,RZ,warm+warm,warm+warm,16,464.786,-0.014350796342768035
+Adaptive placement,50r,50z,57171,ZR,warm+warm,warm+warm,16,227.84,4.815638014962246
+Early short prefill,74r,74z,57171,RZ,warm+warm,warm+warm,26,125.808,5.9202427728591545
+Early short prefill,75r,75z,57171,ZR,warm+warm,warm+warm,22,213.505,-2.226080985757875
+Early short prefill,76r,76z,57171,ZR,warm+warm,warm+warm,26,369.041,-2.1633000914531237
+Early short prefill,77r,77z,57171,RZ,warm+warm,warm+warm,14,219.185,-5.4779391296602284
+Early short prefill,78r,78z,57171,RZ,warm+warm,warm+warm,44,344.609,0.8220173171814054
+Early short prefill,79r,79z,57171,ZR,warm+warm,warm+warm,12,-27.215,2.7913730279049105
+Both restore changes,80r,80z,57171,ZR,warm+warm,warm+warm,19,458.689,-3.9916062178312472
+Both restore changes,81r,81z,57171,RZ,warm+warm,warm+warm,19,47.457,-2.4508413064623653
+Both restore changes,68r,68z,57171,RZ,warm+warm,warm+warm,19,158.496,-1.513768166611726
+Both restore changes,69r,69z,57171,ZR,warm+warm,warm+warm,16,-129.441,1.9372770582032786

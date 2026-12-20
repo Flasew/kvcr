@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="990" height="324" viewBox="0 0 990 324" role="img" aria-label="Guard took longer regardless of stack order in 24 original baseline pairs.">
+<rect width="990" height="324" fill="white"/><g font-family="DejaVu Sans, sans-serif" fill="#17314b">
+<text x="24" y="36" font-size="25" text-anchor="start" font-weight="700">Isolated decode steps took longer on Guard in both orders</text>
+<text x="24" y="64" font-size="16" text-anchor="start" font-weight="400">Original Guard on two TP4 replicas   /   24 pairs   /   Cold prefill reference 57,171 fresh positions/s</text>
+<path d="M225.0 91V226" stroke="#bccbd7"/>
+<text x="225.0" y="246" font-size="15" text-anchor="middle" font-weight="400">0</text>
+<path d="M325.8571428571429 91V226" stroke="#bccbd7"/>
+<text x="325.8571428571429" y="246" font-size="15" text-anchor="middle" font-weight="400">100</text>
+<path d="M426.7142857142857 91V226" stroke="#bccbd7"/>
+<text x="426.7142857142857" y="246" font-size="15" text-anchor="middle" font-weight="400">200</text>
+<path d="M527.5714285714286 91V226" stroke="#bccbd7"/>
+<text x="527.5714285714286" y="246" font-size="15" text-anchor="middle" font-weight="400">300</text>
+<path d="M628.4285714285714 91V226" stroke="#bccbd7"/>
+<text x="628.4285714285714" y="246" font-size="15" text-anchor="middle" font-weight="400">400</text>
+<path d="M729.2857142857142 91V226" stroke="#bccbd7"/>
+<text x="729.2857142857142" y="246" font-size="15" text-anchor="middle" font-weight="400">500</text>
+<path d="M830.1428571428571 91V226" stroke="#bccbd7"/>
+<text x="830.1428571428571" y="246" font-size="15" text-anchor="middle" font-weight="400">600</text>
+<path d="M931.0 91V226" stroke="#bccbd7"/>
+<text x="931.0" y="246" font-size="15" text-anchor="middle" font-weight="400">700</text>
+<text x="24" y="127" font-size="17" text-anchor="start" font-weight="700">Guard first</text>
+<circle cx="439.60887142857143" cy="121" r="5.8" fill="#2367ab"/>
+<circle cx="447.0148114285714" cy="108" r="5.8" fill="#2367ab"/>
+<circle cx="493.81252571428575" cy="121" r="5.8" fill="#2367ab"/>
+<circle cx="525.5704228571428" cy="121" r="5.8" fill="#2367ab"/>
+<circle cx="587.5562142857143" cy="121" r="5.8" fill="#2367ab"/>
+<circle cx="625.0720457142858" cy="121" r="5.8" fill="#2367ab"/>
+<circle cx="649.2464942857143" cy="121" r="5.8" fill="#2367ab"/>
+<circle cx="688.6544057142858" cy="121" r="5.8" fill="#2367ab"/>
+<circle cx="716.53838" cy="121" r="5.8" fill="#2367ab"/>
+<circle cx="790.9144714285715" cy="121" r="5.8" fill="#2367ab"/>
+<circle cx="864.57952" cy="121" r="5.8" fill="#2367ab"/>
+<circle cx="894.3051457142857" cy="121" r="5.8" fill="#2367ab"/>
+<text x="24" y="200" font-size="17" text-anchor="start" font-weight="700">Mooncake first</text>
+<circle cx="535.7690971428572" cy="194" r="5.8" fill="#008676"/>
+<circle cx="559.9748114285715" cy="194" r="5.8" fill="#008676"/>
+<circle cx="561.7509057142858" cy="181" r="5.8" fill="#008676"/>
+<circle cx="570.3994057142856" cy="207" r="5.8" fill="#008676"/>
+<circle cx="591.2970057142857" cy="194" r="5.8" fill="#008676"/>
+<circle cx="600.7372342857143" cy="181" r="5.8" fill="#008676"/>
+<circle cx="612.5818971428571" cy="194" r="5.8" fill="#008676"/>
+<circle cx="667.1597314285714" cy="194" r="5.8" fill="#008676"/>
+<circle cx="675.1133257142857" cy="181" r="5.8" fill="#008676"/>
+<circle cx="691.7991314285714" cy="194" r="5.8" fill="#008676"/>
+<circle cx="739.6780342857143" cy="194" r="5.8" fill="#008676"/>
+<circle cx="886.09134" cy="194" r="5.8" fill="#008676"/>
+<text x="578" y="273" font-size="16" text-anchor="middle" font-weight="700">Guard minus Mooncake per step (µs)</text>
+<text x="24" y="307" font-size="15" text-anchor="start" font-weight="400">Each dot is one pair’s median difference between matched scheduler intervals. Both stacks loaded cached settings.</text>
+</g></svg>

@@ -1,0 +1,15 @@
+{
+  "branch": "guard-agg-tp4",
+  "files": {
+    "examples/guard_direct/gd35/connector.py": "0e76100eb3ac0280c9a578157d9bed3ff8d95c96de55e09394c3b6db9962db94",
+    "examples/guard_direct/gd35/worker.py": "d428fe3674c8cc72f5f98c042cb3a3f36e5642d32cee05da0f588930942441b6"
+  },
+  "inputs": {
+    "examples/guard_direct/gd35/connector.py": "7cc82671fe2d3ff3eb40b98da2353fd65561723a59b8ee0e7d4045c89b15a85d",
+    "examples/guard_direct/gd35/worker.py": "a0370418d0fc41339434782d8923302c01e8e0e0283249a8c0ecbf8d37ddf688"
+  },
+  "revision": "1d584f5d68b05a71b067d2655689ae1fb119fa59",
+  "sha256": "fe1fc61179e03b53d2f02d620e265c24ff314426ef521f98bbf24d22b434e5ed",
+  "source_sha256": "05d2b30993942e549f404bc9fe4f6879743f06786be6c71dd4aa824ab76c9a2e",
+  "tree": "6f48403b02f70ec9b782d89c7080ebd84a9da647"
+}

@@ -1,0 +1,277 @@
+diff --git a/examples/guard_direct/gd35/connector.py b/examples/guard_direct/gd35/connector.py
+--- a/examples/guard_direct/gd35/connector.py
++++ b/examples/guard_direct/gd35/connector.py
+@@ -3,6 +3,7 @@
+ """Adapt the direct connector to vLLM 0.35's native TP job and failure fences."""
+
+ import os
++import time
+
+ from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
+     OffloadingConnector,
+@@ -22,9 +23,14 @@
+     _host_hits = False
+     _input_gate = False
+     _shared_store_event = False
++    _actor_state = None
++    _capture_reset_ns = 0
+
+     def __init__(self, vllm_config, role, kv_cache_config):
+         super().__init__(vllm_config, role, kv_cache_config)
++        if os.getenv("D35_DEFER_ACTOR") == "1" and self.connector_worker is not None:
++            self._require_single_agg("D35_DEFER_ACTOR")
++            self._actor_state = "pending"
+         if os.getenv("D35_SHARED_STORE_EVENT") == "1":
+             self._enable_shared_store_event()
+         self._lazy_tables = os.getenv("D35_LAZY_TABLES") == "1"
+@@ -64,6 +70,25 @@
+             )
+             self._source_calls = self._linear_calls = self._linear_tokens = 0
+             print("DIRECT_HOST_HITS enabled", int(self._host_hits), flush=True)
++
++    def reset_capture_state(self):
++        super().reset_capture_state()
++        if self._actor_state == "pending":
++            self._capture_reset_ns = time.monotonic_ns()
++
++    def on_kv_cache_ready(self):
++        super().on_kv_cache_ready()
++        if self._actor_state is None:
++            return
++        if self._actor_state != "pending":
++            raise RuntimeError("Repeated deferred actor startup")
++        self._actor_state = "failed"
++        # vLLM 0.35 has synchronized all preceding device work on this rank.
++        # Reject deferred graph capture and any attempt to start on demand.
++        if not self._capture_reset_ns or self.has_connector_metadata():
++            raise RuntimeError("Expected idle post-capture startup")
++        self.connector_worker.worker.initialize_actor(self._capture_reset_ns)
++        self._actor_state = "ready"
+
+     def shutdown(self):
+         handler = self._idle_store
+@@ -277,6 +302,8 @@
+                     meta._gd35_reader_offset_us = shift
+
+     def handle_preemptions(self, kv_connector_metadata):
++        if self._actor_state not in (None, "ready"):
++            raise RuntimeError("Deferred actor not ready before dispatch")
+         if self._store_handoff_failed:
+             raise RuntimeError("Cannot resume a failed Guard store handoff")
+         if self._overlap_meta is not None or self._reserved_meta is not None:
+diff --git a/examples/guard_direct/gd35/worker.py b/examples/guard_direct/gd35/worker.py
+--- a/examples/guard_direct/gd35/worker.py
++++ b/examples/guard_direct/gd35/worker.py
+@@ -132,7 +132,63 @@
+         return self.event
+
+
++def _actor_handoff(config, layout):
++    """Agree before the eager branch can enter its first private collective."""
++    mode = os.getenv("D35_DEFER_ACTOR")
++    root = Path(os.environ["DIRECT_RUN_DIR"])
++    files = [root / f"actor-mode-{i}" for i in range(4)]
++    if mode is None:
++        layout.wait_for_guard(config)
++        if any(path.exists() for path in files):
++            raise RuntimeError("Mismatched TP4 actor configuration")
++        return None
++    single = config.extra_config.get("direct_mla_single", False)
++    family = config.extra_config.get("d35_family")
++    readers = os.getenv("D35_READERS", "0")
++    batching = os.getenv("D35_TP_BATCH", "0")
++    valid = (
++        mode in ("0", "1")
++        and single is True
++        and family == "glm53"
++        and os.getenv("D35_ROLE") == "agg"
++        and readers == "1"
++        and batching == "0"
++        and os.getenv("D35_LOCAL_BATCH") == "1"
++        and os.getenv("D35_N196") == "prefetch"
++        and layout.page_bytes == 3452528
++        and layout.device_index == config.parallel.rank
++        and all(
++            os.getenv(k, "0") == "0"
++            for k in (
++                "D35_FIRST_RESTORE",
++                "D35_FANOUT_HEADER",
++                "D35_LATE_HEADER",
++                "D35_DEFER_FANOUT",
++                "D35_COMBINED_EARLY",
++                "D35_WARM_FANOUT",
++                "D35_SHARE_DELIVERY_STREAM",
++                "VLLM_ELASTIC_EP_SCALE_UP_LAUNCH",
++            )
++        )
++    )
++    # run.py starts Guard only after all four atomic regions-*.json handoffs.
++    # Close our declaration first. No extra wait or communication channel.
++    record = json.dumps(
++        [mode, valid, single, family, readers, batching, layout.page_bytes]
++    )
++    with files[config.parallel.rank].open("x") as f:
++        f.write(record)
++    layout.wait_for_guard(config)
++    if any(not path.exists() or path.read_text() != record for path in files):
++        raise RuntimeError("Mismatched TP4 actor configuration")
++    if not valid:
++        raise ValueError("Actor experiment requires unmodified GLM aggregate readers")
++    return mode
++
++
+ class DirectIOActor(threading.Thread):
++    _startup_receipt = False
++
+     _compact_hit = None
+
+     def __init__(
+@@ -1037,11 +1093,15 @@
+                 torch.accelerator.set_device_index(self.layout.device_index)
+             if self.visibility is None:
+                 self.visibility = GPUVisibility.for_device(self.layout.device_index)
++            if self._startup_receipt:
++                client_start = time.monotonic_ns()
+             self.client = (
+                 self.client_factory(self)
+                 if self.client_factory
+                 else self._create_client()
+             )
++            if self._startup_receipt:
++                self.client_interval = (client_start, time.monotonic_ns())
+             if self.single:
+                 self.fanout = Fanout(self.config.parallel.rank, self.layout)
+                 if os.getenv("D35_READERS") == "1":
+@@ -1085,6 +1145,8 @@
+                     ),
+                     flush=True,
+                 )
++            if self._startup_receipt:
++                self.bound_device = torch.cuda.current_device()
+             self.ready.set()
+             while not (
+                 self.stop_requested.is_set() and self.incoming.empty() and not self.jobs
+@@ -1146,6 +1208,7 @@
+
+
+ class DirectGuardWorker(OffloadingWorker):
++    _actor_mode = None
+     _pack_once = False
+     _store_dispatch = None
+     forward_gate: ForwardGate | None = None
+@@ -1157,7 +1220,7 @@
+
+     def __init__(self, config, kv_caches):
+         self.layout = PackedLayout(config, kv_caches)
+-        self.layout.wait_for_guard(config)
++        self._actor_mode = _actor_handoff(config, self.layout)
+         self.config = config
+         self.actor = DirectIOActor(config, self.layout)
+         if os.getenv("D35_PACK_ONCE") == "1":
+@@ -1167,12 +1230,88 @@
+             self._packed_stores = self._packed_loads = 0
+         self._active = set()
+         self._finished = OrderedDict()
+-        self.actor.start()
+-        if not self.actor.ready.wait(950):
++        if self._actor_mode != "1":
++            self._start_actor()
++
++    def initialize_actor(self, reset_ns):
++        """vLLM 0.35 worker notification after its device synchronization."""
++        a = self.actor
++        if (
++            self._actor_mode != "1"
++            or a.ident is not None
++            or a.stop_requested.is_set()
++            or a.ready.is_set()
++            or self._active
++            or self._finished
++            or not a.incoming.empty()
++            or not reset_ns
++        ):
++            raise RuntimeError("Deferred actor requires idle startup")
++        # Wait for all four post-capture notifications before *any* rank
++        # creates the KVCR client, registers memory or enters private NCCL.
++        notified_ns = time.monotonic_ns()
++        root = Path(os.environ["DIRECT_RUN_DIR"])
++        markers = [root / f"actor-ready-{i}" for i in range(4)]
++        markers[self.config.parallel.rank].touch(exist_ok=False)
++        deadline = time.monotonic() + 90
++        while not all(path.is_file() for path in markers):
++            if a.stop_requested.is_set() or time.monotonic() > deadline:
++                raise TimeoutError("Missing TP4 post-capture notification")
++            time.sleep(0.01)
++        self._start_actor(reset_ns, notified_ns)
++
++    def _start_actor(self, reset_ns=0, notified_ns=0):
++        a = self.actor
++        a._startup_receipt = self._actor_mode is not None
++        if a._startup_receipt:
++            start = time.monotonic_ns()
++        a.start()
++        if not a.ready.wait(950):
+             raise RuntimeError("Direct Guard initialization did not finish")
+         self._check()
++        if not a._startup_receipt:
++            return
++        end = time.monotonic_ns()
++        rank = self.config.parallel.rank
++        f = a.fanout
++        readers = a.readers
++        size = self.layout.page_bytes
++        if not (
++            rank
++            == a.bound_device
++            == f.device
++            == f.stream.device.index
++            == readers.device
++            and a.client._pool_hold.pinned
++            and set(readers.addresses) == set(range(4))
++            and f.CHUNK == 8
++            and f.send.shape == (8, size // 8)
++            and f.scratch.shape == (32, size // 8)
++        ):
++            raise RuntimeError("Unexpected actor device or allocation")
++        fields = (
++            rank,
++            self._actor_mode,
++            os.getpid(),
++            a.bound_device,
++            f.stream.device.index,
++            size,
++            f.CHUNK,
++            a.native_id,
++            len(readers.addresses),
++            reset_ns,
++            notified_ns,
++            start,
++            end,
++            *a.client_interval,
++        )
++        print(
++            "DIRECT_ACTOR_INIT " + " ".join(map(str, fields)) + " END_ACTOR", flush=True
++        )
+
+     def _check(self):
++        if self._actor_mode == "1" and not self.actor.ready.is_set():
++            raise RuntimeError("Direct Guard actor not ready")
+         if self.actor.error:
+             raise RuntimeError("Direct Guard I/O actor failed:\n" + self.actor.error)
+         if not self.actor.is_alive() and not self.actor.stop_requested.is_set():
+@@ -1416,6 +1555,15 @@
+         self.cancel_overlap()
+         self.actor.stop_requested.set()
+         self.actor.wakeup.set()
++        if self._actor_mode == "1" and self.actor.ident is None:
++            # Aborted warmup. No client, actor thread or native resources
++            # exist yet. ThreadPoolExecutor has not received any work.
++            if self.actor.store_waiter is not None:
++                self.actor.store_waiter.shutdown(wait=True, cancel_futures=True)
++            if self.actor.idle_poll is not None:
++                self.actor.idle_poll.close()
++            self.actor.quiescent = True
++            return
+         self.actor.join(120)
+         if self.actor.is_alive() or not self.actor.quiescent:
+             _RETAINED_NONQUIESCENT_WORKERS.append(self)

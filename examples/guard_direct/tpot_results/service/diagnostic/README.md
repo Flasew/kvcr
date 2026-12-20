@@ -6,6 +6,8 @@
 
 **[The gap appeared before any requests arrived.](shapes/README.md)** With the same inputs on the same GPUs, Guard took 299.5 µs longer per graph across 12 fixed comparisons. During serving, the median across 28 matched steps was +302.0 µs. Added copies cost both stacks about 50 µs. Guard ran first and paid for kernel tuning, so this pair leaves startup order unresolved.
 
+[Reversing stack order](actor/README.md) did not eliminate the service gap. In 24 original pairs with cached FlashInfer settings, Guard took longer in isolated decode steps every time. The linked report includes a CPU-tested patch to isolate the effect of I/O initialization. Its live performance is still unknown.
+
 **[Sustained GPU clock differences](clocks/README.md) explain little of the observed gap.** Among the 20 comparisons with clock telemetry, the median difference was +250 µs on isolated decode steps. It remained +223 µs after excluding workers with any sampled clock dip. Transients shorter than the sampling interval could escape detection.
 
 **[Earlier dispatch on short prefills](short/controls/README.md) helped some requests without a clear throughput win.** All 51 targeted batches in six enabled clients finished by the scheduler observation of retirement. Weighted TPOT averaged 1.26 ms lower than Mooncake and ready TTFT p99 averaged 174 ms higher. See [when the pages became usable](../visibility.md) and [how latency moved between phases](../account.md).
