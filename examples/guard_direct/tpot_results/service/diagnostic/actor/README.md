@@ -2,7 +2,7 @@
 
 # Does going first explain Guard’s slower decode?
 
-**Guard had longer isolated decode steps in all 24 original comparisons, including all 12 that started Mooncake first.** Both engines loaded cached FlashInfer settings on both replicas. Cold tuning is therefore insufficient to explain the repeated service gap. Its effect on the [first fixed-input comparison](../shapes/README.md) remains unresolved.
+**Guard had longer isolated decode steps in all 24 original comparisons, including all 12 that started Mooncake first.** Both engines loaded cached FlashInfer settings on both replicas. Cold tuning is therefore insufficient to explain the repeated service gap. In the [live delayed-startup test](live/README.md), the graph slowed by 319 µs when Guard initialized I/O after capture, after adjusting for drift in the eager control.
 
 ![Difference in isolated decode step duration across orders](order.svg)
 
@@ -32,6 +32,6 @@ The private I/O thread creates the KVCR client, registers memory, pins host buff
 
 The [opt-in patch](branch.patch) changes two Direct Guard files on this branch. Set `D35_DEFER_ACTOR=1` to start the I/O thread after capture or `0` to instrument the original order. An unset variable preserves eager startup. The new path requires all four ranks to finish capture and agree on settings. It rejects early dispatch and verifies the actor and allocations before returning control to vLLM. CPU Guard services still start during the original layout exchange.
 
-**Validation is limited to CPU tests.** All 120 checks in the portable suite passed with simulated GPU operations and local sockets. No GPU performance result is attributed to this patch. The [source manifest](identity.json) identifies the branch version, file hashes and the source patch used on the pinned experimental build. The branch contains optional metadata changes, so its patch has different context. Both variants make the same line additions and deletions.
+**The portable branch patch passed CPU tests.** All 120 checks in the portable suite passed with simulated GPU operations and local sockets. The [GPU study](live/README.md) used the equivalent patch on the pinned experimental build. The [source manifest](identity.json) identifies the branch version, file hashes and the source patch used on the pinned experimental build. The branch contains optional metadata changes, so its patch has different context. Both variants make the same line additions and deletions.
 
 From this folder, `python3 -B check.py` checks the order table and plot against the [step estimates](../clocks/pairs.csv) and [client clocks](../../account.csv). With the project’s test dependencies and `VLLM_SOURCE_ROOT` pointing to the source tree of the patched vLLM 0.35.0, run `python3 -B cpu.py` on Linux. It applies the patch to a temporary copy of the committed checkout, checks [startup](test_actor.py), [optional metadata](metadata_startup.py) and worker behavior, and leaves the checkout unchanged. The [log checker](receipts.py) validates each rank’s startup relative to capture.

@@ -8,7 +8,7 @@
 
 [The time breakdown](timing/README.md) puts the graph gap in context. Saving 299.5 µs per full replay at the same call count would account for about 46 ms of the 402 ms client difference on the mean replica clock. Steps with new prompt work also differed in duration and batch composition.
 
-[Reversing stack order](actor/README.md) did not eliminate the service gap. In 24 original pairs with cached FlashInfer settings, Guard took longer in isolated decode steps every time. The linked report includes a CPU-tested patch to isolate the effect of I/O initialization. Its live performance is still unknown.
+[Reversing stack order](actor/README.md) did not eliminate the service gap. In 24 original pairs with cached FlashInfer settings, Guard took longer in isolated decode steps every time. [Starting I/O after capture](actor/live/README.md) slowed the same graph in all 12 comparisons. The median excess shift was 319 µs. Delaying initialization left the slowdown in place during service.
 
 **[Sustained GPU clock differences](clocks/README.md) explain little of the observed gap.** Among the 20 comparisons with clock telemetry, the median difference was +250 µs on isolated decode steps. It remained +223 µs after excluding workers with any sampled clock dip. Transients shorter than the sampling interval could escape detection.
 

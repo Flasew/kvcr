@@ -1,0 +1,7 @@
+case,replica,cold_pair_tok_s,cache,matched_signatures
+01z,0,57171,tuned,24
+01z,1,57171,tuned,24
+02r,0,57171,warm,24
+02r,1,57171,warm,24
+01r,0,57171,warm,24
+01r,1,57171,warm,24
