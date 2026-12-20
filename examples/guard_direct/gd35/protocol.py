@@ -21,6 +21,7 @@ class DirectSpec(LoadStoreSpec):
     request_id: str
     hint: dict | None = None
     prefetch: bool = False
+    local_only: tuple[int, ...] = ()
 
 
 class Request(msgspec.Struct):

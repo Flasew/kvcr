@@ -54,14 +54,53 @@ def external_hash(raw):
     return int.from_bytes(raw, "big") & ((1 << 64) - 1)
 
 
+_FETCH = ("kv.fetch", "kv.evict_on_fetch")
+
+
+def _actions(hint):
+    """Use the same action validation as KVCR, including malformed siblings."""
+    from kvcr.hints.dispatcher import _HINT_TYPES, decode_hint_envelope
+    from kvcr.hints.parser import parse_hints
+
+    types = {t.action_type: t for t in _HINT_TYPES}
+    envelope = decode_hint_envelope(msgspec.msgpack.encode(hint))
+    for index, action in enumerate(envelope.actions):
+        valid, _ = parse_hints(
+            msgspec.structs.replace(envelope, actions=[action]), types
+        )
+        yield index, valid[0].ACTION_TYPE if valid else None
+
+
+def owner_hints(hint, width):
+    """Keep fetch replacements ordered. Execute independent effects once per key."""
+    parts = [[] for _ in range(width)]
+    for index, kind in _actions(hint):
+        action = hint["actions"][index]
+        if kind in _FETCH:
+            # Even an owner with no advertised keys must see source changes
+            # and replacements so an earlier fetch cannot remain authorized.
+            for part in parts:
+                part.append(action)
+        elif kind is None:
+            # Preserve one native rejection, without splitting an invalid move.
+            parts[0].append(action)
+        else:
+            by_rank = defaultdict(list)
+            for block in action["payload"]["block_hashes"]:
+                by_rank[block % width].append(block)
+            for rank, hashes in by_rank.items():
+                payload = dict(action["payload"], block_hashes=hashes)
+                parts[rank].append(dict(action, payload=payload))
+    return [dict(hint, actions=actions) for actions in parts]
+
+
 class HintScope:
     @classmethod
     def create(cls, config, hint, limit):
-        for index, action in enumerate(hint.get("actions", ())):
-            if isinstance(action, dict) and action.get("action_type") in (
-                "kv.fetch",
-                "kv.evict_on_fetch",
-            ):
+        # The last accepted same-source fetch replaces the previous scope.
+        # Conflicting sources are rejected by the native fetch handler.
+        for index, kind in reversed(list(_actions(hint))):
+            if kind in _FETCH:
                 return cls(config, hint, index, limit)
         return None  # Other advisory envelope types retain their old behavior.
 

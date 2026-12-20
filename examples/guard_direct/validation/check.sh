@@ -10,6 +10,7 @@ unset DIRECT_POOL_GIB_PER_RANK DIRECT_POOL_GIB DIRECT_ASYNC_NIXL DIRECT_SAFE_STO
 py="${PYTHON:-python3}"
 "$py" -B -m unittest -b -q test_endpoint
 "$py" -B -m unittest -b -q test_lookup
+"$py" -B -m unittest -b -q test_hint_quorum
 DIRECT_INSTANCE_HOST=127.0.0.1 "$py" -B -m unittest -b -q test_scheduler_recovery
 export DIRECT_MLA_FANOUT=nixl DIRECT_ASYNC_NIXL=1 DIRECT_BATCH_LOOKUP=1
 export DIRECT_DRAIN_BEFORE_LOOKUP=1 DIRECT_MLA_PREFETCH=0 DIRECT_SAFE_STORE_SKIP=0

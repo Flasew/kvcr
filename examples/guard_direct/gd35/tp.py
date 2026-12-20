@@ -2,11 +2,16 @@
 # SPDX-License-Identifier: Apache-2.0
 """Quorum for the local sharded direct Guard. No transfer bytes pass here."""
 
+from .hint_scope import owner_hints
 from .ownership import owner
-from .topology import size
 from .protocol import MetadataClient, Response
+from .topology import size
 
 _LOCAL_STATUSES = (["HIT", "LOCAL_G2"], ["FETCHING", "LOCAL_G2"], ["MISS", None])
+_HINTED_STATUSES = _LOCAL_STATUSES + (
+    ["FETCHING", "REMOTE_G2"],
+    ["FETCHABLE", "REMOTE_G2"],
+)
 
 
 class RankQuorum:
@@ -14,6 +19,8 @@ class RankQuorum:
 
     def __init__(self, config, *, max_pending):
         self.single = config.extra_config.get("direct_mla_single", False)
+        self._remote = self.single and "direct_private_base" in config.extra_config
+        self._hinted = set()
         if self.single:
             size(config.parallel.world_size)
             self.group_suffix = config.groups[0].group_id.to_bytes(4, "big")
@@ -27,12 +34,26 @@ class RankQuorum:
         self.full_mask = (1 << len(self.clients)) - 1
 
     def request(self, kind, request_id="", keys=(), hint=None):
-        if hint is not None or kind == "hint":
-            raise ValueError("Standalone direct Guard serves local requests only")
+        if kind == "hint":
+            if not self._remote:
+                raise ValueError("Remote hints require single-endpoint MLA Guard")
+            if not request_id or hint is None or keys:
+                raise ValueError("Expected a request-scoped Guard hint")
+        elif hint is not None:
+            raise ValueError("Unexpected hint on Guard metadata request")
         if len(self.pending) >= self.max_pending:
             raise BufferError("TP metadata window is full")
         order = b""
-        if self.single and kind in ("query", "touch"):
+        if kind == "hint":
+            # Every owner must see the same hint generation before its query,
+            # even if the current batch contains no keys for that rank.
+            ids = [
+                client.request("hint", request_id, hint=part)
+                for client, part in zip(
+                    self.clients, owner_hints(hint, len(self.clients)), strict=True
+                )
+            ]
+        elif self.single and kind in ("query", "touch"):
             # Keep each IPC channel in sequence so the post-store poll remains
             # a barrier even for a rank with no keys in this batch.
             parts = [[] for _ in self.clients]
@@ -56,7 +77,13 @@ class RankQuorum:
             ids = [client.request(kind, request_id, keys) for client in self.clients]
         if len(set(ids)) != 1:
             raise RuntimeError("Direct metadata rank sequence diverged")
-        self.pending[ids[0]] = {}, order
+        if kind == "hint":
+            self._hinted.add(request_id)
+        elif kind == "finish":
+            self._hinted.discard(request_id)
+        # A finish or ID reuse can arrive before the preceding replies drain.
+        hinted = kind == "query" and request_id in self._hinted
+        self.pending[ids[0]] = {}, order, hinted
         return ids[0]
 
     def flush(self):
@@ -86,16 +113,17 @@ class RankQuorum:
                     events.append({**event, "keys": changes})
         return events
 
-    def _merge_single(self, merged, replies, order):
+    def _merge_single(self, merged, replies, order, hinted):
+        allowed = _HINTED_STATUSES if hinted else _LOCAL_STATUSES
         for rank, reply in enumerate(replies):
             if len(reply.statuses) != order.count(rank):
                 raise ValueError("Guard owner status count mismatch")
             if reply.observations and (
                 len(reply.observations) != len(reply.statuses)
-                or any(item is not None for item in reply.observations)
+                or (not hinted and any(item is not None for item in reply.observations))
             ):
                 raise ValueError("Unexpected remote Guard observations")
-            if any(pair not in _LOCAL_STATUSES for pair in reply.statuses):
+            if any(pair not in allowed for pair in reply.statuses):
                 raise ValueError("Invalid Guard owner status")
             for event in reply.events:
                 if (
@@ -104,7 +132,8 @@ class RankQuorum:
                     or not isinstance(event.get("keys"), list)
                     or not event["keys"]
                     or any(
-                        owner(k, len(replies)) != rank or not k.endswith(self.group_suffix)
+                        owner(k, len(replies)) != rank
+                        or not k.endswith(self.group_suffix)
                         for k in event["keys"]
                     )
                 ):
@@ -115,9 +144,24 @@ class RankQuorum:
         if order:
             rows = [iter(reply.statuses) for reply in replies]
             merged.statuses = [next(rows[rank]) for rank in order]
+            if hinted:
+                proofs = [iter(reply.observations) for reply in replies]
+                for i, rank in enumerate(order):
+                    status = merged.statuses[i][0]
+                    proof = next(proofs[rank], None)
+                    # READY and its observation are read under separate locks.
+                    # Never promote a pending probe or attach remote provenance
+                    # to a local hit. The manager checks expiry and incarnation.
+                    if status not in ("FETCHABLE", "MISS"):
+                        proof = None
+                    elif proof is None or proof.get("status") != status:
+                        if status == "FETCHABLE":
+                            merged.statuses[i] = ["FETCHING", "REMOTE_G2"]
+                        proof = None
+                    merged.observations.append(proof)
         return merged
 
-    def _merge(self, replies, order=b""):
+    def _merge(self, replies, order=b"", *, hinted=False):
         if len(replies) != self.full_mask.bit_length():
             raise ValueError("Expected one Guard reply per rank")
         merged = Response(id=replies[0].id)
@@ -127,7 +171,7 @@ class RankQuorum:
                 return merged
             merged.stats.extend(reply.stats)
         if self.single:
-            return self._merge_single(merged, replies, order)
+            return self._merge_single(merged, replies, order, hinted)
         merged.events = self._events(replies)
         for statuses in zip(*(reply.statuses for reply in replies), strict=True):
             if all(pair == ["HIT", "LOCAL_G2"] for pair in statuses):
@@ -146,18 +190,20 @@ class RankQuorum:
     def drain(self):
         for rank, client in enumerate(self.clients):
             for response in client.drain():
-                received, _ = self.pending[response.id]
+                received, _, _ = self.pending[response.id]
                 if rank in received:
                     raise ValueError("Duplicate metadata response from one TP worker")
                 received[rank] = response
         ready = []
         while self.pending:
             number = next(iter(self.pending))
-            replies, order = self.pending[number]
+            replies, order, hinted = self.pending[number]
             if len(replies) < len(self.clients):
                 break
             ready.append(
-                self._merge([replies[i] for i in range(len(self.clients))], order)
+                self._merge(
+                    [replies[i] for i in range(len(self.clients))], order, hinted=hinted
+                )
             )
             del self.pending[number]
         return ready
@@ -166,4 +212,5 @@ class RankQuorum:
         for client in self.clients:
             client.close()
         self.pending.clear()
+        self._hinted.clear()
         self.owners.clear()

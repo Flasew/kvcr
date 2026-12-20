@@ -6,10 +6,12 @@
 import logging
 import math
 import os
+from collections import deque
 from dataclasses import dataclass, field
 from itertools import islice
 from time import monotonic
 from typing import Any
+from uuid import uuid4
 
 import msgspec
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
@@ -57,11 +59,13 @@ class _RequestState:
     known: set[bytes] = field(default_factory=set)
     hint: dict[str, Any] | None = None
     hint_pending: bool = False
+    hint_id: str | None = None
     hint_scope: HintScope | None = None
     load_failed: bool = False
     observations_expire_at: float = 0.0
-    remote_identity: tuple | None = None
-    remote_observed_at: float = -1.0
+    # Each native owner has its own request generation and peer incarnation.
+    # No allocation for the common case of purely local requests.
+    remote_sources: dict[int, tuple[tuple, float]] | None = None
 
 
 class DirectGuardManager(OffloadingManager):
@@ -89,11 +93,14 @@ class DirectGuardManager(OffloadingManager):
             )
         )
         self._requests: dict[str, _RequestState] = {}
+        self._shards = (
+            config.parallel.world_size if extra.get("direct_mla_single") else 1
+        )
         self._queries: dict[
             int, tuple[str, _RequestState, tuple[bytes, ...], int, float]
         ] = {}
         self._controls: set[int] = set()
-        self._finishes: dict[str, None] = {}
+        self._finishes: deque[tuple[str, dict | None]] = deque()
         self._poll_id: int | None = None
         self._epoch = 0
         self._events: list[OffloadingEvent] = []
@@ -107,7 +114,9 @@ class DirectGuardManager(OffloadingManager):
         # A new scheduler starts empty even when a surviving service has
         # handed back data. Wait for one complete rank quorum before using
         # an absent inventory entry as negative evidence.
-        self._initial_inventory = self._inventory_gate and extra.get("direct_persistent", False)
+        self._initial_inventory = self._inventory_gate and extra.get(
+            "direct_persistent", False
+        )
         self._post_store_poll = False
         self._skip_ready = self._inventory_gate and extra.get(
             "direct_skip_ready", False
@@ -150,11 +159,20 @@ class DirectGuardManager(OffloadingManager):
     def _store_report(self, phase, *, disable=False):
         if self._store_candidates is None:
             return
-        print("DIRECT_SAFE_STORE_SKIP", msgspec.json.encode(dict(
-            phase=phase, disabled=disable, slots=self._store_limit,
-            charged=list(map(len, self._store_candidates)),
-            skips=self._unsettled_saves, calls=self._unsettled_calls,
-        )).decode(), flush=True)
+        print(
+            "DIRECT_SAFE_STORE_SKIP",
+            msgspec.json.encode(
+                dict(
+                    phase=phase,
+                    disabled=disable,
+                    slots=self._store_limit,
+                    charged=list(map(len, self._store_candidates)),
+                    skips=self._unsettled_saves,
+                    calls=self._unsettled_calls,
+                )
+            ).decode(),
+            flush=True,
+        )
         if disable:
             self._store_candidates = None
 
@@ -172,10 +190,14 @@ class DirectGuardManager(OffloadingManager):
     def _log_lookup_drain(self, phase):
         print(
             "DIRECT_LOOKUP_DRAIN",
-            msgspec.json.encode(dict(
-                phase=phase, passes=self._lookup_passes,
-                query_replies=self._lookup_replies, first_hits=self._first_hits,
-            )).decode(),
+            msgspec.json.encode(
+                dict(
+                    phase=phase,
+                    passes=self._lookup_passes,
+                    query_replies=self._lookup_replies,
+                    first_hits=self._first_hits,
+                )
+            ).decode(),
             flush=True,
         )
 
@@ -209,6 +231,9 @@ class DirectGuardManager(OffloadingManager):
             hint = msgspec.to_builtins(req_context.kv_hints)
             scope = HintScope.create(self.config, hint, self._max_keys)
             state.hint, state.hint_scope = hint, scope
+            # A cancelled job can still be draining while vLLM reuses the ID.
+            # Keep its native authority and cleanup separate from its successor.
+            state.hint_id = f"direct-{uuid4().hex}"
             state.hint_pending = True
 
     def _expire_observations(self, state):
@@ -222,7 +247,7 @@ class DirectGuardManager(OffloadingManager):
             self._forget_unused(state, keys)
 
     def _remote_observation_deadline(
-        self, state, proof, status, expires_at, current_keys
+        self, state, proof, status, expires_at, current_keys, key
     ):
         # Both clocks are the same target host's monotonic clock. Never use a
         # remote host timestamp or restart a lifetime when IPC replies drain.
@@ -276,24 +301,32 @@ class DirectGuardManager(OffloadingManager):
             ]
             if identity[1] != expected:
                 raise ValueError("confirmed observation source differs from hint")
-        if state.remote_identity is not None and identity != state.remote_identity:
-            if observed <= state.remote_observed_at or (
-                identity[1:3] == state.remote_identity[1:3]
-                and identity[3] < state.remote_identity[3]
+        if state.remote_sources is None:
+            state.remote_sources = {}
+        rank = owner(key, self._shards) if self._shards > 1 else 0
+        previous, last_time = state.remote_sources.get(rank, (None, -1.0))
+        if previous is not None and identity != previous:
+            if observed <= last_time or (
+                identity[1:3] == previous[1:3] and identity[3] < previous[3]
             ):
                 return None  # Late observation cannot roll ownership backward.
+
+            def affected(k):
+                return self._shards == 1 or owner(k, self._shards) == rank
+
             for key in tuple(state.misses):
+                if not affected(key):
+                    continue
                 state.misses.remove(key)
                 if key not in state.inflight and key not in current_keys:
                     state.queued[key] = None
             for key, pair in tuple(state.statuses.items()):
-                if pair[1] == "REMOTE_G2" or pair[0] == "MISS":
+                if affected(key) and (pair[1] == "REMOTE_G2" or pair[0] == "MISS"):
                     del state.statuses[key]
                     if key not in state.inflight and key not in current_keys:
                         state.queued[key] = None
-            state.deferred_requery.update(state.inflight)
-        state.remote_identity = identity
-        state.remote_observed_at = max(state.remote_observed_at, observed)
+            state.deferred_requery.update(filter(affected, state.inflight))
+        state.remote_sources[rank] = (identity, max(last_time, observed))
         return deadline
 
     def lookup(self, key, req_context):
@@ -404,16 +437,21 @@ class DirectGuardManager(OffloadingManager):
         keys = tuple(keys)
         if state.load_failed:
             raise ValueError("cannot load a quarantined request")
+        local = []
         if state.hint_scope is not None:
-            for key in keys:
-                if not state.hint_scope.allows(key) and state.statuses.get(key) != (
-                    "HIT",
-                    "LOCAL_G2",
-                ):
-                    raise ValueError(
-                        "load key lacks verified hint scope or local READY"
-                    )
-        return DirectSpec(keys, req_context.req_id, state.hint)
+            for index, key in enumerate(keys):
+                if state.statuses.get(key) == ("HIT", "LOCAL_G2"):
+                    local.append(index)
+                elif state.statuses.get(key) != (
+                    "FETCHABLE",
+                    "REMOTE_G2",
+                ) or not state.hint_scope.allows(key):
+                    raise ValueError("load key lacks confirmed remote or local READY")
+        # The ordered metadata channel installed the hint before query. Sending
+        # it again on each load can replay MOVE/INVALIDATE and erase a miss.
+        return DirectSpec(
+            keys, state.hint_id or req_context.req_id, local_only=tuple(local)
+        )
 
     def get_hint_scope_attestation(self, request_id):
         state = self._requests.get(request_id)
@@ -514,13 +552,14 @@ class DirectGuardManager(OffloadingManager):
 
     def on_request_finished(self, req_context):
         # Native job/hint ownership persists in the worker until its jobs drain.
-        if (
-            len(self._finishes) >= self._max_requests
-            and req_context.req_id not in self._finishes
-        ):
+        if len(self._finishes) >= self._max_requests:
             raise BufferError("direct finish queue bound exceeded")
-        self._requests.pop(req_context.req_id, None)
-        self._finishes[req_context.req_id] = None
+        state = self._requests.pop(req_context.req_id, None)
+        # vLLM can finish a cancelled or wholly local request before the first
+        # schedule boundary. Its independent actions still need delivery.
+        pending = state.hint if state is not None and state.hint_pending else None
+        native_id = state.hint_id if state is not None else None
+        self._finishes.append((native_id or req_context.req_id, pending))
 
     def _drain(self):
         for response in self._client.drain():
@@ -578,7 +617,7 @@ class DirectGuardManager(OffloadingManager):
                             status == "MISS" and proof is not None
                         ):
                             valid_until = self._remote_observation_deadline(
-                                state, proof, status, expires_at, current_keys
+                                state, proof, status, expires_at, current_keys, key
                             )
                             if valid_until is None:
                                 continue
@@ -628,7 +667,11 @@ class DirectGuardManager(OffloadingManager):
                         self._forget_unused(state, keys)
                 elif self._inventory_gate and tier == "LOCAL_G2":
                     if self._store_candidates is not None and any(
-                        k not in self._store_candidates[owner(k, len(self._store_candidates))] for k in keys
+                        k
+                        not in self._store_candidates[
+                            owner(k, len(self._store_candidates))
+                        ]
+                        for k in keys
                     ):
                         self._store_report("unknown-publication", disable=True)
                     self._local_ready.update(keys)
@@ -662,14 +705,24 @@ class DirectGuardManager(OffloadingManager):
         self._drain()
         try:
             # Finish old generations before issuing metadata for a reused ID.
-            for request_id in tuple(self._finishes):
+            while self._finishes:
+                request_id, pending = self._finishes[0]
+                if pending is not None:
+                    self._controls.add(
+                        self._client.request("hint", request_id, hint=pending)
+                    )
+                    self._finishes[0] = (request_id, None)
                 self._controls.add(self._client.request("finish", request_id))
-                del self._finishes[request_id]
+                self._finishes.popleft()
             for request_id, state in self._requests.items():
+                native_id = state.hint_id or request_id
                 if state.hint_scope is not None and not state.load_failed:
                     hint, changed, rendered, attest = state.hint_scope.flush()
-                    state.hint = hint
-                    state.hint_pending |= rendered
+                    # A canonical MLA group already has all of its hashes.
+                    # Re-observing positions must not repeat MOVE/INVALIDATE.
+                    if rendered and hint != state.hint:
+                        state.hint_pending = True
+                        state.hint = hint
                     for key in changed:
                         if key in state.misses:
                             state.misses.remove(key)
@@ -693,13 +746,13 @@ class DirectGuardManager(OffloadingManager):
                         )
                 if state.hint_pending:
                     self._controls.add(
-                        self._client.request("hint", request_id, hint=state.hint)
+                        self._client.request("hint", native_id, hint=state.hint)
                     )
                     state.hint_pending = False
                 if state.queued:
                     keys = tuple(islice(state.queued, self._query_batch_keys))
                     expires_at = self._clock() + self._status_ttl
-                    rid = self._client.request("query", request_id, keys)
+                    rid = self._client.request("query", native_id, keys)
                     self._queries[rid] = (
                         request_id,
                         state,

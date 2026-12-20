@@ -104,6 +104,57 @@ active sequences is a workload choice independent of TP. The external
 Dynamo replay wrapper has separate event, routing and GPU-block settings.
 Neither shell command starts a distributed replay.
 
+## Using router hints
+
+Run the two peers with matching TP width, model revision, packed cache
+layout, hash function and hash seed. Set `PYTHONHASHSEED` consistently before
+starting Python. Use the source instance's advertised control address and
+the unsigned 64-bit hashes from its KV events. The source port is shared by
+all owners. Never use a rank's private port.
+
+| Action | Send to | Effect |
+| --- | --- | --- |
+| `kv.fetch` | Destination request | Read confirmed blocks on demand and retain the source. |
+| `kv.evict_on_fetch` | Destination request | Remove eligible source blocks after successful whole-block transfer. Local hits leave the source untouched. |
+| `kv.prefetch` | Source | Stage blocks at the destination independently of a request. |
+| `kv.move` | Source | Stage at the destination and retire eligible source copies after success. |
+| `kv.no_retain` | Instance that should change its admission policy | Set or clear persistent advice for subsequent optional deposits. |
+| `kv.invalidate` | Instance holding the rows | Withdraw the specified blocks from use. |
+
+For a request that should read from a peer, pass a vLLM 0.35 envelope
+to the destination engine. The following example assumes an existing
+`AsyncLLM` engine and a prefix shared with the source.
+
+```python
+from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
+
+hint = KvHintsEnvelope("0.1", request_id, [
+    KvHintAction("load", "kv.fetch", "1.0", {
+        "source_control_endpoint": source_uri,  # tcp://<source-ip>:17771
+        "block_hashes": list(prefix_hashes),
+    })
+])
+stream = engine.generate(prompt, sampling_params, request_id, kv_hints=hint)
+```
+
+The request path requires a frontend that passes `kv_hints` through to
+vLLM. The stock OpenAI completion endpoint does not expose this argument.
+The public control socket accepts independent actions. It has no request
+context and cannot authorize a fetch. A fetch can also carry
+`no_retain=True` or `False` to set or clear the destination's retention
+advice on arrival. Omitting it leaves existing advice unchanged.
+
+The Direct manager sends the envelope before the first lookup, even if
+the request finishes before a scheduling step. Independent actions in
+the envelope run only on the owners of their keys. A request can name one
+remote source. The last valid fetch from that source replaces its hash
+list. Every remote hit requires a live source observation for the owning
+shard. If the probe queue is full the affected lookup batch misses.
+Delivery transfers into the owner's GPU, followed by local NIXL fanout.
+Failed loads enter vLLM's recompute path. A remote hit never establishes a
+local Guard residency. The legacy per-rank port layout remains local-only
+for request hints.
+
 ## Validate deployment and recovery
 
 Use a fresh Linux environment with the pinned vLLM 0.35.0 source and NIXL.
@@ -119,7 +170,35 @@ The first suite uses simulated GPU transfers. The second uses real NIXL on
 loopback. It starts disposable workers and kills its own test child between
 a physical write and journal publication. The published block must remain
 readable and the unpublished block must miss. Use isolated test machines
-for the separate cross-host test in `validation/ft_helpers/rdma.py`.
+for the separate cross-host tests. Run the following on both hosts from
+the repository root with the same two peer addresses and the rank map
+above. Leave the private ports free. The GPU test launches fresh services,
+so unset any previous service configuration first.
+
+```bash
+unset DIRECT_GUARD_DIR DIRECT_INSTANCE_HOST DIRECT_PRIVATE_BASE
+helpers=examples/guard_direct/validation/ft_helpers
+# Run the first command on the source. After GPU_SOURCE_READY run the
+# second command on the destination. Set SRC and DST to routable IPv4s.
+python3 -Bu "$helpers/gpu_request.py" source "$SRC:21710" "$DST:21710" --tp 4
+python3 -Bu "$helpers/gpu_request.py" target "$SRC:21710" "$DST:21710" --tp 4
+```
+
+Require `GPU_REQUEST_PASS` on both hosts and check each GPU's byte counts.
+The test first fetches an entirely remote prefix. It then places half
+the prefix locally, restores the mixed prefix, and checks source eviction.
+No model or predictor is involved.
+
+For host-buffer RDMA checks, use `UCX_TLS=rc,self,cuda_copy` and set
+`UCX_NET_DEVICES` to a local RDMA device with connectivity to the peer.
+Set `TMPDIR=/dev/shm` and `KVCR_FT_PAGE=3503040` for the GLM page size.
+Use the same role and address arguments for each script in turn.
+
+* `request_rdma.py` starts source first. Allow an extra test-only barrier
+  on source port + TP + 1. This checks request fetch before and after a
+  writer crash, including a missing uncommitted row.
+* `rdma.py` starts target first. This checks independent prefetch and
+  acknowledgment across promoted owners.
 
 The external KVCR service must outlive the vLLM workers for recovery.
 After worker loss, replacement workers receive the committed local inventory.

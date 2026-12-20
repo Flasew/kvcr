@@ -9,3 +9,4 @@ export UCX_LOG_LEVEL=error NIXL_LOG_LEVEL=ERROR
 "${PYTHON:-python3}" -B -u test_failover.py
 "${PYTHON:-python3}" -B -u test_router.py
 "${PYTHON:-python3}" -B -u test_invalidate.py
+DIRECT_MLA_SINGLE=1 VLLM_KV_CACHE_LAYOUT=BLHNC "${PYTHON:-python3}" -B -u test_request_fetch.py

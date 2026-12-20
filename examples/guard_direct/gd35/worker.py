@@ -163,9 +163,9 @@ class DirectIOActor(threading.Thread):
         )
 
     def _submit_hint(self, hint, request_id):
-        from kvcr.hints.hint_types import KvHintsEnvelope
+        from kvcr.hints.dispatcher import decode_hint_envelope
 
-        envelope = msgspec.convert(hint, type=KvHintsEnvelope)
+        envelope = decode_hint_envelope(msgspec.msgpack.encode(hint))
         self.client.submit_hint(envelope, request_id)
 
     def _create_client(self):
@@ -197,10 +197,14 @@ class DirectIOActor(threading.Thread):
         if "direct_private_base" in extra:
             from kvcr.runtime.instance import InstanceEndpoint, ShardChannel
 
-            instance = InstanceEndpoint(host, ports[0], extra["direct_private_base"], self.layout.tp_size)
+            instance = InstanceEndpoint(
+                host, ports[0], extra["direct_private_base"], self.layout.tp_size
+            )
             self.control = ShardChannel(instance, rank)
         else:
-            self.control = control_channels.ZmqPeerControlChannel(host, ports[rank], host)
+            self.control = control_channels.ZmqPeerControlChannel(
+                host, ports[rank], host
+            )
 
         def inventory(event):
             if event.tier is not CacheTier.LOCAL_G2:
@@ -212,7 +216,9 @@ class DirectIOActor(threading.Thread):
         def recovered_local(keys):
             # The scheduler process also restarts. Seed only its private
             # presence filter, in order before all new publications.
-            self.inventory.append(dict(keys=keys, removed=False, tier="LOCAL_G2", recovered=True))
+            self.inventory.append(
+                dict(keys=keys, removed=False, tier="LOCAL_G2", recovered=True)
+            )
             print(f"DIRECT_RECOVERED rank={rank} keys={len(keys)}", flush=True)
 
         arguments = (
@@ -229,7 +235,9 @@ class DirectIOActor(threading.Thread):
                 framework_control=self.control,
                 key_adapter=Keys(),
                 inventory_sink=inventory,
-                recovered_local_keys=recovered_local if extra.get("direct_persistent") else None,
+                recovered_local_keys=recovered_local
+                if extra.get("direct_persistent")
+                else None,
                 stats_factory=OffloadingConnectorStats,
                 on_resilience_event=self._resilience,
                 # KVCR may signal from progress. Only this actor calls poll_completed.
@@ -372,8 +380,12 @@ class DirectIOActor(threading.Thread):
                 kind = stats._types[name]
                 for labels, value in values.items():
                     # Preserve per-rank occupancy through scheduler gauge aggregation.
-                    if (kind == "gauge" and name.split(":")[-1] == "kvcr_state"
-                            and labels and labels[0].startswith("local_g2_")):
+                    if (
+                        kind == "gauge"
+                        and name.split(":")[-1] == "kvcr_state"
+                        and labels
+                        and labels[0].startswith("local_g2_")
+                    ):
                         labels = (f"{labels[0]}:rank{self.config.parallel.rank}",)
                     key = (name, kind, labels)
                     if kind == "counter":
@@ -408,22 +420,28 @@ class DirectIOActor(threading.Thread):
                 kind = message["kind"]
                 request = message.get("request_id")
                 if kind == "query":
-                    response["statuses"] = [
-                        [s.name, t.name if t is not None else None]
-                        for s, t in self.client.query_ready(
+                    try:
+                        statuses = self.client.query_ready(
                             message["keys"], request, timeout_ms=5000
                         )
-                    ]
-                    response["observations"] = self.client.query_ready_observations(
-                        message["keys"], request
-                    )
+                    except BufferError:
+                        # READY probe admission is bounded. This is an advisory
+                        # cache miss for this batch, never a worker failure.
+                        response["statuses"] = [["MISS", None]] * len(message["keys"])
+                    else:
+                        response["statuses"] = [
+                            [s.name, t.name if t is not None else None]
+                            for s, t in statuses
+                        ]
+                        response["observations"] = self.client.query_ready_observations(
+                            message["keys"], request
+                        )
                 elif kind == "hint":
                     self._submit_hint(message["hint"], request)
                 elif kind == "finish":
-                    self.finished_requests[request] = None
-                    while len(self.finished_requests) > 4096:
-                        self.finished_requests.popitem(last=False)
-                    if not any(j.request_id == request for j in self.jobs.values()):
+                    if any(j.request_id == request for j in self.jobs.values()):
+                        self.finished_requests[request] = None
+                    else:
                         self.client.discard_hint(request)
                 elif kind == "touch":
                     self.client.align_sequence(message["keys"], use_current_time=True)
@@ -455,7 +473,9 @@ class DirectIOActor(threading.Thread):
             self.jobs[job.job_id] = job
             if job.full_mapping is not None:
                 self.load_order.append(job.job_id)
-                job.stripes.extend(stripes(job.full_mapping, self.stripe_limit, self.layout.tp_size))
+                job.stripes.extend(
+                    stripes(job.full_mapping, self.stripe_limit, self.layout.tp_size)
+                )
 
     def _launch(self):
         from kvcr.types import MemoryRef
@@ -480,7 +500,10 @@ class DirectIOActor(threading.Thread):
             limit = (
                 self.stripe_limit if job.full_mapping is not None else self.chunk_limit
             )
-            keys = job.unsent[:limit]
+            # A local hit can disappear before delivery. Do not let it fall
+            # through to an unconfirmed pull under a neighboring key's hint.
+            local = job.local_remaining
+            keys = job.unsent[: min(limit, local) if local else limit]
             refs = {
                 key: [
                     MemoryRef(
@@ -495,8 +518,10 @@ class DirectIOActor(threading.Thread):
             handle = (
                 self.client.deposit(refs, expected_layout=list(self.layout.labels))
                 if job.kind == "store"
-                else self.client.deliver(refs, job.request_id)
+                else self.client.deliver(refs, None if local else job.request_id)
             )
+            if local:
+                job.local_remaining -= len(keys)
             job.add_operation(handle, keys)
             del job.unsent[: len(keys)]
             self.operation_jobs[handle] = job
@@ -581,6 +606,7 @@ class DirectIOActor(threading.Thread):
                 j.request_id == job.request_id for j in self.jobs.values()
             ):
                 self.client.discard_hint(job.request_id)
+                del self.finished_requests[job.request_id]
 
     def run(self):
         context = socket = None
@@ -688,13 +714,20 @@ class DirectGuardWorker(OffloadingWorker):
             self._report_async("start")
 
     def _report_async(self, phase):
-        print("DIRECT_ASYNC_NIXL", json.dumps(dict(
-            rank=self.config.parallel.rank, phase=phase,
-            submitted=self._async_submitted,
-            outstanding=len(self._load_deadlines),
-            polls_pending=self._async_polled,
-            across_polls=self._async_across_polls,
-        )), flush=True)
+        print(
+            "DIRECT_ASYNC_NIXL",
+            json.dumps(
+                dict(
+                    rank=self.config.parallel.rank,
+                    phase=phase,
+                    submitted=self._async_submitted,
+                    outstanding=len(self._load_deadlines),
+                    polls_pending=self._async_polled,
+                    across_polls=self._async_across_polls,
+                )
+            ),
+            flush=True,
+        )
 
     def _check(self):
         if self.actor.error:
@@ -716,7 +749,11 @@ class DirectGuardWorker(OffloadingWorker):
                 if len(set(mapping.values())) != len(mapping):
                     raise ValueError("Duplicate GPU destination in replicated MLA load")
                 full_mapping = mapping
-            mapping = {k: row for k, row in mapping.items() if owner(k, self.layout.tp_size) == rank}
+            mapping = {
+                k: row
+                for k, row in mapping.items()
+                if owner(k, self.layout.tp_size) == rank
+            }
         ready = torch.cuda.Event()
         ready.record(torch.cuda.current_stream(self.layout.device_index))
         job = IOJob(
@@ -729,6 +766,10 @@ class DirectGuardWorker(OffloadingWorker):
             self.layout.page_bytes,
             full_mapping=full_mapping,
         )
+        if kind == "load" and getattr(spec, "local_only", ()):
+            local = {spec.keys[i] for i in spec.local_only}
+            job.unsent.sort(key=lambda key: key not in local)
+            job.local_remaining = len(local.intersection(mapping))
         self.actor.incoming.put(job, timeout=5)
         self._active.add(job_id)
         self.actor.wakeup.set()

@@ -42,6 +42,7 @@ class IOJob:
     stripes: deque[dict] = field(default_factory=deque)
     exchanges: list[Future] = field(default_factory=list)
     exchange_failed: bool = False
+    local_remaining: int = 0
 
     def __post_init__(self):
         self.pending_keys = set(self.mapping)
