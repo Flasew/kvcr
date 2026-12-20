@@ -12,6 +12,8 @@
 
 **[The gap appeared before any requests arrived.](diagnostic/shapes/README.md)** With the same inputs on the same GPUs, Guard took 299.5 µs longer per graph across 12 fixed comparisons. During serving, the median across 28 matched steps was +302.0 µs. Added copies cost both stacks about 50 µs. Guard ran first and paid for kernel tuning, so this pair leaves startup order unresolved.
 
+[The time breakdown](diagnostic/timing/README.md) puts the graph gap in context. Saving 299.5 µs per full replay at the same call count would account for about 46 ms of the 402 ms client difference on the mean replica clock. Steps with new prompt work also differed in duration and batch composition.
+
 [Reversing stack order](diagnostic/actor/README.md) did not eliminate the service gap. In 24 original pairs with cached FlashInfer settings, Guard took longer in isolated decode steps every time. The linked report includes a CPU-tested patch to isolate the effect of I/O initialization. Its live performance is still unknown.
 
 The [GPU clock check](diagnostic/clocks/README.md) found that removing runs with sampled clock dips left 223 µs of the 250 µs median gap in isolated decode. The sensors sample every 250 ms, so they can miss brief dips.

@@ -1,0 +1,133 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1070" height="505" viewBox="0 0 1070 505" role="img" aria-label="Clock decomposition for six instrumented same-scheduler pairs.">
+<rect width="1070" height="505" fill="#fff"/><g font-family="DejaVu Sans,sans-serif" fill="#17314b">
+<text x="22" y="32" font-size="24" font-weight="700" text-anchor="start">Which part of the run changed?</text>
+<text x="22" y="59" font-size="16" font-weight="400" text-anchor="start">Guard minus Mooncake in milliseconds   /   Two TP4 replicas   /   57,171 fresh positions/s cold reference</text>
+<text x="22" y="101" font-size="16" font-weight="700" text-anchor="start">Pair</text>
+<text x="210" y="101" font-size="16" font-weight="700" text-anchor="middle">FULL graph</text>
+<text x="360" y="101" font-size="16" font-weight="700" text-anchor="middle">Rest of FULL</text>
+<text x="510" y="101" font-size="16" font-weight="700" text-anchor="middle">Other steps</text>
+<text x="660" y="101" font-size="16" font-weight="700" text-anchor="middle">Between</text>
+<text x="810" y="101" font-size="16" font-weight="700" text-anchor="middle">Residual</text>
+<text x="960" y="101" font-size="16" font-weight="700" text-anchor="middle">Wall Δ</text>
+<text x="22" y="147" font-size="15" font-weight="700" text-anchor="start">31r − 31z</text>
+<rect x="191.55" y="148" width="18.45" height="9" rx="2" fill="#127b73"/>
+<path d="M210,145v15" stroke="#54677c" stroke-width="1.2"/>
+<text x="210" y="140" font-size="16" font-weight="400" text-anchor="middle">-119.1</text>
+<rect x="360.00" y="148" width="0.72" height="9" rx="2" fill="#ae4a25"/>
+<path d="M360,145v15" stroke="#54677c" stroke-width="1.2"/>
+<text x="360" y="140" font-size="16" font-weight="400" text-anchor="middle">+4.6</text>
+<rect x="510.00" y="148" width="15.14" height="9" rx="2" fill="#ae4a25"/>
+<path d="M510,145v15" stroke="#54677c" stroke-width="1.2"/>
+<text x="510" y="140" font-size="16" font-weight="400" text-anchor="middle">+97.7</text>
+<rect x="634.56" y="148" width="25.44" height="9" rx="2" fill="#127b73"/>
+<path d="M660,145v15" stroke="#54677c" stroke-width="1.2"/>
+<text x="660" y="140" font-size="16" font-weight="400" text-anchor="middle">-164.1</text>
+<rect x="810.00" y="148" width="10.08" height="9" rx="2" fill="#ae4a25"/>
+<path d="M810,145v15" stroke="#54677c" stroke-width="1.2"/>
+<text x="810" y="140" font-size="16" font-weight="400" text-anchor="middle">+65.0</text>
+<rect x="942.05" y="148" width="17.95" height="9" rx="2" fill="#127b73"/>
+<path d="M960,145v15" stroke="#54677c" stroke-width="1.2"/>
+<text x="960" y="140" font-size="16" font-weight="700" text-anchor="middle">-115.8</text>
+<text x="22" y="198" font-size="15" font-weight="700" text-anchor="start">32r − 31z</text>
+<rect x="205.34" y="199" width="4.66" height="9" rx="2" fill="#127b73"/>
+<path d="M210,196v15" stroke="#54677c" stroke-width="1.2"/>
+<text x="210" y="191" font-size="16" font-weight="400" text-anchor="middle">-30.1</text>
+<rect x="360.00" y="199" width="1.20" height="9" rx="2" fill="#ae4a25"/>
+<path d="M360,196v15" stroke="#54677c" stroke-width="1.2"/>
+<text x="360" y="191" font-size="16" font-weight="400" text-anchor="middle">+7.7</text>
+<rect x="503.61" y="199" width="6.39" height="9" rx="2" fill="#127b73"/>
+<path d="M510,196v15" stroke="#54677c" stroke-width="1.2"/>
+<text x="510" y="191" font-size="16" font-weight="400" text-anchor="middle">-41.3</text>
+<rect x="650.49" y="199" width="9.51" height="9" rx="2" fill="#127b73"/>
+<path d="M660,196v15" stroke="#54677c" stroke-width="1.2"/>
+<text x="660" y="191" font-size="16" font-weight="400" text-anchor="middle">-61.3</text>
+<rect x="810.00" y="199" width="6.91" height="9" rx="2" fill="#ae4a25"/>
+<path d="M810,196v15" stroke="#54677c" stroke-width="1.2"/>
+<text x="810" y="191" font-size="16" font-weight="400" text-anchor="middle">+44.6</text>
+<rect x="947.55" y="199" width="12.45" height="9" rx="2" fill="#127b73"/>
+<path d="M960,196v15" stroke="#54677c" stroke-width="1.2"/>
+<text x="960" y="191" font-size="16" font-weight="700" text-anchor="middle">-80.3</text>
+<text x="22" y="249" font-size="15" font-weight="700" text-anchor="start">33r − 33z</text>
+<rect x="206.07" y="250" width="3.93" height="9" rx="2" fill="#127b73"/>
+<path d="M210,247v15" stroke="#54677c" stroke-width="1.2"/>
+<text x="210" y="242" font-size="16" font-weight="400" text-anchor="middle">-25.4</text>
+<rect x="360.00" y="250" width="3.47" height="9" rx="2" fill="#ae4a25"/>
+<path d="M360,247v15" stroke="#54677c" stroke-width="1.2"/>
+<text x="360" y="242" font-size="16" font-weight="400" text-anchor="middle">+22.4</text>
+<rect x="510.00" y="250" width="47.82" height="9" rx="2" fill="#ae4a25"/>
+<path d="M510,247v15" stroke="#54677c" stroke-width="1.2"/>
+<text x="510" y="242" font-size="16" font-weight="400" text-anchor="middle">+308.5</text>
+<rect x="660.00" y="250" width="1.52" height="9" rx="2" fill="#ae4a25"/>
+<path d="M660,247v15" stroke="#54677c" stroke-width="1.2"/>
+<text x="660" y="242" font-size="16" font-weight="400" text-anchor="middle">+9.8</text>
+<rect x="809.15" y="250" width="0.85" height="9" rx="2" fill="#127b73"/>
+<path d="M810,247v15" stroke="#54677c" stroke-width="1.2"/>
+<text x="810" y="242" font-size="16" font-weight="400" text-anchor="middle">-5.5</text>
+<rect x="960.00" y="250" width="48.03" height="9" rx="2" fill="#ae4a25"/>
+<path d="M960,247v15" stroke="#54677c" stroke-width="1.2"/>
+<text x="960" y="242" font-size="16" font-weight="700" text-anchor="middle">+309.8</text>
+<text x="22" y="300" font-size="15" font-weight="700" text-anchor="start">34r − 34z</text>
+<rect x="210.00" y="301" width="14.20" height="9" rx="2" fill="#ae4a25"/>
+<path d="M210,298v15" stroke="#54677c" stroke-width="1.2"/>
+<text x="210" y="293" font-size="16" font-weight="400" text-anchor="middle">+91.6</text>
+<rect x="360.00" y="301" width="1.19" height="9" rx="2" fill="#ae4a25"/>
+<path d="M360,298v15" stroke="#54677c" stroke-width="1.2"/>
+<text x="360" y="293" font-size="16" font-weight="400" text-anchor="middle">+7.7</text>
+<rect x="494.43" y="301" width="15.57" height="9" rx="2" fill="#127b73"/>
+<path d="M510,298v15" stroke="#54677c" stroke-width="1.2"/>
+<text x="510" y="293" font-size="16" font-weight="400" text-anchor="middle">-100.5</text>
+<rect x="660.00" y="301" width="0.45" height="9" rx="2" fill="#ae4a25"/>
+<path d="M660,298v15" stroke="#54677c" stroke-width="1.2"/>
+<text x="660" y="293" font-size="16" font-weight="400" text-anchor="middle">+2.9</text>
+<rect x="802.20" y="301" width="7.80" height="9" rx="2" fill="#127b73"/>
+<path d="M810,298v15" stroke="#54677c" stroke-width="1.2"/>
+<text x="810" y="293" font-size="16" font-weight="400" text-anchor="middle">-50.3</text>
+<rect x="952.47" y="301" width="7.53" height="9" rx="2" fill="#127b73"/>
+<path d="M960,298v15" stroke="#54677c" stroke-width="1.2"/>
+<text x="960" y="293" font-size="16" font-weight="700" text-anchor="middle">-48.6</text>
+<text x="22" y="351" font-size="15" font-weight="700" text-anchor="start">36r − 36z</text>
+<rect x="197.53" y="352" width="12.47" height="9" rx="2" fill="#127b73"/>
+<path d="M210,349v15" stroke="#54677c" stroke-width="1.2"/>
+<text x="210" y="344" font-size="16" font-weight="400" text-anchor="middle">-80.5</text>
+<rect x="360.00" y="352" width="0.67" height="9" rx="2" fill="#ae4a25"/>
+<path d="M360,349v15" stroke="#54677c" stroke-width="1.2"/>
+<text x="360" y="344" font-size="16" font-weight="400" text-anchor="middle">+4.3</text>
+<rect x="510.00" y="352" width="24.37" height="9" rx="2" fill="#ae4a25"/>
+<path d="M510,349v15" stroke="#54677c" stroke-width="1.2"/>
+<text x="510" y="344" font-size="16" font-weight="400" text-anchor="middle">+157.3</text>
+<rect x="659.11" y="352" width="0.89" height="9" rx="2" fill="#127b73"/>
+<path d="M660,349v15" stroke="#54677c" stroke-width="1.2"/>
+<text x="660" y="344" font-size="16" font-weight="400" text-anchor="middle">-5.7</text>
+<rect x="810.00" y="352" width="1.51" height="9" rx="2" fill="#ae4a25"/>
+<path d="M810,349v15" stroke="#54677c" stroke-width="1.2"/>
+<text x="810" y="344" font-size="16" font-weight="400" text-anchor="middle">+9.7</text>
+<rect x="960.00" y="352" width="13.18" height="9" rx="2" fill="#ae4a25"/>
+<path d="M960,349v15" stroke="#54677c" stroke-width="1.2"/>
+<text x="960" y="344" font-size="16" font-weight="700" text-anchor="middle">+85.0</text>
+<rect x="8" y="374" width="1054" height="48" fill="#eff5fb"/>
+<text x="22" y="402" font-size="15" font-weight="700" text-anchor="start">71r − 71z</text>
+<rect x="210.00" y="403" width="23.37" height="9" rx="2" fill="#ae4a25"/>
+<path d="M210,400v15" stroke="#54677c" stroke-width="1.2"/>
+<text x="210" y="395" font-size="16" font-weight="400" text-anchor="middle">+150.8</text>
+<rect x="360.00" y="403" width="1.52" height="9" rx="2" fill="#ae4a25"/>
+<path d="M360,400v15" stroke="#54677c" stroke-width="1.2"/>
+<text x="360" y="395" font-size="16" font-weight="400" text-anchor="middle">+9.8</text>
+<rect x="510.00" y="403" width="38.05" height="9" rx="2" fill="#ae4a25"/>
+<path d="M510,400v15" stroke="#54677c" stroke-width="1.2"/>
+<text x="510" y="395" font-size="16" font-weight="400" text-anchor="middle">+245.5</text>
+<rect x="660.00" y="403" width="10.37" height="9" rx="2" fill="#ae4a25"/>
+<path d="M660,400v15" stroke="#54677c" stroke-width="1.2"/>
+<text x="660" y="395" font-size="16" font-weight="400" text-anchor="middle">+66.9</text>
+<rect x="798.93" y="403" width="11.07" height="9" rx="2" fill="#127b73"/>
+<path d="M810,400v15" stroke="#54677c" stroke-width="1.2"/>
+<text x="810" y="395" font-size="16" font-weight="400" text-anchor="middle">-71.4</text>
+<rect x="960.00" y="403" width="62.24" height="9" rx="2" fill="#ae4a25"/>
+<path d="M960,400v15" stroke="#54677c" stroke-width="1.2"/>
+<text x="960" y="395" font-size="16" font-weight="700" text-anchor="middle">+401.6</text>
+<rect x="22" y="442" width="14" height="12" fill="#127b73"/>
+<text x="45" y="453" font-size="16" font-weight="400" text-anchor="start">Guard faster</text>
+<rect x="215" y="442" width="14" height="12" fill="#ae4a25"/>
+<text x="238" y="453" font-size="16" font-weight="400" text-anchor="start">Guard slower</text>
+<text x="412" y="453" font-size="16" font-weight="400" text-anchor="start">Each bar uses the same scale. Residual closes the wall clock.</text>
+<text x="22" y="486" font-size="15" font-weight="400" text-anchor="start">Instrumented runs only. The first two comparisons use the same Mooncake client. The 36 pair used CUPTI.</text>
+</g></svg>

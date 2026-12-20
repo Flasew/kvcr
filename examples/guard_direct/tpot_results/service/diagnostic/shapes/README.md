@@ -4,6 +4,8 @@
 
 **Guard took 299.5 µs longer per decode graph before the first client arrived. During serving it took 302.0 µs longer across 28 matched steps.** Every one of the 12 fixed comparisons favored Mooncake. This reproduces the gap without request scheduling, routing or a real cache transfer. Startup order remains a possible cause.
 
+[The time breakdown](../timing/README.md) puts the graph gap in context. Saving 299.5 µs per full replay at the same call count would account for about 46 ms of the 402 ms client difference on the mean replica clock. Steps with new prompt work also differed in duration and batch composition.
+
 ![Graph timing at six fixed shapes on both TP4 replicas](shape.svg)
 
 ## What the GPU measured
