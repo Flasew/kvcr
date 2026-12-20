@@ -1,0 +1,166 @@
+diff --git a/examples/guard_direct/gd35/place.py b/examples/guard_direct/gd35/place.py
+--- a/examples/guard_direct/gd35/place.py
++++ b/examples/guard_direct/gd35/place.py
+@@ -1,5 +1,5 @@
+ # SPDX-License-Identifier: Apache-2.0
+-"""Place the four independent Guard pools on the NUMA nodes of their GPUs."""
++"""Place the four independent Guard pools, local to their GPUs by default."""
+
+ import ctypes
+ import json
+@@ -17,6 +17,39 @@
+
+
+ def enabled(env):
++    mode = env.get("D35_POOL_MEMORY")
++    if mode is not None and not (
++        mode in ("0", "1")
++        and env.get("D35_PLACE") == "1"
++        and env.get("D35_FAMILY") == "glm53"
++        and env.get("D35_N196") == "prefetch"
++        and env.get("D35_DMA_WINDOW_PAGES") == env.get("D35_DMA_DRAIN_PAGES") == "32"
++        and all(
++            env.get(k) == "1"
++            for k in (
++                "DIRECT_MLA_SINGLE",
++                "D35_LOW_OWNER",
++                "D35_READERS",
++                "D35_LOCAL_BATCH",
++                "D35_READER_NATIVE",
++                "D35_READER_BLOCKING",
++                "D35_SHARED_STORE_EVENT",
++            )
++        )
++        and all(
++            env.get(k, "0") == "0"
++            for k in (
++                "D35_TP_BATCH",
++                "D35_FIRST_RESTORE",
++                "D35_DEFER_FANOUT",
++                "D35_WARM_FANOUT",
++                "D35_SHARE_DELIVERY_STREAM",
++                "D35_FANOUT_HEADER",
++                "D35_LATE_HEADER",
++            )
++        )
++    ):
++        raise ValueError("D35_POOL_MEMORY requires the original GLM TP4 configuration")
+     flag = env.get("D35_PLACE", "0")
+     if flag == "0":
+         return False
+@@ -37,6 +70,61 @@
+     return True
+
+
++def _pool_memory(env, budget):
++    """Freeze both service bindings from one preallocation buddy snapshot."""
++    mode = env.get("D35_POOL_MEMORY")
++    if mode is None:
++        return None
++    if not enabled(env) or budget != 8 * GIB:
++        raise ValueError("Expected GLM deployment and 8 GiB per rank")
++    pmd = int(Path("/sys/kernel/mm/transparent_hugepage/hpage_pmd_size").read_text())
++    page = mmap.PAGESIZE
++    if page != 65536 or pmd != 512 << 20:
++        raise RuntimeError("Unexpected pool placement page geometry")
++    zones = {}
++    observed_ns = time.monotonic_ns()
++    for line in Path("/proc/buddyinfo").read_text().splitlines():
++        fields = line.split()
++        if len(fields) < 5:
++            raise RuntimeError("Malformed buddyinfo line")
++        if fields[3] != "Normal":
++            continue
++        node = int(fields[1].removesuffix(","))
++        counts = list(map(int, fields[4:]))
++        if (
++            fields[:4] != ["Node", f"{node},", "zone", "Normal"]
++            or node in zones
++            or len(counts) != 14
++            or min(counts) < 0
++            or not any(counts)
++        ):
++            raise RuntimeError("Malformed pool placement counters")
++        zones[node] = counts
++    if set(zones) != {0, 1}:
++        raise RuntimeError("Expected exactly two Normal zones")
++    normal = [zones[i] for i in (0, 1)]
++    free = [
++        sum(count * (page << order) for order, count in enumerate(row))
++        for row in normal
++    ]
++    # Keep more than 67 GiB free beyond four 8 GiB payloads and their journals.
++    move = (
++        mode == "1"
++        and free[0] > 100 * GIB
++        and 100 * normal[0][-1] * pmd > 18 * free[0]
++        and 100 * normal[1][-1] * pmd < 8 * free[1]
++    )
++    return {
++        "mode": int(mode),
++        "observed_ns": observed_ns,
++        "page_bytes": page,
++        "pmd_bytes": pmd,
++        "normal": normal,
++        "free_bytes": free,
++        "memory_nodes": [0, 0 if move else 1],
++    }
++
++
+ def _gpu_pci(index):
+     # Called in the process that owns the live KV tensors. nvidia-smi index
+     # order need not match CUDA's order after device visibility remapping.
+@@ -110,6 +198,8 @@
+         self.sock = sock
+         self.budget = budget
+         self.topology = topology
++        self.memory_nodes = (0, 1)
++        self.record_pool = False
+         self.processes = []
+         self.returncode = None
+         self.deadline = time.monotonic() + 870  # layout handoff times out at 900 s
+@@ -137,8 +227,12 @@
+                 guard=local,
+                 pid=self.processes[node].pid,
+                 pool=pool.name,
+-                resident_pages_sampled=_sample(pool, node, self.budget),
+-            )
++                resident_pages_sampled=_sample(
++                    pool, self.memory_nodes[node], self.budget
++                ),
++            )
++            if self.record_pool:
++                row["pool_node"] = self.memory_nodes[node]
+         if self.poll() is not None:
+             raise RuntimeError("Guard exited during NUMA verification")
+         print("DIRECT_NUMA_VERIFIED", json.dumps(self.topology), flush=True)
+@@ -159,6 +253,15 @@
+     ):
+         raise ValueError("Unexpected NUMA deployment geometry")
+     guards = Guards(sock, budget, topology)
++    choice = _pool_memory(env, budget)
++    if choice is not None:
++        if any(row["device"] != row["rank"] for row in topology):
++            raise ValueError("Unexpected GPU device in pool experiment")
++        guards.memory_nodes = tuple(choice["memory_nodes"])
++        guards.record_pool = True
++        print(
++            "DIRECT_POOL_MEMORY " + json.dumps(choice) + " END_POOL_MEMORY", flush=True
++        )
+     try:
+         for n in (0, 1):
+             directory = sock.parent / "pools" / str(n)
+@@ -171,7 +274,12 @@
+             # An available system hugetlbfs would bypass per-service paths.
+             args.append("--disable-hugepages")
+             proc = subprocess.Popen(
+-                ["numactl", f"--cpunodebind={n}", f"--membind={n}", *args],
++                [
++                    "numactl",
++                    f"--cpunodebind={n}",
++                    f"--membind={guards.memory_nodes[n]}",
++                    *args,
++                ],
+                 env={**env, "CUDA_VISIBLE_DEVICES": ""},
+                 start_new_session=True,
+             )

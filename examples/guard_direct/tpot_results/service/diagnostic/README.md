@@ -4,6 +4,8 @@
 
 [Full serving comparison](../README.md) · [Pilot clients](clients.csv) · [Per-replica checks](activation.csv) · [Wall time](timing.csv)
 
+**[NUMA placement](placement/README.md) reduced migration waits but slowed copies.** Guard moved buffers on one of the two replicas. It beat local Guard by 0.45% and 2.22% in the two matched controls. Across four comparisons with Mooncake it averaged 214.72 versus 215.38 output tokens/s. Send p99 improved by 720 ms and ready p99 by 87 ms. Weighted TPOT rose 5.14 ms. Keep local memory as the default.
+
 **[Four more pairs](replay/README.md) put the forced restore behind Mooncake by 1.16% on average.** Two wins did not offset the losses. Even the best leave-one-pair-out mean was negative. Sharing one CUDA stream averaged 5.35 output tokens/s behind Mooncake in two separate pairs.
 
 - [Matched inputs](token/README.md) narrow the historical comparison to identical prompts, generated prefixes and single-decoder positions. Only three requests contributed exact matches before the natural fallback. The new forced restore had no exact matches to its own control under these criteria.

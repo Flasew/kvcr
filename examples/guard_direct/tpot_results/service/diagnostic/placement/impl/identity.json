@@ -1,0 +1,11 @@
+{
+  "files": {
+    "examples/guard_direct/gd35/place.py": "11deddbd9ea1563df3f96cd8a67ac83342d9e8c8824a0e3cdbf851bd70bf7608"
+  },
+  "inputs": {
+    "examples/guard_direct/gd35/place.py": "12a053de4dc56841012bc5a24b8e7474d206302106756a0ecc4b2090cb4861c3"
+  },
+  "plan": "d1dbdfa0fe60938b53fcdb88048b174df889138c7e09f920bf2cab91a6b4723c",
+  "sha256": "b110907b76dd9b9d2c11b269e9042fae277025dbec4e71210a947add5e9e830b",
+  "live_patch_sha256": "28e535f1b3fde83ce94689d02a1bd4061ab4cad22975dd25979677eb816053b2"
+}
