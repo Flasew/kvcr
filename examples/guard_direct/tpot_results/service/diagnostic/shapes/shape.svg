@@ -1,0 +1,111 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 595" width="1080" height="595">
+<rect width="1080" height="595" fill="#ffffff"/>
+<g font-family="Arial, DejaVu Sans, sans-serif">
+<text x="24.0" y="34.0" text-anchor="start" font-size="25" font-weight="700" fill="#182f46">Decode graph timing at fixed inputs and batch shapes</text>
+<text x="24.0" y="61.0" text-anchor="start" font-size="16" font-weight="400" fill="#182f46">GLM-5.3   /   Two TP4 replicas   /   Synthetic histories   /   Cold prefill reference 57,171 positions/s</text>
+<text x="22.0" y="116.0" text-anchor="start" font-size="15" font-weight="700" fill="#182f46">Rows</text>
+<text x="92.0" y="116.0" text-anchor="start" font-size="15" font-weight="700" fill="#182f46">History</text>
+<rect x="12" y="142" width="1056" height="49" fill="#eff5f9"/>
+<text x="46.0" y="171.0" text-anchor="middle" font-size="16" font-weight="700" fill="#182f46">8</text>
+<text x="153.0" y="171.0" text-anchor="end" font-size="16" font-weight="400" fill="#182f46">4,095</text>
+<text x="46.0" y="223.0" text-anchor="middle" font-size="16" font-weight="700" fill="#182f46">1</text>
+<text x="153.0" y="223.0" text-anchor="end" font-size="16" font-weight="400" fill="#182f46">16,383</text>
+<rect x="12" y="246" width="1056" height="49" fill="#eff5f9"/>
+<text x="46.0" y="275.0" text-anchor="middle" font-size="16" font-weight="700" fill="#182f46">4</text>
+<text x="153.0" y="275.0" text-anchor="end" font-size="16" font-weight="400" fill="#182f46">16,383</text>
+<text x="46.0" y="327.0" text-anchor="middle" font-size="16" font-weight="700" fill="#182f46">8</text>
+<text x="153.0" y="327.0" text-anchor="end" font-size="16" font-weight="400" fill="#182f46">16,383</text>
+<rect x="12" y="350" width="1056" height="49" fill="#eff5f9"/>
+<text x="46.0" y="379.0" text-anchor="middle" font-size="16" font-weight="700" fill="#182f46">10</text>
+<text x="153.0" y="379.0" text-anchor="end" font-size="16" font-weight="400" fill="#182f46">16,383</text>
+<text x="46.0" y="431.0" text-anchor="middle" font-size="16" font-weight="700" fill="#182f46">12</text>
+<text x="153.0" y="431.0" text-anchor="end" font-size="16" font-weight="400" fill="#182f46">16,383</text>
+<text x="315.0" y="100.0" text-anchor="middle" font-size="17" font-weight="700" fill="#0d64aa">Guard − Mooncake</text>
+<text x="315.0" y="122.0" text-anchor="middle" font-size="15" font-weight="400" fill="#182f46">No extra copy</text>
+<path d="M201.0 140.0L201.0 451.0" stroke="#d2e0ea" stroke-width="1"/>
+<text x="201.0" y="474.0" text-anchor="middle" font-size="14" font-weight="400" fill="#182f46">-450</text>
+<path d="M315.0 140.0L315.0 451.0" stroke="#9db1c4" stroke-width="1.6"/>
+<text x="315.0" y="474.0" text-anchor="middle" font-size="14" font-weight="400" fill="#182f46">0</text>
+<path d="M429.0 140.0L429.0 451.0" stroke="#d2e0ea" stroke-width="1"/>
+<text x="429.0" y="474.0" text-anchor="middle" font-size="14" font-weight="400" fill="#182f46">+450</text>
+<path d="M390.9 160.0L389.3 172.0" stroke="#94aec1" stroke-width="2"/>
+<circle cx="390.9" cy="160" r="5" fill="#0d64aa"/>
+<rect x="384.3" y="167" width="10" height="10" fill="white" stroke="#0d64aa" stroke-width="2"/>
+<path d="M413.3 212.0L411.0 224.0" stroke="#94aec1" stroke-width="2"/>
+<circle cx="413.3" cy="212" r="5" fill="#0d64aa"/>
+<rect x="406.0" y="219" width="10" height="10" fill="white" stroke="#0d64aa" stroke-width="2"/>
+<path d="M417.2 264.0L412.7 276.0" stroke="#94aec1" stroke-width="2"/>
+<circle cx="417.2" cy="264" r="5" fill="#0d64aa"/>
+<rect x="407.7" y="271" width="10" height="10" fill="white" stroke="#0d64aa" stroke-width="2"/>
+<path d="M389.6 316.0L388.8 328.0" stroke="#94aec1" stroke-width="2"/>
+<circle cx="389.6" cy="316" r="5" fill="#0d64aa"/>
+<rect x="383.8" y="323" width="10" height="10" fill="white" stroke="#0d64aa" stroke-width="2"/>
+<path d="M392.9 368.0L390.1 380.0" stroke="#94aec1" stroke-width="2"/>
+<circle cx="392.9" cy="368" r="5" fill="#0d64aa"/>
+<rect x="385.1" y="375" width="10" height="10" fill="white" stroke="#0d64aa" stroke-width="2"/>
+<path d="M388.9 420.0L390.9 432.0" stroke="#94aec1" stroke-width="2"/>
+<circle cx="388.9" cy="420" r="5" fill="#0d64aa"/>
+<rect x="385.9" y="427" width="10" height="10" fill="white" stroke="#0d64aa" stroke-width="2"/>
+<text x="315.0" y="496.0" text-anchor="middle" font-size="14" font-weight="400" fill="#182f46">Difference in µs</text>
+<text x="609.0" y="100.0" text-anchor="middle" font-size="17" font-weight="700" fill="#04745f">Guard</text>
+<text x="609.0" y="122.0" text-anchor="middle" font-size="15" font-weight="400" fill="#182f46">With copy − no copy</text>
+<path d="M495.0 140.0L495.0 451.0" stroke="#d2e0ea" stroke-width="1"/>
+<text x="495.0" y="474.0" text-anchor="middle" font-size="14" font-weight="400" fill="#182f46">-100</text>
+<path d="M609.0 140.0L609.0 451.0" stroke="#9db1c4" stroke-width="1.6"/>
+<text x="609.0" y="474.0" text-anchor="middle" font-size="14" font-weight="400" fill="#182f46">0</text>
+<path d="M723.0 140.0L723.0 451.0" stroke="#d2e0ea" stroke-width="1"/>
+<text x="723.0" y="474.0" text-anchor="middle" font-size="14" font-weight="400" fill="#182f46">+100</text>
+<path d="M654.7 160.0L657.7 172.0" stroke="#94aec1" stroke-width="2"/>
+<circle cx="654.7" cy="160" r="5" fill="#04745f"/>
+<rect x="652.7" y="167" width="10" height="10" fill="white" stroke="#04745f" stroke-width="2"/>
+<path d="M667.5 212.0L670.3 224.0" stroke="#94aec1" stroke-width="2"/>
+<circle cx="667.5" cy="212" r="5" fill="#04745f"/>
+<rect x="665.3" y="219" width="10" height="10" fill="white" stroke="#04745f" stroke-width="2"/>
+<path d="M658.9 264.0L659.6 276.0" stroke="#94aec1" stroke-width="2"/>
+<circle cx="658.9" cy="264" r="5" fill="#04745f"/>
+<rect x="654.6" y="271" width="10" height="10" fill="white" stroke="#04745f" stroke-width="2"/>
+<path d="M659.9 316.0L656.1 328.0" stroke="#94aec1" stroke-width="2"/>
+<circle cx="659.9" cy="316" r="5" fill="#04745f"/>
+<rect x="651.1" y="323" width="10" height="10" fill="white" stroke="#04745f" stroke-width="2"/>
+<path d="M677.9 368.0L672.0 380.0" stroke="#94aec1" stroke-width="2"/>
+<circle cx="677.9" cy="368" r="5" fill="#04745f"/>
+<rect x="667.0" y="375" width="10" height="10" fill="white" stroke="#04745f" stroke-width="2"/>
+<path d="M679.9 420.0L673.5 432.0" stroke="#94aec1" stroke-width="2"/>
+<circle cx="679.9" cy="420" r="5" fill="#04745f"/>
+<rect x="668.5" y="427" width="10" height="10" fill="white" stroke="#04745f" stroke-width="2"/>
+<text x="609.0" y="496.0" text-anchor="middle" font-size="14" font-weight="400" fill="#182f46">Difference in µs</text>
+<text x="903.0" y="100.0" text-anchor="middle" font-size="17" font-weight="700" fill="#a94919">Mooncake</text>
+<text x="903.0" y="122.0" text-anchor="middle" font-size="15" font-weight="400" fill="#182f46">With copy − no copy</text>
+<path d="M789.0 140.0L789.0 451.0" stroke="#d2e0ea" stroke-width="1"/>
+<text x="789.0" y="474.0" text-anchor="middle" font-size="14" font-weight="400" fill="#182f46">-100</text>
+<path d="M903.0 140.0L903.0 451.0" stroke="#9db1c4" stroke-width="1.6"/>
+<text x="903.0" y="474.0" text-anchor="middle" font-size="14" font-weight="400" fill="#182f46">0</text>
+<path d="M1017.0 140.0L1017.0 451.0" stroke="#d2e0ea" stroke-width="1"/>
+<text x="1017.0" y="474.0" text-anchor="middle" font-size="14" font-weight="400" fill="#182f46">+100</text>
+<path d="M950.9 160.0L950.8 172.0" stroke="#94aec1" stroke-width="2"/>
+<circle cx="950.9" cy="160" r="5" fill="#a94919"/>
+<rect x="945.8" y="167" width="10" height="10" fill="white" stroke="#a94919" stroke-width="2"/>
+<path d="M960.7 212.0L966.3 224.0" stroke="#94aec1" stroke-width="2"/>
+<circle cx="960.7" cy="212" r="5" fill="#a94919"/>
+<rect x="961.3" y="219" width="10" height="10" fill="white" stroke="#a94919" stroke-width="2"/>
+<path d="M966.8 264.0L955.1 276.0" stroke="#94aec1" stroke-width="2"/>
+<circle cx="966.8" cy="264" r="5" fill="#a94919"/>
+<rect x="950.1" y="271" width="10" height="10" fill="white" stroke="#a94919" stroke-width="2"/>
+<path d="M947.9 316.0L953.9 328.0" stroke="#94aec1" stroke-width="2"/>
+<circle cx="947.9" cy="316" r="5" fill="#a94919"/>
+<rect x="948.9" y="323" width="10" height="10" fill="white" stroke="#a94919" stroke-width="2"/>
+<path d="M976.2 368.0L971.1 380.0" stroke="#94aec1" stroke-width="2"/>
+<circle cx="976.2" cy="368" r="5" fill="#a94919"/>
+<rect x="966.1" y="375" width="10" height="10" fill="white" stroke="#a94919" stroke-width="2"/>
+<path d="M971.6 420.0L979.7 432.0" stroke="#94aec1" stroke-width="2"/>
+<circle cx="971.6" cy="420" r="5" fill="#a94919"/>
+<rect x="974.7" y="427" width="10" height="10" fill="white" stroke="#a94919" stroke-width="2"/>
+<text x="903.0" y="496.0" text-anchor="middle" font-size="14" font-weight="400" fill="#182f46">Difference in µs</text>
+<circle cx="28" cy="526" r="5" fill="#182f46"/>
+<rect x="141" y="521" width="10" height="10" fill="white" stroke="#182f46" stroke-width="2"/>
+<text x="42.0" y="532.0" text-anchor="start" font-size="16" font-weight="400" fill="#182f46">Replica 0</text>
+<text x="161.0" y="532.0" text-anchor="start" font-size="16" font-weight="400" fill="#182f46">Replica 1</text>
+<text x="303.0" y="532.0" text-anchor="start" font-size="16" font-weight="400" fill="#182f46">Positive values mean a longer graph. Panel scales can differ.</text>
+<text x="22.0" y="562.0" text-anchor="start" font-size="15" font-weight="400" fill="#182f46">Each point uses median TP4 timing across 20 repeats. The extra copy writes private scratch memory.</text>
+<text x="22.0" y="583.0" text-anchor="start" font-size="15" font-weight="400" fill="#182f46">Each replica runs Guard first. Timing differences include execution order and model initialization.</text>
+</g></svg>
