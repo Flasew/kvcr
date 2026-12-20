@@ -10,6 +10,8 @@
 
 **Which setting would I keep?** Use the 32-page restore window and shared store events (R′). Leave early dispatch opt-in. In [two direct comparisons](diagnostic/short/controls/README.md) against the same Guard build with early dispatch disabled, it improved throughput once. I would also leave the [combined owner and early-restore path](diagnostic/combined/README.md) off. The combination won one of four pairs and averaged 214.68 versus 216.19 output tokens/s.
 
+The [GPU clock check](diagnostic/clocks/README.md) found that removing runs with sampled clock dips left 223 µs of the 250 µs median gap in isolated decode. The sensors sample every 250 ms, so they can miss brief dips.
+
 ## Matched comparisons
 
 ![Throughput, weighted TPOT and time to first token in each live pair, Guard minus Mooncake](paths.svg)

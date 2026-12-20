@@ -1,0 +1,113 @@
+study,slice,cold_pair_tok_s,matches,pairs,slower,gap_us,ref_us,prior_power_delta_w,service_power_delta_w,prior_temp_delta_c,clock_only_need_mhz,clock_model_us,inside_both,interior_both
+Original Guard R′,all,57171,506,24,24,390.48,10904.139,0.476,-0.071,,,,0,0
+Original Guard R′,queue_100us,57171,479,24,24,382.936,10902.656,0.476,0.593,,,,0,0
+Original Guard R′,prior_power_20W,57171,241,23,23,391.441,11000.03,2.71,3.256,,,,0,0
+Original Guard R′,service_power_20W,57171,466,24,24,378.416,10846.332,0.476,-0.071,,,,0,0
+Original Guard R′,each_rank_power_20W,57171,75,20,19,348.409,10731.102,-0.516,1.74,,,,0,0
+Original Guard R′,balanced,57171,225,23,23,386.513,10984.846,5.188,3.256,,,,0,0
+Original Guard R′,first_half,57171,59,22,16,281.459,11994.938,-3.969,-3.44,,,,0,0
+Original Guard R′,second_half,57171,426,24,23,371.882,10657.222,2.695,1.423,,,,0,0
+One copy stream,all,57171,58,2,2,1107.268,11091.085,-10.993,-9.57,-0.5,181.099,0.0,0,0
+One copy stream,queue_100us,57171,58,2,2,1107.268,11091.085,-10.993,-9.57,-0.5,181.099,0.0,0,0
+One copy stream,prior_power_20W,57171,23,2,2,1079.443,10941.282,-8.886,-9.57,-0.25,178.673,0.0,0,0
+One copy stream,service_power_20W,57171,58,2,2,1107.268,11091.085,-10.993,-9.57,-0.5,181.099,0.0,0,0
+One copy stream,each_rank_power_20W,57171,5,2,1,102.576,11981.638,-5.388,-9.57,0.25,10.982,0.0,0,0
+One copy stream,balanced,57171,23,2,2,1079.443,10941.282,-8.886,-9.57,-0.25,178.673,0.0,0,0
+One copy stream,first_half,57171,11,2,2,1414.244,12590.696,-49.731,-9.3,-0.5,215.236,-0.655,0,0
+One copy stream,second_half,57171,45,2,2,953.73,10979.114,-9.989,-9.57,0.0,164.156,0.0,0,0
+One copy stream,bracket_fixed,57171,58,2,2,1107.268,11091.085,-10.993,-9.57,-0.5,181.099,0.0,0,0
+One copy stream,whole_service_fixed,57171,36,2,2,406.754,10991.946,-22.306,-9.57,-0.5,74.617,0.0,0,0
+One copy stream,peak_no_hotter,57171,42,2,2,861.666,11201.394,-32.894,-9.57,-0.5,148.816,0.0,0,0
+One copy stream,each_rank_no_hotter,57171,23,2,2,1389.117,11005.212,-45.164,-9.03,-1.0,219.488,-1.374,0,0
+One copy stream,all_ranks_within_1C,57171,1,1,1,3755.787,13558.791,-27.41,-12.73,0.0,447.278,-3.23,0,0
+Clock coverage vs Mooncake,all,57171,472,20,18,250.224,11221.634,-6.883,-3.418,0.0,46.149,0.0,2,1
+Clock coverage vs Mooncake,queue_100us,57171,463,20,19,250.224,11228.237,-9.993,-1.214,0.0,46.149,0.0,2,1
+Clock coverage vs Mooncake,prior_power_20W,57171,163,20,17,293.697,11439.792,-1.41,4.939,0.0,58.479,0.0,1,0
+Clock coverage vs Mooncake,service_power_20W,57171,410,20,17,239.264,11276.54,-4.166,-1.214,0.0,42.745,0.0,2,1
+Clock coverage vs Mooncake,each_rank_power_20W,57171,58,15,12,512.737,11212.769,0.895,1.813,0.0,95.403,0.0,1,0
+Clock coverage vs Mooncake,balanced,57171,142,20,17,385.697,11462.544,-1.165,4.939,0.0,74.285,0.0,1,0
+Clock coverage vs Mooncake,first_half,57171,79,20,16,291.081,12147.223,0.602,-4.056,0.0,45.124,0.0,1,0
+Clock coverage vs Mooncake,second_half,57171,384,20,18,261.385,10925.342,-12.88,-3.758,0.0,48.871,0.0,1,1
+Clock coverage vs Mooncake,bracket_fixed,57171,472,20,18,250.224,11221.634,-6.883,-3.418,0.0,46.149,0.0,2,1
+Clock coverage vs Mooncake,whole_service_fixed,57171,292,20,18,222.728,11351.003,2.416,-0.756,0.25,42.832,0.0,2,1
+Clock coverage vs Mooncake,peak_no_hotter,57171,303,20,17,217.425,11218.093,-18.729,-11.793,-1.0,42.302,0.0,2,1
+Clock coverage vs Mooncake,each_rank_no_hotter,57171,179,19,14,187.36,11008.032,-31.698,-10.812,-1.0,31.298,0.0,2,1
+Clock coverage vs Mooncake,all_ranks_within_1C,57171,13,4,4,208.0,11500.889,-13.881,-8.969,0.0,36.519,-2.867,0,0
+First owner transfer,all,57171,134,4,4,315.585,10937.574,-20.12,-3.813,-0.5,66.117,0.0,2,1
+First owner transfer,queue_100us,57171,133,4,4,315.585,10938.627,-20.12,-3.813,-0.5,66.117,0.0,2,1
+First owner transfer,prior_power_20W,57171,30,4,3,187.8,11164.444,4.221,7.293,0.0,40.952,0.0,1,0
+First owner transfer,service_power_20W,57171,91,4,3,114.937,10986.786,-13.292,7.293,-0.25,22.267,0.0,2,1
+First owner transfer,each_rank_power_20W,57171,11,3,2,186.465,10310.552,2.993,-12.774,-1.0,44.13,0.0,1,0
+First owner transfer,balanced,57171,27,4,4,385.697,11340.915,6.043,7.293,0.0,75.554,0.0,1,0
+First owner transfer,first_half,57171,21,4,4,202.008,12252.165,-5.421,-3.813,-0.75,31.487,0.0,1,0
+First owner transfer,second_half,57171,110,4,4,347.321,10717.795,-27.442,-9.238,-0.75,72.136,0.0,1,1
+First owner transfer,bracket_fixed,57171,134,4,4,315.585,10937.574,-20.12,-3.813,-0.5,66.117,0.0,2,1
+First owner transfer,whole_service_fixed,57171,90,4,3,173.233,10514.417,17.09,7.293,0.25,36.186,0.0,2,1
+First owner transfer,peak_no_hotter,57171,91,4,4,802.947,10483.798,-34.819,-17.346,-1.75,138.183,0.946,2,1
+First owner transfer,each_rank_no_hotter,57171,64,4,4,554.705,10968.655,-64.28,-14.664,-2.0,88.36,0.0,2,1
+First owner transfer,all_ranks_within_1C,57171,0,0,0,,,,,,,,0,0
+Adaptive placement,all,57171,63,4,4,332.64,11334.751,3.501,0.974,1.0,61.095,0.0,0,0
+Adaptive placement,queue_100us,57171,63,4,4,332.64,11334.751,3.501,0.974,1.0,61.095,0.0,0,0
+Adaptive placement,prior_power_20W,57171,30,4,4,258.385,11403.649,-9.086,5.074,0.0,46.259,0.0,0,0
+Adaptive placement,service_power_20W,57171,62,4,4,321.68,11334.751,3.501,0.974,1.0,59.778,0.0,0,0
+Adaptive placement,each_rank_power_20W,57171,12,2,2,440.017,11148.4,-6.298,-0.239,1.5,82.119,0.0,0,0
+Adaptive placement,balanced,57171,22,4,4,221.904,11449.185,-10.026,5.074,0.0,38.598,0.0,0,0
+Adaptive placement,first_half,57171,11,4,3,415.904,11599.425,27.161,-5.832,1.0,67.624,0.0,0,0
+Adaptive placement,second_half,57171,52,4,4,266.969,11287.461,2.246,0.974,1.0,50.667,0.0,0,0
+Adaptive placement,bracket_fixed,57171,63,4,4,332.64,11334.751,3.501,0.974,1.0,61.095,0.0,0,0
+Adaptive placement,whole_service_fixed,57171,52,4,4,436.705,11366.007,18.065,-3.995,1.75,85.567,0.0,0,0
+Adaptive placement,peak_no_hotter,57171,29,4,3,212.224,11361.888,-13.881,-3.995,0.0,37.476,0.0,0,0
+Adaptive placement,each_rank_no_hotter,57171,11,3,2,159.409,10555.64,10.125,-7.045,0.0,28.733,0.0,0,0
+Adaptive placement,all_ranks_within_1C,57171,11,2,2,208.0,11500.889,-13.881,0.105,0.0,36.519,-2.054,0,0
+Early short prefill,all,57171,144,6,5,216.345,11271.242,-7.464,-1.849,0.0,41.311,-0.986,0,0
+Early short prefill,queue_100us,57171,140,6,5,216.345,11248.22,-7.464,1.135,0.0,41.311,-1.436,0,0
+Early short prefill,prior_power_20W,57171,57,6,4,329.025,11356.093,-1.165,5.413,0.0,65.246,-2.37,0,0
+Early short prefill,service_power_20W,57171,126,6,5,235.449,11288.018,-7.464,-1.849,0.0,42.374,-0.435,0,0
+Early short prefill,each_rank_power_20W,57171,24,5,4,354.401,11212.769,5.67,1.813,0.0,73.964,0.0,0,0
+Early short prefill,balanced,57171,51,6,4,380.121,11356.093,-1.165,5.413,0.0,71.966,-2.372,0,0
+Early short prefill,first_half,57171,18,6,5,306.56,12148.459,-18.543,1.236,0.5,51.545,0.0,0,0
+Early short prefill,second_half,57171,123,6,5,180.496,11070.15,-8.148,5.413,0.0,34.651,-0.889,0,0
+Early short prefill,bracket_fixed,57171,144,6,5,216.345,11271.242,-7.464,-1.849,0.0,41.311,-0.986,0,0
+Early short prefill,whole_service_fixed,57171,69,6,6,212.616,11351.003,19.193,4.5,0.5,39.915,0.0,0,0
+Early short prefill,peak_no_hotter,57171,99,6,5,222.368,11352.5,-8.274,-8.834,-1.0,43.975,-0.903,0,0
+Early short prefill,each_rank_no_hotter,57171,54,6,3,118.512,10960.899,-32.534,-7.376,-1.5,24.189,-0.566,0,0
+Early short prefill,all_ranks_within_1C,57171,1,1,1,18.144,10691.295,4.92,-16.566,-1.0,3.493,-2.503,0,0
+Both restore changes,all,57171,73,4,3,102.977,11296.709,-0.218,2.109,0.0,24.724,-0.482,0,0
+Both restore changes,queue_100us,57171,69,4,4,121.664,11298.733,-3.328,2.109,0.0,28.483,-0.482,0,0
+Both restore changes,prior_power_20W,57171,23,4,4,473.193,11856.873,-1.336,1.541,0.25,79.741,-0.551,0,0
+Both restore changes,service_power_20W,57171,73,4,3,102.977,11296.709,-0.218,2.109,0.0,24.724,-0.482,0,0
+Both restore changes,each_rank_power_20W,57171,6,3,3,1007.331,11122.32,0.895,8.952,1.0,180.682,-1.102,0,0
+Both restore changes,balanced,57171,19,4,3,528.497,11856.873,0.041,-2.542,0.75,85.561,-0.551,0,0
+Both restore changes,first_half,57171,18,4,2,170.881,12134.876,1.149,-2.542,0.0,24.89,-0.563,0,0
+Both restore changes,second_half,57171,54,4,3,117.553,10869.093,-29.556,-4.779,-1.0,29.715,0.0,0,0
+Both restore changes,bracket_fixed,57171,73,4,3,102.977,11296.709,-0.218,2.109,0.0,24.724,-0.482,0,0
+Both restore changes,whole_service_fixed,57171,45,4,3,136.864,11356.718,-14.261,-7.772,-0.5,26.219,0.0,0,0
+Both restore changes,peak_no_hotter,57171,42,4,3,119.377,11152.989,-29.629,-7.772,-1.5,24.17,0.0,0,0
+Both restore changes,each_rank_no_hotter,57171,27,4,3,106.322,11213.676,-37.453,-7.772,-1.0,19.705,0.0,0,0
+Both restore changes,all_ranks_within_1C,57171,0,0,0,,,,,,,,0,0
+Early − disabled Guard,all,57171,36,2,2,59.073,11534.193,15.553,-3.413,0.0,10.26,0.496,0,0
+Early − disabled Guard,queue_100us,57171,34,2,2,59.073,11486.481,21.241,-3.413,0.0,10.26,0.467,0,0
+Early − disabled Guard,prior_power_20W,57171,17,2,1,-8.465,11837.418,-4.81,-3.413,-1.0,-1.909,0.68,0,0
+Early − disabled Guard,service_power_20W,57171,36,2,2,59.073,11534.193,15.553,-3.413,0.0,10.26,0.496,0,0
+Early − disabled Guard,each_rank_power_20W,57171,11,2,0,-273.057,11852.858,-2.244,10.232,-0.5,-49.981,-1.356,0,0
+Early − disabled Guard,balanced,57171,12,2,1,3.224,11708.458,-7.323,-3.413,-1.0,0.183,0.688,0,0
+Early − disabled Guard,first_half,57171,5,2,1,100.008,12354.303,33.109,4.343,-0.75,14.638,-0.677,0,0
+Early − disabled Guard,second_half,57171,31,2,1,-59.056,11509.762,14.346,-3.413,-0.5,-10.317,0.514,0,0
+Early − disabled Guard,bracket_fixed,57171,36,2,2,59.073,11534.193,15.553,-3.413,0.0,10.26,0.496,0,0
+Early − disabled Guard,whole_service_fixed,57171,12,2,2,191.793,11677.459,19.514,-1.546,-0.5,33.618,0.0,0,0
+Early − disabled Guard,peak_no_hotter,57171,22,2,2,39.472,11596.282,0.43,-15.191,-1.0,7.048,2.06,0,0
+Early − disabled Guard,each_rank_no_hotter,57171,8,2,0,-109.184,12426.052,-4.656,-3.413,-0.5,-19.123,1.026,0,0
+Early − disabled Guard,all_ranks_within_1C,57171,2,1,1,263.792,13191.107,6.272,-1.406,0.0,40.168,-1.536,0,0
+Placement − local Guard,all,57171,45,2,1,-337.225,10841.846,20.309,-7.756,0.5,-81.078,0.0,0,0
+Placement − local Guard,queue_100us,57171,44,2,1,-301.841,10817.942,17.774,-7.756,0.5,-78.191,0.0,0,0
+Placement − local Guard,prior_power_20W,57171,9,2,2,658.138,11738.143,-4.122,11.694,0.5,107.733,0.0,0,0
+Placement − local Guard,service_power_20W,57171,33,2,1,-384.273,10482.347,42.367,-7.756,1.0,-89.208,0.0,0,0
+Placement − local Guard,each_rank_power_20W,57171,1,1,0,-936.515,12073.507,-0.87,26.49,0.0,-173.395,0.0,0,0
+Placement − local Guard,balanced,57171,8,2,1,74.192,11613.85,-4.369,11.694,0.5,1.937,0.0,0,0
+Placement − local Guard,first_half,57171,5,2,1,-83.921,12547.322,0.877,1.969,0.75,-20.598,0.0,0,0
+Placement − local Guard,second_half,57171,40,2,1,-348.241,10656.103,22.332,-7.756,0.5,-81.429,0.0,0,0
+Placement − local Guard,bracket_fixed,57171,44,2,1,-348.241,10817.942,22.126,-7.756,0.5,-81.429,0.0,0,0
+Placement − local Guard,whole_service_fixed,57171,42,2,1,-348.241,10817.942,23.28,-7.756,0.5,-85.791,0.0,0,0
+Placement − local Guard,peak_no_hotter,57171,19,2,1,52.784,11637.59,-7.267,15.082,-0.5,6.42,0.454,0,0
+Placement − local Guard,each_rank_no_hotter,57171,10,2,1,-293.168,11414.522,10.899,18.471,-1.0,-53.961,0.928,0,0
+Placement − local Guard,all_ranks_within_1C,57171,0,0,0,,,,,,,,0,0

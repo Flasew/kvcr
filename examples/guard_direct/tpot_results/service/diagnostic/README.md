@@ -4,6 +4,8 @@
 
 [Full serving comparison](../README.md) · [Pilot clients](clients.csv) · [Per-replica checks](activation.csv) · [Wall time](timing.csv)
 
+**[Sustained GPU clock differences](clocks/README.md) explain little of the observed gap.** Among the 20 comparisons with clock telemetry, the median difference was +250 µs on isolated decode steps. It remained +223 µs after excluding workers with any sampled clock dip. Transients shorter than the sampling interval could escape detection.
+
 **[Earlier dispatch on short prefills](short/controls/README.md) helped some requests without a clear throughput win.** All 51 targeted batches in six enabled clients finished by the scheduler observation of retirement. Weighted TPOT averaged 1.26 ms lower than Mooncake and ready TTFT p99 averaged 174 ms higher. See [when the pages became usable](../visibility.md) and [how latency moved between phases](../account.md).
 
 **[Combining the first owner transfer with early dispatch](combined/README.md) did not establish a speedup.** The combination won one of four pairs and averaged 214.68 versus 216.19 output tokens/s.
