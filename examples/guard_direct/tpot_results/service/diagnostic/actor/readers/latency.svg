@@ -1,0 +1,99 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1160" height="603" viewBox="0 0 1160 603" role="img">
+<title>First-token time since dependency release, including and excluding client queueing</title>
+<rect width="100%" height="100%" fill="#ffffff"/>
+<g font-family="Arial, Helvetica, sans-serif">
+<text x="22.0" y="36" text-anchor="start" font-size="25" font-weight="700" fill="#142d3e">Where did the first-token time go?</text>
+<text x="22.0" y="65" text-anchor="start" font-size="17" font-weight="400" fill="#486274">Each bar starts when the request is ready. Send TTFT starts at the end of the gray segment.</text>
+<rect x="22.00" y="85" width="16.00" height="16" fill="#dbe5ec"/>
+<text x="45.0" y="99" text-anchor="start" font-size="15" font-weight="400" fill="#142d3e">Wait for client slot</text>
+<rect x="232.00" y="85" width="16.00" height="16" fill="#975027"/>
+<text x="255.0" y="99" text-anchor="start" font-size="15" font-weight="400" fill="#142d3e">Worker admission queue</text>
+<rect x="487.00" y="85" width="16.00" height="16" fill="#126e72"/>
+<text x="510.0" y="99" text-anchor="start" font-size="15" font-weight="400" fill="#142d3e">After admission + other time</text>
+<text x="145.0" y="133" text-anchor="middle" font-size="13" font-weight="400" fill="#486274">0 s</text>
+<rect x="145.00" y="170" width="1.00" height="361" fill="#e8edf0"/>
+<text x="225.0" y="133" text-anchor="middle" font-size="13" font-weight="400" fill="#486274">1 s</text>
+<rect x="225.00" y="170" width="1.00" height="361" fill="#e8edf0"/>
+<text x="305.0" y="133" text-anchor="middle" font-size="13" font-weight="400" fill="#486274">2 s</text>
+<rect x="305.00" y="170" width="1.00" height="361" fill="#e8edf0"/>
+<text x="385.0" y="133" text-anchor="middle" font-size="13" font-weight="400" fill="#486274">3 s</text>
+<rect x="385.00" y="170" width="1.00" height="361" fill="#e8edf0"/>
+<text x="465.0" y="133" text-anchor="middle" font-size="13" font-weight="400" fill="#486274">4 s</text>
+<rect x="465.00" y="170" width="1.00" height="361" fill="#e8edf0"/>
+<text x="545.0" y="133" text-anchor="middle" font-size="13" font-weight="400" fill="#486274">5 s</text>
+<rect x="545.00" y="170" width="1.00" height="361" fill="#e8edf0"/>
+<text x="625.0" y="133" text-anchor="middle" font-size="13" font-weight="400" fill="#486274">6 s</text>
+<rect x="625.00" y="170" width="1.00" height="361" fill="#e8edf0"/>
+<text x="705.0" y="133" text-anchor="middle" font-size="13" font-weight="400" fill="#486274">7 s</text>
+<rect x="705.00" y="170" width="1.00" height="361" fill="#e8edf0"/>
+<text x="785.0" y="133" text-anchor="middle" font-size="13" font-weight="400" fill="#486274">8 s</text>
+<rect x="785.00" y="170" width="1.00" height="361" fill="#e8edf0"/>
+<text x="865.0" y="133" text-anchor="middle" font-size="13" font-weight="400" fill="#486274">9 s</text>
+<rect x="865.00" y="170" width="1.00" height="361" fill="#e8edf0"/>
+<text x="945.0" y="133" text-anchor="middle" font-size="13" font-weight="400" fill="#486274">10 s</text>
+<rect x="945.00" y="170" width="1.00" height="361" fill="#e8edf0"/>
+<text x="1010.0" y="133" text-anchor="end" font-size="15" font-weight="700" fill="#142d3e">Send</text>
+<text x="1128.0" y="133" text-anchor="end" font-size="15" font-weight="700" fill="#142d3e">Ready</text>
+<rect x="17.00" y="146" width="1124.00" height="29" fill="#f3f6f8"/>
+<text x="24.0" y="166" text-anchor="start" font-size="16" font-weight="600" fill="#142d3e">Same 30 long prompts without dependencies, averaged across replays</text>
+<text x="23.0" y="204" text-anchor="start" font-size="16" font-weight="600" fill="#142d3e">Guard</text>
+<rect x="145.00" y="183" width="153.95" height="30" fill="#dbe5ec"/>
+<text x="222.0" y="203" text-anchor="middle" font-size="14" font-weight="600" fill="#142d3e">1.92</text>
+<rect x="298.95" y="183" width="102.86" height="30" fill="#975027"/>
+<text x="350.4" y="203" text-anchor="middle" font-size="14" font-weight="600" fill="#ffffff">1.29</text>
+<rect x="401.81" y="183" width="111.39" height="30" fill="#126e72"/>
+<text x="457.5" y="203" text-anchor="middle" font-size="14" font-weight="600" fill="#ffffff">1.39</text>
+<text x="1010.0" y="204" text-anchor="end" font-size="16" font-weight="600" fill="#142d3e">2.678 s</text>
+<text x="1128.0" y="204" text-anchor="end" font-size="16" font-weight="600" fill="#142d3e">4.603 s</text>
+<text x="23.0" y="244" text-anchor="start" font-size="16" font-weight="600" fill="#142d3e">Mooncake</text>
+<rect x="145.00" y="223" width="171.81" height="30" fill="#dbe5ec"/>
+<text x="230.9" y="243" text-anchor="middle" font-size="14" font-weight="600" fill="#142d3e">2.15</text>
+<rect x="316.81" y="223" width="84.60" height="30" fill="#975027"/>
+<text x="359.1" y="243" text-anchor="middle" font-size="14" font-weight="600" fill="#ffffff">1.06</text>
+<rect x="401.41" y="223" width="112.90" height="30" fill="#126e72"/>
+<text x="457.9" y="243" text-anchor="middle" font-size="14" font-weight="600" fill="#ffffff">1.41</text>
+<text x="1010.0" y="244" text-anchor="end" font-size="16" font-weight="600" fill="#142d3e">2.469 s</text>
+<text x="1128.0" y="244" text-anchor="end" font-size="16" font-weight="600" fill="#142d3e">4.616 s</text>
+<rect x="17.00" y="274" width="1124.00" height="29" fill="#f3f6f8"/>
+<text x="24.0" y="294" text-anchor="start" font-size="16" font-weight="600" fill="#142d3e">Request at send p99 in each replay, averaged across replays</text>
+<text x="23.0" y="332" text-anchor="start" font-size="16" font-weight="600" fill="#142d3e">Guard</text>
+<rect x="145.00" y="311" width="281.83" height="30" fill="#dbe5ec"/>
+<text x="285.9" y="331" text-anchor="middle" font-size="14" font-weight="600" fill="#142d3e">3.52</text>
+<rect x="426.83" y="311" width="298.61" height="30" fill="#975027"/>
+<text x="576.1" y="331" text-anchor="middle" font-size="14" font-weight="600" fill="#ffffff">3.73</text>
+<rect x="725.43" y="311" width="85.94" height="30" fill="#126e72"/>
+<text x="768.4" y="331" text-anchor="middle" font-size="14" font-weight="600" fill="#ffffff">1.07</text>
+<text x="1010.0" y="332" text-anchor="end" font-size="16" font-weight="600" fill="#142d3e">4.807 s</text>
+<text x="1128.0" y="332" text-anchor="end" font-size="16" font-weight="600" fill="#142d3e">8.330 s</text>
+<text x="23.0" y="372" text-anchor="start" font-size="16" font-weight="600" fill="#142d3e">Mooncake</text>
+<rect x="145.00" y="351" width="326.44" height="30" fill="#dbe5ec"/>
+<text x="308.2" y="371" text-anchor="middle" font-size="14" font-weight="600" fill="#142d3e">4.08</text>
+<rect x="471.44" y="351" width="225.43" height="30" fill="#975027"/>
+<text x="584.2" y="371" text-anchor="middle" font-size="14" font-weight="600" fill="#ffffff">2.82</text>
+<rect x="696.87" y="351" width="107.93" height="30" fill="#126e72"/>
+<text x="750.8" y="371" text-anchor="middle" font-size="14" font-weight="600" fill="#ffffff">1.35</text>
+<text x="1010.0" y="372" text-anchor="end" font-size="16" font-weight="600" fill="#142d3e">4.167 s</text>
+<text x="1128.0" y="372" text-anchor="end" font-size="16" font-weight="600" fill="#142d3e">8.247 s</text>
+<rect x="17.00" y="402" width="1124.00" height="29" fill="#f3f6f8"/>
+<text x="24.0" y="422" text-anchor="start" font-size="16" font-weight="600" fill="#142d3e">One matched example in pair 07, the same 16,320-token prompt on both stacks</text>
+<text x="23.0" y="460" text-anchor="start" font-size="16" font-weight="600" fill="#142d3e">Guard</text>
+<rect x="145.00" y="439" width="267.69" height="30" fill="#dbe5ec"/>
+<text x="278.8" y="459" text-anchor="middle" font-size="14" font-weight="600" fill="#142d3e">3.35</text>
+<rect x="412.69" y="439" width="331.39" height="30" fill="#975027"/>
+<text x="578.4" y="459" text-anchor="middle" font-size="14" font-weight="600" fill="#ffffff">4.14</text>
+<rect x="744.08" y="439" width="93.55" height="30" fill="#126e72"/>
+<text x="790.9" y="459" text-anchor="middle" font-size="14" font-weight="600" fill="#ffffff">1.17</text>
+<text x="1010.0" y="460" text-anchor="end" font-size="16" font-weight="600" fill="#142d3e">5.312 s</text>
+<text x="1128.0" y="460" text-anchor="end" font-size="16" font-weight="600" fill="#142d3e">8.658 s</text>
+<text x="23.0" y="500" text-anchor="start" font-size="16" font-weight="600" fill="#142d3e">Mooncake</text>
+<rect x="145.00" y="479" width="344.04" height="30" fill="#dbe5ec"/>
+<text x="317.0" y="499" text-anchor="middle" font-size="14" font-weight="600" fill="#142d3e">4.30</text>
+<rect x="489.04" y="479" width="157.50" height="30" fill="#975027"/>
+<text x="567.8" y="499" text-anchor="middle" font-size="14" font-weight="600" fill="#ffffff">1.97</text>
+<rect x="646.54" y="479" width="139.07" height="30" fill="#126e72"/>
+<text x="716.1" y="499" text-anchor="middle" font-size="14" font-weight="600" fill="#ffffff">1.74</text>
+<text x="1010.0" y="500" text-anchor="end" font-size="16" font-weight="600" fill="#142d3e">3.707 s</text>
+<text x="1128.0" y="500" text-anchor="end" font-size="16" font-weight="600" fill="#142d3e">8.008 s</text>
+<text x="22.0" y="559" text-anchor="start" font-size="15" font-weight="400" fill="#486274">The request at send p99 can differ across stacks. Its ready time is for that request and can differ from ready p99.</text>
+<text x="22.0" y="584" text-anchor="start" font-size="15" font-weight="400" fill="#486274">All times in seconds. Cold prefill reference across two TP4 replicas is 57,171 fresh positions/s.</text>
+</g></svg>

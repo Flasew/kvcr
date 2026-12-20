@@ -15,8 +15,11 @@ SOURCES = (
     "diagnostic/placement/clients",
     "diagnostic/short/controls/clients",
     "diagnostic/combined/clients",
+    "diagnostic/actor/readers/endpoints",
+    "diagnostic/actor/readers/fresh-endpoints",
 )
 GROUPS = (
+    ("Shared readers", "diagnostic/actor/readers/README.md", 6, 7),
     ("Original Guard R′", "README.md#live-serving-results", 0, 1),
     ("One copy stream", "diagnostic/replay/README.md", 2, "41 42"),
     ("First owner transfer", "diagnostic/replay/README.md", 2, "43 44 45 46"),
@@ -50,10 +53,12 @@ def summarize(partial):
     groups = []
     for label, link, file, selected in GROUPS:
         rows = read(file)
-        if file == 0:
-            rows.update(read(selected))
+        if isinstance(selected, int):
+            more = read(selected)
+            assert rows.keys().isdisjoint(more)
+            rows.update(more)
             ids = [k[:-1] for k in rows if k.endswith("r")]
-            assert len(ids) == 24
+            assert len(ids) == (24 if file == 0 else 6)
         else:
             ids = selected.split()
         pairs = []
@@ -100,7 +105,7 @@ def table(groups):
 
 def chart(groups):
     out = [
-        '<svg xmlns="http://www.w3.org/2000/svg" width="1220" height="580" viewBox="0 0 1220 580" role="img">',
+        '<svg xmlns="http://www.w3.org/2000/svg" width="1220" height="637" viewBox="0 0 1220 637" role="img">',
         "<title>Paired effects of changes to the Guard restore path</title>",
         '<rect width="100%" height="100%" fill="white"/>',
         '<g font-family="Arial, Helvetica, sans-serif" fill="#132e43">',
@@ -157,11 +162,11 @@ def chart(groups):
                 x,
                 139,
                 x,
-                474,
+                531,
                 "#869cae" if not t else "#d1dce4",
                 1.25 if not t else 0.8,
             )
-            text(x, 497, f"{t:+.1f}" if t else "0", 14, 400, "middle")
+            text(x, 554, f"{t:+.1f}" if t else "0", 14, 400, "middle")
         for i, (_, __, ___, d) in enumerate(groups):
             y = 164 + i * 57
             vals = sorted(d[k])
@@ -175,13 +180,13 @@ def chart(groups):
             out.append(
                 f'<path d="M{x:.2f} {y - 9}l9 9 -9 9 -9 -9Z" fill="#046862" stroke="white" stroke-width="1.6"/>'
             )
-    out.append('<circle cx="29" cy="536" r="5" fill="#6482a0"/>')
-    text(43, 541, "Individual pair", 16)
-    out.append('<path d="M187 527l9 9 -9 9 -9 -9Z" fill="#046862"/>')
-    text(205, 541, "Mean within each row", 16)
+    out.append('<circle cx="29" cy="593" r="5" fill="#6482a0"/>')
+    text(43, 598, "Individual pair", 16)
+    out.append('<path d="M187 584l9 9 -9 9 -9 -9Z" fill="#046862"/>')
+    text(205, 598, "Mean within each row", 16)
     text(
         22,
-        567,
+        624,
         "Compare each stack with its own control. Different rounds can assign different requests to each replica.",
         14,
         400,

@@ -2,6 +2,8 @@
 
 # Guard’s private Fanout initialization slows GLM decode
 
+**[Shared readers versus Mooncake](../readers/README.md)** · Direct Guard won 5 of 6 matched pairs, averaging 215.71 versus 213.19 output tokens/s (+1.18%). Weighted TPOT changed by -2.50 ms and median request TPOT by +2.51 ms. First-token p99 changed by +0.640 s from dispatch and -0.032 s from dependency release.
+
 **The same captured graph took 317 µs longer after Guard initialized Fanout.** The increase appeared in every one of 12 shape and replica comparisons, ranging from 279 to 402 µs. It persisted with no outstanding copy or transfer. Initializing the KVCR client changed timing by only +0.2 µs. This accounts for essentially the entire [effect of starting the I/O thread](../live/README.md) on the six fixed decode shapes.
 
 ![Time per replay jumps when the private Fanout resources are initialized and stays high](stages.svg)

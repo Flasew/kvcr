@@ -2,32 +2,21 @@
 
 # Can Direct Guard beat Mooncake on aggregated GLM-5.3?
 
-**Guard won both follow-up comparisons against Mooncake, by 0.38% and 1.31%. Across all six early-restore pairs, Guard won three and averaged 215.01 versus 215.07 output tokens/s.** The descriptive 95% interval for Guard minus Mooncake was −4.33 to +4.22 tokens/s. These results leave a sustained lead unproven.
+**Direct Guard won 5 of 6 matched pairs, averaging 215.71 versus 213.19 output tokens/s (+1.18%).** The [shared reader comparison](diagnostic/actor/readers/README.md) uses the same bounded-wait scheduler on both stacks. Four pairs ran on one allocation and two on fresh workers. Each allocation used both launch orders.
 
-**[Where does the decode gap start?](diagnostic/actor/live/README.md)** Starting Guard I/O after graph capture slowed the same graph by a median 319 µs relative to the eager control. No requests had arrived. A [component test](diagnostic/actor/resources/README.md) located a 317 µs increase at Fanout initialization. Opening the KVCR client changed timing by only +0.2 µs.
+Weighted TPOT changed by -2.50 ms and median request TPOT by +2.51 ms. First-token p99 changed by +0.640 s from dispatch and -0.032 s from dependency release. [The request timeline](diagnostic/actor/readers/README.md#why-send-and-ready-ttft-differ) shows where long, uncached prompts waited. Test the opt-in `D35_READERS_ONLY=1` path against the latency target before enabling it for interactive serving.
 
-**What got faster?** With the [short-prefill change](diagnostic/short/impl/README.md), all 81 targeted jobs finished by the time the scheduler observed the step retiring. On [324 matched restores](visibility.md), Guard reached the first scheduled use 38.2 ms sooner after admission. Requiring the same replica reduced that advantage to 16.5 ms. Guard still spent longer in [one-position rounds](account.md#does-the-gap-persist-away-from-restores), even away from observed transfers.
-
-**What did clients see?** Weighted time per output token (TPOT) fell 1.26 ms. The first token arrived 20.2 ms later on average from dependency release, and the remaining response took 17.2 ms less. Mean [time to the full answer](account.md) rose 3.1 ms. In every pair, both first-token p99s moved in the opposite direction to weighted TPOT.
-
-**Which setting would I keep?** Use the 32-page restore window and shared store events (R′). Leave early dispatch opt-in. In [two direct comparisons](diagnostic/short/controls/README.md) against the same Guard build with early dispatch disabled, it improved throughput once. I would also leave the [combined owner and early-restore path](diagnostic/combined/README.md) off. The combination won one of four pairs and averaged 214.68 versus 216.19 output tokens/s.
-
-**[The gap appeared before any requests arrived.](diagnostic/shapes/README.md)** With the same inputs on the same GPUs, Guard took 299.5 µs longer per graph across 12 fixed comparisons. During serving, the median across 28 matched steps was +302.0 µs. Added copies cost both stacks about 50 µs. Guard ran first and paid for kernel tuning, so this pair leaves startup order unresolved.
-
-[The time breakdown](diagnostic/timing/README.md) puts the graph gap in context. Saving 299.5 µs per full replay at the same call count would account for about 46 ms of the 402 ms client difference on the mean replica clock. Steps with new prompt work also differed in duration and batch composition.
-
-[Reversing stack order](diagnostic/actor/README.md) did not eliminate the service gap. In 24 original pairs with cached FlashInfer settings, Guard took longer in isolated decode steps every time. The linked report includes a CPU-tested patch to isolate the effect of I/O initialization. Its live performance is still unknown.
-
-The [GPU clock check](diagnostic/clocks/README.md) found that removing runs with sampled clock dips left 223 µs of the 250 µs median gap in isolated decode. The sensors sample every 250 ms, so they can miss brief dips.
+The change removes the private KV broadcast group. Model collectives stay active. Both stacks already reuse almost all eligible prefix positions. The improvement coincides with fewer rounds emitting later tokens and a smaller isolated decode gap.
 
 ## Matched comparisons
 
 ![Throughput, weighted TPOT and time to first token in each live pair, Guard minus Mooncake](paths.svg)
 
-Each dot represents one live comparison with a fresh Mooncake control. Each diamond is a row mean. The same finish-aware bounded-wait scheduler ran on both stacks. The six rows use 44 different pairs. Compare within a row because hosts, deployment times and memory conditions varied between experiments. The later sections detail the original controls.
+Each dot represents one live comparison with a fresh Mooncake control. Each diamond is a row mean. The same finish-aware bounded-wait scheduler ran on both stacks. The seven rows use 50 different pairs. Compare within a row because hosts, deployment times and memory conditions varied between experiments. The later sections detail the original controls.
 
 | Guard path | Cold prefill/s | Wins | Guard tok/s | Mooncake tok/s | Δ tok/s | Δ median ms | Δ weighted ms | Δ send p99 s | Δ ready p99 s |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [Shared readers](diagnostic/actor/readers/README.md) | 57,171 | 5/6 | 215.71 | 213.19 | +2.52 | +2.51 | −2.50 | +0.640 | −0.032 |
 | [Original Guard R′](README.md#live-serving-results) | 57,171 | 14/24 | 215.35 | 215.58 | −0.23 | +1.73 | +1.06 | −0.025 | +0.078 |
 | [One copy stream](diagnostic/replay/README.md) | 57,171 | 0/2 | 212.32 | 217.67 | −5.35 | −0.47 | +0.52 | −0.068 | +0.237 |
 | [First owner transfer](diagnostic/replay/README.md) | 57,171 | 2/4 | 212.29 | 214.79 | −2.50 | +0.44 | +0.47 | +0.606 | +0.040 |
@@ -36,6 +25,26 @@ Each dot represents one live comparison with a fresh Mooncake control. Each diam
 | [Both restore changes](diagnostic/combined/README.md) | 57,171 | 1/4 | 214.68 | 216.19 | −1.50 | +3.82 | +2.87 | −0.721 | −0.025 |
 
 All differences subtract Mooncake. Higher output rate and lower latencies are better. Send time to first token (TTFT) starts at dispatch. Ready TTFT includes waiting for a client slot after dependencies clear. Each tail statistic averages replay p99s. The cold prefill reference is measured in fresh prompt positions/s across both replicas.
+
+## Earlier restore experiments
+
+**Guard won both follow-up comparisons against Mooncake, by 0.38% and 1.31%. Across all six early-restore pairs, Guard won three and averaged 215.01 versus 215.07 output tokens/s.** The descriptive 95% interval for Guard minus Mooncake was −4.33 to +4.22 tokens/s. These results leave a sustained lead unproven.
+
+**[Where does the decode gap start?](diagnostic/actor/live/README.md)** Starting Guard I/O after graph capture slowed the same graph by a median 319 µs relative to the eager control. No requests had arrived. A [component test](diagnostic/actor/resources/README.md) located a 317 µs increase at Fanout initialization. Opening the KVCR client changed timing by only +0.2 µs.
+
+**What got faster?** With the [short-prefill change](diagnostic/short/impl/README.md), all 81 targeted jobs finished by the time the scheduler observed the step retiring. On [324 matched restores](visibility.md), Guard reached the first scheduled use 38.2 ms sooner after admission. Requiring the same replica reduced that advantage to 16.5 ms. Guard still spent longer in [one-position rounds](account.md#does-the-gap-persist-away-from-restores), even away from observed transfers.
+
+**What did clients see?** Weighted time per output token (TPOT) fell 1.26 ms. The first token arrived 20.2 ms later on average from dependency release, and the remaining response took 17.2 ms less. Mean [time to the full answer](account.md) rose 3.1 ms. In every pair, both first-token p99s moved in the opposite direction to weighted TPOT.
+
+**What did the earlier trials support?** Use the 32-page restore window and shared store events (R′). Leave early dispatch opt-in. In [two direct comparisons](diagnostic/short/controls/README.md) against the same Guard build with early dispatch disabled, it improved throughput once. I would also leave the [combined owner and early-restore path](diagnostic/combined/README.md) off. The combination won one of four pairs and averaged 214.68 versus 216.19 output tokens/s.
+
+**[The gap appeared before any requests arrived.](diagnostic/shapes/README.md)** With the same inputs on the same GPUs, Guard took 299.5 µs longer per graph across 12 fixed comparisons. During serving, the median across 28 matched steps was +302.0 µs. Added copies cost both stacks about 50 µs. Guard ran first and paid for kernel tuning, so this pair leaves startup order unresolved.
+
+[The time breakdown](diagnostic/timing/README.md) puts the graph gap in context. Saving 299.5 µs per full replay at the same call count would account for about 46 ms of the 402 ms client difference on the mean replica clock. Steps with new prompt work also differed in duration and batch composition.
+
+[Reversing stack order](diagnostic/actor/README.md) did not eliminate the service gap. In 24 original pairs with cached FlashInfer settings, Guard took longer in isolated decode steps every time. The linked report includes a CPU-tested patch to isolate the effect of I/O initialization. The [startup measurements](diagnostic/actor/live/README.md) test this explanation directly.
+
+The [GPU clock check](diagnostic/clocks/README.md) found that removing runs with sampled clock dips left 223 µs of the 250 µs median gap in isolated decode. The sensors sample every 250 ms, so they can miss brief dips.
 
 ## Original comparison and replication
 

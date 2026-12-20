@@ -2,6 +2,8 @@
 
 # Why does Guard spend more time in some decode rounds?
 
+**[Shared readers versus Mooncake](actor/readers/README.md)** · Direct Guard won 5 of 6 matched pairs, averaging 215.71 versus 213.19 output tokens/s (+1.18%). Weighted TPOT changed by -2.50 ms and median request TPOT by +2.51 ms. First-token p99 changed by +0.640 s from dispatch and -0.032 s from dependency release.
+
 [Full serving comparison](../README.md) · [Pilot clients](clients.csv) · [Per-replica checks](activation.csv) · [Wall time](timing.csv)
 
 **[Fanout initialization added 317 µs per replay.](actor/resources/README.md)** The same captured graph slowed on all 12 fixed comparisons immediately after Guard created the private TP stream, NCCL group and scratch buffers.
