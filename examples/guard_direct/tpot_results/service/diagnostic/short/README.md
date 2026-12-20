@@ -4,6 +4,8 @@
 
 Can a short prefill hide the remaining restore work? The candidate submits a certified shared read **before the forward pass** if any row advances more than one position and the entire batch schedules at most 2,048 positions. Other certified reads keep their usual post-sampling dispatch. The guard still checks reservations and fallbacks. The change leaves routing, hints, scheduling and 32-page DMA windows intact. See [Tested implementation](impl/README.md).
 
+**New [same-build controls](controls/README.md) measured late cleanup in 7 of 12 eligible batches with the switch off and 0 of 8 with it on.** Guard beat Mooncake twice in those triplets, bringing its count to three wins out of six. The overall difference was −0.06 output tokens/s. The original comparison follows.
+
 The restore timing worked as intended. No targeted batch missed retirement in four replays. The throughput benefit did not repeat. In [two of the slower runs](skew.md) the last response came from the replica with substantially more fresh prefill work. One restored just three pages for that last request and the other restored none. All comparisons use the [same socket-local memory setup](impl/README.md) after restaging one portion of the private model mirror.
 
 <!-- BEGIN RESULTS -->

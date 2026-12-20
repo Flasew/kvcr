@@ -1,0 +1,196 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1230 736" width="1230" height="736" role="img">
+<title>Early dispatch, disabled Guard and Mooncake</title>
+<rect width="1230" height="736" fill="white" />
+<text x="24" y="29" fill="#4e6675" font-family="DejaVu Sans,sans-serif" font-size="14" font-weight="bold" text-anchor="start">GLM-5.3  /  AGGREGATED SERVING    •    2 × TP4 GB200</text>
+<text x="1205" y="29" fill="#4e6675" font-family="DejaVu Sans,sans-serif" font-size="14" font-weight="bold" text-anchor="end">COLD PREFILL    57,171 FRESH POSITIONS/S PER PAIR</text>
+<text x="24" y="70" fill="#102c40" font-family="DejaVu Sans,sans-serif" font-size="26" font-weight="bold" text-anchor="start">Early dispatch, disabled Guard and Mooncake</text>
+<text x="24" y="100" fill="#4e6675" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="normal" text-anchor="start">Differences are left minus right. Green favors the left run. Higher throughput and lower latency are better.</text>
+<line x1="24" x2="1205" y1="151" y2="151" stroke="#cbd9e0" stroke-width="1" />
+<text x="24" y="136" fill="#102c40" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="start">Runs</text>
+<text x="158" y="136" fill="#102c40" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="start">Modes</text>
+<text x="24" y="178" fill="#4e6675" font-family="DejaVu Sans,sans-serif" font-size="14" font-weight="bold" text-anchor="start">ORIGINAL PAIRS    •    74r → 74z,   75z → 75r,   76z → 76r,   77r → 77z</text>
+<text x="24" y="214" fill="#102c40" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="normal" text-anchor="start">74r − 74z</text>
+<text x="158" y="214" fill="#102c40" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="normal" text-anchor="start">E − M</text>
+<text x="24" y="255" fill="#102c40" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="normal" text-anchor="start">75r − 75z</text>
+<text x="158" y="255" fill="#102c40" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="normal" text-anchor="start">E − M</text>
+<text x="24" y="296" fill="#102c40" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="normal" text-anchor="start">76r − 76z</text>
+<text x="158" y="296" fill="#102c40" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="normal" text-anchor="start">E − M</text>
+<text x="24" y="337" fill="#102c40" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="normal" text-anchor="start">77r − 77z</text>
+<text x="158" y="337" fill="#102c40" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="normal" text-anchor="start">E − M</text>
+<line x1="24" x2="1205" y1="353" y2="353" stroke="#cbd9e0" stroke-width="1" />
+<text x="24" y="376" fill="#4e6675" font-family="DejaVu Sans,sans-serif" font-size="14" font-weight="bold" text-anchor="start">TRIPLET 1    •    78r Early   →   78z Mooncake   →   94r Disabled</text>
+<text x="24" y="412" fill="#102c40" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="normal" text-anchor="start">78r − 78z</text>
+<text x="158" y="412" fill="#102c40" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="normal" text-anchor="start">E − M</text>
+<rect x="20" y="429" width="1190" height="39" fill="#eaf3fa" />
+<text x="24" y="453" fill="#102c40" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="start">78r − 94r</text>
+<text x="158" y="453" fill="#102c40" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="start">E − D</text>
+<text x="24" y="494" fill="#102c40" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="normal" text-anchor="start">94r − 78z</text>
+<text x="158" y="494" fill="#102c40" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="normal" text-anchor="start">D − M</text>
+<line x1="24" x2="1205" y1="510" y2="510" stroke="#cbd9e0" stroke-width="1" />
+<text x="24" y="533" fill="#4e6675" font-family="DejaVu Sans,sans-serif" font-size="14" font-weight="bold" text-anchor="start">TRIPLET 2    •    95r Disabled   →   79z Mooncake   →   79r Early</text>
+<text x="24" y="569" fill="#102c40" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="normal" text-anchor="start">79r − 79z</text>
+<text x="158" y="569" fill="#102c40" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="normal" text-anchor="start">E − M</text>
+<rect x="20" y="586" width="1190" height="39" fill="#eaf3fa" />
+<text x="24" y="610" fill="#102c40" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="start">79r − 95r</text>
+<text x="158" y="610" fill="#102c40" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="start">E − D</text>
+<text x="24" y="651" fill="#102c40" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="normal" text-anchor="start">95r − 79z</text>
+<text x="158" y="651" fill="#102c40" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="normal" text-anchor="start">D − M</text>
+<text x="348" y="136" fill="#102c40" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="middle">Output (%)</text>
+<line x1="314" x2="314" y1="189" y2="229" stroke="#4e6675" stroke-width="1.5" />
+<line x1="314" x2="364.0" y1="209" y2="209" stroke="#087b70" stroke-width="9" />
+<text x="437" y="214" fill="#087b70" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">+2.77</text>
+<line x1="314" x2="314" y1="230" y2="270" stroke="#4e6675" stroke-width="1.5" />
+<line x1="314" x2="295.48" y1="250" y2="250" stroke="#ac571f" stroke-width="9" />
+<text x="437" y="255" fill="#ac571f" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">−1.03</text>
+<line x1="314" x2="314" y1="271" y2="311" stroke="#4e6675" stroke-width="1.5" />
+<line x1="314" x2="295.79" y1="291" y2="291" stroke="#ac571f" stroke-width="9" />
+<text x="437" y="296" fill="#ac571f" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">−1.01</text>
+<line x1="314" x2="314" y1="312" y2="352" stroke="#4e6675" stroke-width="1.5" />
+<line x1="314" x2="267.98" y1="332" y2="332" stroke="#ac571f" stroke-width="9" />
+<text x="437" y="337" fill="#ac571f" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">−2.55</text>
+<line x1="314" x2="314" y1="387" y2="427" stroke="#4e6675" stroke-width="1.5" />
+<line x1="314" x2="320.87" y1="407" y2="407" stroke="#087b70" stroke-width="9" />
+<text x="437" y="412" fill="#087b70" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">+0.38</text>
+<line x1="314" x2="314" y1="428" y2="468" stroke="#4e6675" stroke-width="1.5" />
+<line x1="314" x2="332.41" y1="448" y2="448" stroke="#087b70" stroke-width="9" />
+<text x="437" y="453" fill="#087b70" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">+1.02</text>
+<line x1="314" x2="314" y1="469" y2="509" stroke="#4e6675" stroke-width="1.5" />
+<line x1="314" x2="302.57" y1="489" y2="489" stroke="#ac571f" stroke-width="9" />
+<text x="437" y="494" fill="#ac571f" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">−0.63</text>
+<line x1="314" x2="314" y1="544" y2="584" stroke="#4e6675" stroke-width="1.5" />
+<line x1="314" x2="337.6" y1="564" y2="564" stroke="#087b70" stroke-width="9" />
+<text x="437" y="569" fill="#087b70" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">+1.31</text>
+<line x1="314" x2="314" y1="585" y2="625" stroke="#4e6675" stroke-width="1.5" />
+<line x1="314" x2="307.19" y1="605" y2="605" stroke="#ac571f" stroke-width="9" />
+<text x="437" y="610" fill="#ac571f" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">−0.38</text>
+<line x1="314" x2="314" y1="626" y2="666" stroke="#4e6675" stroke-width="1.5" />
+<line x1="314" x2="344.52" y1="646" y2="646" stroke="#087b70" stroke-width="9" />
+<text x="437" y="651" fill="#087b70" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">+1.69</text>
+<text x="538" y="136" fill="#102c40" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="middle">Median TPOT</text>
+<line x1="504" x2="504" y1="189" y2="229" stroke="#4e6675" stroke-width="1.5" />
+<line x1="504" x2="458.01" y1="209" y2="209" stroke="#087b70" stroke-width="9" />
+<text x="627" y="214" fill="#087b70" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">−5.83</text>
+<line x1="504" x2="504" y1="230" y2="270" stroke="#4e6675" stroke-width="1.5" />
+<line x1="504" x2="532.52" y1="250" y2="250" stroke="#ac571f" stroke-width="9" />
+<text x="627" y="255" fill="#ac571f" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">+3.62</text>
+<line x1="504" x2="504" y1="271" y2="311" stroke="#4e6675" stroke-width="1.5" />
+<line x1="504" x2="478.74" y1="291" y2="291" stroke="#087b70" stroke-width="9" />
+<text x="627" y="296" fill="#087b70" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">−3.20</text>
+<line x1="504" x2="504" y1="312" y2="352" stroke="#4e6675" stroke-width="1.5" />
+<line x1="504" x2="519.23" y1="332" y2="332" stroke="#ac571f" stroke-width="9" />
+<text x="627" y="337" fill="#ac571f" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">+1.93</text>
+<line x1="504" x2="504" y1="387" y2="427" stroke="#4e6675" stroke-width="1.5" />
+<line x1="504" x2="503.99" y1="407" y2="407" stroke="#087b70" stroke-width="9" />
+<text x="627" y="412" fill="#087b70" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">−0.001</text>
+<line x1="504" x2="504" y1="428" y2="468" stroke="#4e6675" stroke-width="1.5" />
+<line x1="504" x2="553.99" y1="448" y2="448" stroke="#ac571f" stroke-width="9" />
+<text x="627" y="453" fill="#ac571f" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">+6.34</text>
+<line x1="504" x2="504" y1="469" y2="509" stroke="#4e6675" stroke-width="1.5" />
+<line x1="504" x2="454.0" y1="489" y2="489" stroke="#087b70" stroke-width="9" />
+<text x="627" y="494" fill="#087b70" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">−6.34</text>
+<line x1="504" x2="504" y1="544" y2="584" stroke="#4e6675" stroke-width="1.5" />
+<line x1="504" x2="499.39" y1="564" y2="564" stroke="#087b70" stroke-width="9" />
+<text x="627" y="569" fill="#087b70" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">−0.58</text>
+<line x1="504" x2="504" y1="585" y2="625" stroke="#4e6675" stroke-width="1.5" />
+<line x1="504" x2="458.26" y1="605" y2="605" stroke="#087b70" stroke-width="9" />
+<text x="627" y="610" fill="#087b70" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">−5.80</text>
+<line x1="504" x2="504" y1="626" y2="666" stroke="#4e6675" stroke-width="1.5" />
+<line x1="504" x2="545.13" y1="646" y2="646" stroke="#ac571f" stroke-width="9" />
+<text x="627" y="651" fill="#ac571f" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">+5.22</text>
+<text x="728" y="136" fill="#102c40" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="middle">Weighted TPOT</text>
+<line x1="694" x2="694" y1="189" y2="229" stroke="#4e6675" stroke-width="1.5" />
+<line x1="694" x2="670.86" y1="209" y2="209" stroke="#087b70" stroke-width="9" />
+<text x="817" y="214" fill="#087b70" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">−3.19</text>
+<line x1="694" x2="694" y1="230" y2="270" stroke="#4e6675" stroke-width="1.5" />
+<line x1="694" x2="711.05" y1="250" y2="250" stroke="#ac571f" stroke-width="9" />
+<text x="817" y="255" fill="#ac571f" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">+2.35</text>
+<line x1="694" x2="694" y1="271" y2="311" stroke="#4e6675" stroke-width="1.5" />
+<line x1="694" x2="651.85" y1="291" y2="291" stroke="#087b70" stroke-width="9" />
+<text x="817" y="296" fill="#087b70" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">−5.81</text>
+<line x1="694" x2="694" y1="312" y2="352" stroke="#4e6675" stroke-width="1.5" />
+<line x1="694" x2="644.0" y1="332" y2="332" stroke="#087b70" stroke-width="9" />
+<text x="817" y="337" fill="#087b70" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">−6.90</text>
+<line x1="694" x2="694" y1="387" y2="427" stroke="#4e6675" stroke-width="1.5" />
+<line x1="694" x2="700.07" y1="407" y2="407" stroke="#ac571f" stroke-width="9" />
+<text x="817" y="412" fill="#ac571f" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">+0.84</text>
+<line x1="694" x2="694" y1="428" y2="468" stroke="#4e6675" stroke-width="1.5" />
+<line x1="694" x2="690.0" y1="448" y2="448" stroke="#087b70" stroke-width="9" />
+<text x="817" y="453" fill="#087b70" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">−0.55</text>
+<line x1="694" x2="694" y1="469" y2="509" stroke="#4e6675" stroke-width="1.5" />
+<line x1="694" x2="704.07" y1="489" y2="489" stroke="#ac571f" stroke-width="9" />
+<text x="817" y="494" fill="#ac571f" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">+1.39</text>
+<line x1="694" x2="694" y1="544" y2="584" stroke="#4e6675" stroke-width="1.5" />
+<line x1="694" x2="731.16" y1="564" y2="564" stroke="#ac571f" stroke-width="9" />
+<text x="817" y="569" fill="#ac571f" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">+5.13</text>
+<line x1="694" x2="694" y1="585" y2="625" stroke="#4e6675" stroke-width="1.5" />
+<line x1="694" x2="718.63" y1="605" y2="605" stroke="#ac571f" stroke-width="9" />
+<text x="817" y="610" fill="#ac571f" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">+3.40</text>
+<line x1="694" x2="694" y1="626" y2="666" stroke="#4e6675" stroke-width="1.5" />
+<line x1="694" x2="706.54" y1="646" y2="646" stroke="#ac571f" stroke-width="9" />
+<text x="817" y="651" fill="#ac571f" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">+1.73</text>
+<text x="918" y="136" fill="#102c40" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="middle">Send p99</text>
+<line x1="884" x2="884" y1="189" y2="229" stroke="#4e6675" stroke-width="1.5" />
+<line x1="884" x2="898.52" y1="209" y2="209" stroke="#ac571f" stroke-width="9" />
+<text x="1007" y="214" fill="#ac571f" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">+0.37</text>
+<line x1="884" x2="884" y1="230" y2="270" stroke="#4e6675" stroke-width="1.5" />
+<line x1="884" x2="858.33" y1="250" y2="250" stroke="#087b70" stroke-width="9" />
+<text x="1007" y="255" fill="#087b70" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">−0.66</text>
+<line x1="884" x2="884" y1="271" y2="311" stroke="#4e6675" stroke-width="1.5" />
+<line x1="884" x2="930.55" y1="291" y2="291" stroke="#ac571f" stroke-width="9" />
+<text x="1007" y="296" fill="#ac571f" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">+1.20</text>
+<line x1="884" x2="884" y1="312" y2="352" stroke="#4e6675" stroke-width="1.5" />
+<line x1="884" x2="913.39" y1="332" y2="332" stroke="#ac571f" stroke-width="9" />
+<text x="1007" y="337" fill="#ac571f" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">+0.76</text>
+<line x1="884" x2="884" y1="387" y2="427" stroke="#4e6675" stroke-width="1.5" />
+<line x1="884" x2="834.0" y1="407" y2="407" stroke="#087b70" stroke-width="9" />
+<text x="1007" y="412" fill="#087b70" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">−1.29</text>
+<line x1="884" x2="884" y1="428" y2="468" stroke="#4e6675" stroke-width="1.5" />
+<line x1="884" x2="869.33" y1="448" y2="448" stroke="#087b70" stroke-width="9" />
+<text x="1007" y="453" fill="#087b70" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">−0.38</text>
+<line x1="884" x2="884" y1="469" y2="509" stroke="#4e6675" stroke-width="1.5" />
+<line x1="884" x2="848.67" y1="489" y2="489" stroke="#087b70" stroke-width="9" />
+<text x="1007" y="494" fill="#087b70" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">−0.91</text>
+<line x1="884" x2="884" y1="544" y2="584" stroke="#4e6675" stroke-width="1.5" />
+<line x1="884" x2="869.48" y1="564" y2="564" stroke="#087b70" stroke-width="9" />
+<text x="1007" y="569" fill="#087b70" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">−0.37</text>
+<line x1="884" x2="884" y1="585" y2="625" stroke="#4e6675" stroke-width="1.5" />
+<line x1="884" x2="874.4" y1="605" y2="605" stroke="#087b70" stroke-width="9" />
+<text x="1007" y="610" fill="#087b70" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">−0.25</text>
+<line x1="884" x2="884" y1="626" y2="666" stroke="#4e6675" stroke-width="1.5" />
+<line x1="884" x2="879.08" y1="646" y2="646" stroke="#087b70" stroke-width="9" />
+<text x="1007" y="651" fill="#087b70" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">−0.13</text>
+<text x="1108" y="136" fill="#102c40" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="middle">Ready p99</text>
+<line x1="1074" x2="1074" y1="189" y2="229" stroke="#4e6675" stroke-width="1.5" />
+<line x1="1074" x2="1096.72" y1="209" y2="209" stroke="#ac571f" stroke-width="9" />
+<text x="1197" y="214" fill="#ac571f" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">+0.35</text>
+<line x1="1074" x2="1074" y1="230" y2="270" stroke="#4e6675" stroke-width="1.5" />
+<line x1="1074" x2="1066.58" y1="250" y2="250" stroke="#087b70" stroke-width="9" />
+<text x="1197" y="255" fill="#087b70" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">−0.11</text>
+<line x1="1074" x2="1074" y1="271" y2="311" stroke="#4e6675" stroke-width="1.5" />
+<line x1="1074" x2="1124.0" y1="291" y2="291" stroke="#ac571f" stroke-width="9" />
+<text x="1197" y="296" fill="#ac571f" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">+0.77</text>
+<line x1="1074" x2="1074" y1="312" y2="352" stroke="#4e6675" stroke-width="1.5" />
+<line x1="1074" x2="1087.53" y1="332" y2="332" stroke="#ac571f" stroke-width="9" />
+<text x="1197" y="337" fill="#ac571f" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">+0.21</text>
+<line x1="1074" x2="1074" y1="387" y2="427" stroke="#4e6675" stroke-width="1.5" />
+<line x1="1074" x2="1065.08" y1="407" y2="407" stroke="#087b70" stroke-width="9" />
+<text x="1197" y="412" fill="#087b70" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">−0.14</text>
+<line x1="1074" x2="1074" y1="428" y2="468" stroke="#4e6675" stroke-width="1.5" />
+<line x1="1074" x2="1057.5" y1="448" y2="448" stroke="#087b70" stroke-width="9" />
+<text x="1197" y="453" fill="#087b70" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">−0.25</text>
+<line x1="1074" x2="1074" y1="469" y2="509" stroke="#4e6675" stroke-width="1.5" />
+<line x1="1074" x2="1081.58" y1="489" y2="489" stroke="#ac571f" stroke-width="9" />
+<text x="1197" y="494" fill="#ac571f" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">+0.12</text>
+<line x1="1074" x2="1074" y1="544" y2="584" stroke="#4e6675" stroke-width="1.5" />
+<line x1="1074" x2="1071.98" y1="564" y2="564" stroke="#087b70" stroke-width="9" />
+<text x="1197" y="569" fill="#087b70" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">−0.03</text>
+<line x1="1074" x2="1074" y1="585" y2="625" stroke="#4e6675" stroke-width="1.5" />
+<line x1="1074" x2="1060.14" y1="605" y2="605" stroke="#087b70" stroke-width="9" />
+<text x="1197" y="610" fill="#087b70" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">−0.21</text>
+<line x1="1074" x2="1074" y1="626" y2="666" stroke="#4e6675" stroke-width="1.5" />
+<line x1="1074" x2="1085.83" y1="646" y2="646" stroke="#ac571f" stroke-width="9" />
+<text x="1197" y="651" fill="#ac571f" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="bold" text-anchor="end">+0.18</text>
+<line x1="24" x2="1205" y1="667" y2="667" stroke="#cbd9e0" stroke-width="1" />
+<text x="24" y="694" fill="#4e6675" font-family="DejaVu Sans,sans-serif" font-size="15" font-weight="normal" text-anchor="start">E = early dispatch    •    D = same Guard build, early dispatch disabled    •    M = native Mooncake    •    Blue rows compare E with D.</text>
+<text x="24" y="718" fill="#4e6675" font-family="DejaVu Sans,sans-serif" font-size="15" font-weight="normal" text-anchor="start">TPOT is in ms per token. TTFT p99 is in seconds. Each column has a separate scale centered on zero.</text>
+</svg>

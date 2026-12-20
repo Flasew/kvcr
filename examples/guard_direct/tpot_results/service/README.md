@@ -6,6 +6,8 @@
 
 The same build had led by 0.50 tokens/s in the original comparison. Across all 24 pairs it won 14 and averaged 0.23 tokens/s behind. That combined number is descriptive. We used the original results to choose a configuration and reserved the fresh pairs to test it.
 
+**The [two same-build controls](diagnostic/short/controls/README.md) favored early Guard over Mooncake by 0.38% and 1.31%.** Across all six comparisons the averages were 215.01 and 215.07 output tokens/s. Early Guard had 1.26 ms lower weighted TPOT and 174 ms higher ready p99. With the same code and the timing switch disabled, Guard beat early dispatch in one of the two triplets. The data show that the transfer timing changed reliably. They leave the throughput effect uncertain.
+
 **[Starting some restores before prefill](diagnostic/short/README.md) improved weighted TPOT by 3.39 ms in four new pairs.** Guard won the first replay and lost the next three. Both stacks ran with local memory after [reloading the private model cache](diagnostic/short/impl/README.md) on one socket. We observed no failed migrations during any of the 16 replica windows.
 
 **Moving the host buffers helped on a fragmented machine.** In [two three-way comparisons](diagnostic/placement/README.md) it beat the same Guard code with local buffers twice. Across all four comparisons with Mooncake the mean throughput difference was −0.30%. Reads from the other socket cost the affected replica 18.22 µs per page on gated restores in the three-way comparison.
