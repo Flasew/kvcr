@@ -2,19 +2,34 @@
 
 # Can Direct Guard beat Mooncake on aggregated GLM-5.3?
 
-**The initial lead disappeared on fresh replays.** Direct Guard with a 32-page restore window and shared store events averaged **215.05 output tokens/s** against **216.02 for Mooncake** in the reversed-order comparison. Guard won 7 of 12 pairs. Four losses exceeded 4 tokens/s. The mean difference was −0.97 tokens/s (−0.45%), with a paired 95% interval of −2.79 to +0.80. The data support neither a reliable throughput win nor a claim of equivalence.
+**Guard won both follow-up comparisons against Mooncake, by 0.38% and 1.31%. Across all six early-restore pairs, Guard won three and averaged 215.01 versus 215.07 output tokens/s.** The descriptive 95% interval for Guard minus Mooncake was −4.33 to +4.22 tokens/s. These results leave a sustained lead unproven.
 
-The same build had led by 0.50 tokens/s in the original comparison. Across all 24 pairs it won 14 and averaged 0.23 tokens/s behind. That combined number is descriptive. We used the original results to choose a configuration and reserved the fresh pairs to test it.
+**What got faster?** With the [short-prefill change](diagnostic/short/impl/README.md), all 81 targeted jobs finished by the time the scheduler observed the step retiring. On [324 matched restores](visibility.md), Guard reached the first scheduled use 38.2 ms sooner after admission. Requiring the same replica reduced that advantage to 16.5 ms. Guard still spent longer in [one-position rounds](account.md#does-the-gap-persist-away-from-restores), even away from observed transfers.
 
-**The [two same-build controls](diagnostic/short/controls/README.md) favored early Guard over Mooncake by 0.38% and 1.31%.** Across all six comparisons the averages were 215.01 and 215.07 output tokens/s. Early Guard had 1.26 ms lower weighted TPOT and 174 ms higher ready p99. With the same code and the timing switch disabled, Guard beat early dispatch in one of the two triplets. The data show that the transfer timing changed reliably. They leave the throughput effect uncertain.
+**What did clients see?** Weighted time per output token (TPOT) fell 1.26 ms. The first token arrived 20.2 ms later on average from dependency release, and the remaining response took 17.2 ms less. Mean [time to the full answer](account.md) rose 3.1 ms. In every pair, both first-token p99s moved in the opposite direction to weighted TPOT.
 
-**[Starting some restores before prefill](diagnostic/short/README.md) improved weighted TPOT by 3.39 ms in four new pairs.** Guard won the first replay and lost the next three. Both stacks ran with local memory after [reloading the private model cache](diagnostic/short/impl/README.md) on one socket. We observed no failed migrations during any of the 16 replica windows.
+**Which setting would I keep?** Use the 32-page restore window and shared store events (R′). Leave early dispatch opt-in. In [two direct comparisons](diagnostic/short/controls/README.md) against the same Guard build with early dispatch disabled, it improved throughput once. I would also leave the [combined owner and early-restore path](diagnostic/combined/README.md) off. The combination won one of four pairs and averaged 214.68 versus 216.19 output tokens/s.
 
-**Moving the host buffers helped on a fragmented machine.** In [two three-way comparisons](diagnostic/placement/README.md) it beat the same Guard code with local buffers twice. Across all four comparisons with Mooncake the mean throughput difference was −0.30%. Reads from the other socket cost the affected replica 18.22 µs per page on gated restores in the three-way comparison.
+## Matched comparisons
 
-**A forced owner restore did not replicate the pilot gain.** In [four new pairs](diagnostic/replay/README.md), Guard won twice and lost 2.50 tokens/s on average. Its mean weighted TPOT rose 0.47 ms. Moving the first eligible restore to the existing TP4 owner path therefore stays experimental. Sharing one delivery stream also lost both comparisons. The [input-matched analysis](diagnostic/token/README.md) and [host memory measurements](diagnostic/migration/README.md) examine two possible sources of delay.
+![Throughput, weighted TPOT and time to first token in each live pair, Guard minus Mooncake](paths.svg)
 
-The [original pilot](diagnostic/README.md) led one Mooncake control by 1.64%. In [the first replication](diagnostic/replica/README.md) the two comparisons were −3.09% and +0.65%. The [timing breakdown](diagnostic/exposure.svg) explains how more tokens can land in long prefill rounds.
+Each dot represents one live comparison with a fresh Mooncake control. Each diamond is a row mean. The same finish-aware bounded-wait scheduler ran on both stacks. The six rows use 44 different pairs. Compare within a row because hosts, deployment times and memory conditions varied between experiments. The later sections detail the original controls.
+
+| Guard path | Cold prefill/s | Wins | Guard tok/s | Mooncake tok/s | Δ tok/s | Δ median ms | Δ weighted ms | Δ send p99 s | Δ ready p99 s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [Original Guard R′](README.md#live-serving-results) | 57,171 | 14/24 | 215.35 | 215.58 | −0.23 | +1.73 | +1.06 | −0.025 | +0.078 |
+| [One copy stream](diagnostic/replay/README.md) | 57,171 | 0/2 | 212.32 | 217.67 | −5.35 | −0.47 | +0.52 | −0.068 | +0.237 |
+| [First owner transfer](diagnostic/replay/README.md) | 57,171 | 2/4 | 212.29 | 214.79 | −2.50 | +0.44 | +0.47 | +0.606 | +0.040 |
+| [Adaptive placement](diagnostic/placement/README.md) | 57,171 | 1/4 | 214.72 | 215.38 | −0.65 | +2.29 | +5.14 | −0.720 | −0.087 |
+| [Early short prefill](diagnostic/short/controls/README.md) | 57,171 | 3/6 | 215.01 | 215.07 | −0.06 | −0.68 | −1.26 | +0.001 | +0.174 |
+| [Both restore changes](diagnostic/combined/README.md) | 57,171 | 1/4 | 214.68 | 216.19 | −1.50 | +3.82 | +2.87 | −0.721 | −0.025 |
+
+All differences subtract Mooncake. Higher output rate and lower latencies are better. Send time to first token (TTFT) starts at dispatch. Ready TTFT includes waiting for a client slot after dependencies clear. Each tail statistic averages replay p99s. The cold prefill reference is measured in fresh prompt positions/s across both replicas.
+
+## Original comparison and replication
+
+The initial R′ comparison led by 0.50 tokens/s. In the reversed-order replication, Guard won seven of twelve pairs but four losses exceeded 4 tokens/s. The replication averaged 215.05 versus 216.02 tokens/s, a difference of −0.97 tokens/s with a paired 95% interval of −2.79 to +0.80. We used the earlier results to select R′. The pooled 24-pair estimate in the chart is descriptive.
 
 ![Guard minus Mooncake with matched 95% intervals for output throughput, median time per token and two measures of first-token latency](overview.svg)
 
@@ -112,7 +127,7 @@ This is a post hoc sensitivity check. The observer can miss short stalls, and ea
 
 ## Verification and limitations
 
-We verified 104 serving replays in these four comparisons and 12 diagnostic replays in the separate [copy timing study](phase_study.svg). We checked the scheduler source, TP4 ownership, pinned H2D transfers, UCX RC on each Guard rank, worker accounting, client completion and token counts. Interrupted observers resumed the original clients. We preserved preemptions, timing extremes and both execution orders.
+We verified 104 serving replays in the original four comparisons and 12 diagnostic replays in the separate [copy timing study](phase_study.svg). We checked the scheduler source, TP4 ownership, pinned H2D transfers, UCX RC on each Guard rank, worker accounting, client completion and token counts. Interrupted observers resumed the original clients. We preserved preemptions, timing extremes and both execution orders.
 
 Two preemptions required more detailed offline accounting. In [P3R](joint_queue/restart.csv), an earlier store completed 10.5 ms before a restore. A terminal page was recomputed after that restore and its duplicate store was suppressed. In [17R](metadata/immediate-restarts.csv), a request stored 13 pages, was preempted and resumed immediately with three GPU pages. Of ten recomputed pages, six were submitted again and four suppressed. Two cached pages were reoffered. The reconstruction reconciles the per-rank records. The scheduler’s exact inventory at the decision time was unobserved. In the repeat, worker 0 of 65R had four reconstructed reoffers and no recomputed pages.
 
@@ -134,4 +149,8 @@ python3 -B verify.py --include-metadata
 python3 -B verify_retest.py
 python3 -B check_timing.py
 python3 -B check_host.py
+python3 -B compare_paths.py
+python3 -B account.py
+python3 -B visibility.py
+python3 -B diagnostic/combined/check.py
 ```

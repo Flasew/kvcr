@@ -1,0 +1,142 @@
+diff --git a/examples/guard_direct/gd35/connector.py b/examples/guard_direct/gd35/connector.py
+--- a/examples/guard_direct/gd35/connector.py
++++ b/examples/guard_direct/gd35/connector.py
+@@ -22,6 +22,8 @@
+     _host_hits = False
+     _input_gate = False
+     _shared_store_event = False
++    _short_prefill = False
++    _first_restore_pending = False
+
+     def __init__(self, vllm_config, role, kv_cache_config):
+         super().__init__(vllm_config, role, kv_cache_config)
+@@ -29,6 +31,11 @@
+             self._enable_shared_store_event()
+         self._lazy_tables = os.getenv("D35_LAZY_TABLES") == "1"
+         self._input_gate = os.getenv("D35_READER_INPUT_GATE") == "1"
++        combined = os.getenv("D35_COMBINED_EARLY", "0")
++        if combined not in ("0", "1"):
++            raise ValueError("D35_COMBINED_EARLY expects 0 or 1")
++        if combined == "1":
++            self._enable_combined_early()
+         if self._lazy_tables and self.connector_scheduler is not None:
+             self._require_single_agg("D35_LAZY_TABLES")
+             if os.getenv("D35_EARLY_READERS") != "1":
+@@ -173,6 +180,64 @@
+             and self._vllm_config.cache_config.cache_dtype == "fp8_ds_mla"
+         ):
+             raise ValueError(f"{option} requires single-copy GLM-5.3 aggregate TP4")
++
++    def _enable_combined_early(self):
++        self._require_single_agg("D35_COMBINED_EARLY")
++        if (
++            not self._input_gate
++            or not self._shared_store_event
++            or os.getenv("D35_N196") != "prefetch"
++            or os.getenv("D35_SUBMIT_AFTER") != "sample"
++            or os.getenv("D35_DMA_WINDOW_PAGES") != "32"
++            or os.getenv("D35_DMA_DRAIN_PAGES") != "32"
++            or any(os.getenv(k) for k in ("D35_MOVES", "D35_RETENTION", "D35_ACTIONS"))
++            or any(
++                os.getenv(k) != "1"
++                for k in (
++                    "D35_OVERLAP",
++                    "D35_READERS",
++                    "D35_PEER_READERS",
++                    "D35_EARLY_READERS",
++                    "D35_READER_NATIVE",
++                    "D35_READER_BLOCKING",
++                )
++            )
++            or any(
++                os.getenv(k, "0") != "0"
++                for k in (
++                    "D35_PREFILL_OVERLAP",
++                    "D35_READER_GROUP",
++                    "D35_READER_OFFSET_US",
++                    "D35_FIRST_RESTORE",
++                    "D35_SHORT_PREFILL_OVERLAP",
++                    "D35_FANOUT_HEADER",
++                    "D35_LATE_HEADER",
++                    "D35_NEXT_FENCE",
++                )
++            )
++        ):
++            raise ValueError("D35_COMBINED_EARLY requires gated GLM TP4 readers")
++        self._short_prefill = True
++        # Keep a single decision across the TP group. A short prefill never
++        # consumes this switch because the one-time path requires pure decode.
++        self._first_restore_pending = self.connector_scheduler is not None
++
++    @staticmethod
++    def _decode_only(output):
++        counts = output.num_scheduled_tokens
++        cached = output.scheduled_cached_reqs
++        details = output.iteration_details
++        # Exclude single-token prefill, including a fully cached prompt.
++        # vLLM 0.35 includes outstanding output placeholders in this counter.
++        return (
++            not output.scheduled_new_reqs
++            and output.total_num_scheduled_tokens == len(counts) > 0
++            and all(n == 1 for n in counts.values())
++            and (details is None or details.num_prefill_tokens == 0)
++            and len(counts) == len(cached.req_ids) == len(cached.num_output_tokens)
++            and counts.keys() == set(cached.req_ids)
++            and all(n > 0 for n in cached.num_output_tokens)
++        )
+
+     def _mark_overlap(self, output, meta):
+         """Certify reserved pages before dispatch to the pinned MP workers."""
+@@ -224,6 +289,24 @@
+             )
+             meta._gd35_readers = local or peer
+             meta._gd35_peer_readers = peer
++            if (
++                self._first_restore_pending
++                and meta._gd35_readers
++                and len(jobs) == 1
++                and len(pages) >= 32
++                and self._decode_only(output)
++            ):
++                # Keep the verified reservation and normal async order. Use
++                # the existing owner delivery, forward gate and TP4 wait on
++                # this job only. No reader certificate has been issued yet.
++                self._first_restore_pending = False
++                meta._gd35_readers = meta._gd35_peer_readers = False
++                print(
++                    f"DIRECT_FIRST_RESTORE {meta._gd35_async[0]} {len(pages)} "
++                    f"{output.total_num_scheduled_tokens} {int(peer)}",
++                    flush=True,
++                )
++                return
+             # Decide over the entire ordered schedule, never over a rank's
+             # subset of keys or the set of claims it happens to have ready.
+             if (
+@@ -242,7 +325,15 @@
+             # In a multi-token step a post-graph callback can be tens of
+             # milliseconds away. The reservation certificate still applies
+             # to the original, pre-forward path. Decide once for all ranks.
+-            if os.getenv("D35_PREFILL_OVERLAP") == "1":
++            if self._short_prefill:
++                # Gate on the whole scheduled batch, never a rank's page count.
++                # The history certificate below remains mandatory for early DMA.
++                meta._gd35_prefill_overlap = (
++                    meta._gd35_readers
++                    and output.total_num_scheduled_tokens <= 2048
++                    and any(n > 1 for n in output.num_scheduled_tokens.values())
++                )
++            elif os.getenv("D35_PREFILL_OVERLAP") == "1":
+                 meta._gd35_prefill_overlap = any(
+                     n > 1 for n in output.num_scheduled_tokens.values()
+                 )
+@@ -328,6 +419,10 @@
+             ):
+                 raise RuntimeError("Invalid reserved Guard load batch")
+             if getattr(meta, "_gd35_prefill_overlap", False):
++                if self._short_prefill:
++                    if phase != "sample" or getattr(meta, "_gd35_gate_inputs", False):
++                        raise RuntimeError("Unexpected short prefill restore gate")
++                    meta._gd35_submit_phase = "short_prefill"
+                 self._dispatch_overlap(meta)
+                 return
+             if getattr(meta, "_gd35_gate_inputs", False):

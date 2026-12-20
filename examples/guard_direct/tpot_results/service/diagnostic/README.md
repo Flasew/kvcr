@@ -4,7 +4,11 @@
 
 [Full serving comparison](../README.md) · [Pilot clients](clients.csv) · [Per-replica checks](activation.csv) · [Wall time](timing.csv)
 
-**[Earlier restores on short prefills](short/README.md) eliminated late cleanup in 43 of 43 eligible batches.** In four comparisons weighted time per token fell by 3.39 ms against Mooncake. The client still averaged 0.99 fewer output tokens/s and higher first-token latency on both clocks. [Where the fresh work landed](short/skew.md) helps explain the last two pairs.
+**[Earlier dispatch on short prefills](short/controls/README.md) helped some requests without a clear throughput win.** All 51 targeted batches in six enabled clients finished by the scheduler observation of retirement. Weighted TPOT averaged 1.26 ms lower than Mooncake and ready TTFT p99 averaged 174 ms higher. See [when the pages became usable](../visibility.md) and [how latency moved between phases](../account.md).
+
+**[Combining the first owner transfer with early dispatch](combined/README.md) did not establish a speedup.** The combination won one of four pairs and averaged 214.68 versus 216.19 output tokens/s.
+
+The [initial four early-dispatch pairs](short/README.md) averaged 3.39 ms lower weighted TPOT and 0.99 fewer output tokens/s than Mooncake. All 43 eligible batches finished by the scheduler observation of retirement. [The distribution of fresh work](short/skew.md) helps explain the last two pairs.
 
 **[NUMA placement](placement/README.md) reduced migration waits but slowed copies.** Guard moved buffers on one of the two replicas. It beat local Guard by 0.45% and 2.22% in the two matched controls. Across four comparisons with Mooncake it averaged 214.72 versus 215.38 output tokens/s. Send p99 improved by 720 ms and ready p99 by 87 ms. Weighted TPOT rose 5.14 ms. Keep local memory as the default.
 
