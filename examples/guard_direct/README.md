@@ -144,6 +144,14 @@ context and cannot authorize a fetch. A fetch can also carry
 `no_retain=True` or `False` to set or clear the destination's retention
 advice on arrival. Omitting it leaves existing advice unchanged.
 
+The vLLM request parameter `kv_transfer_params["kv_load_tiers"]` controls
+which reads can satisfy a prefix. Direct classifies Guard DRAM as CPU,
+with locality LOCAL or REMOTE. An empty matcher list disables all external
+reads. A LOCAL-only matcher prevents peer probes. A REMOTE-only matcher
+cannot count a locally resident row as a remote hit. A filtered-out row
+can shorten the reusable prefix. These filters leave independent actions
+and retention advice intact.
+
 The Direct manager sends the envelope before the first lookup, even if
 the request finishes before a scheduling step. Independent actions in
 the envelope run only on the owners of their keys. A request can name one
@@ -167,7 +175,9 @@ KVCR_FT_PAGE=3503040 bash examples/guard_direct/validation/ft_helpers/run.sh
 ```
 
 The first suite uses simulated GPU transfers. The second uses real NIXL on
-loopback. It starts disposable workers and kills its own test child between
+loopback. It also runs vLLM 0.35 scheduler request construction and prefix
+lookup against the Direct manager with host buffers and a simulated local
+exchange. It starts disposable workers and kills its own test child between
 a physical write and journal publication. The published block must remain
 readable and the unpublished block must miss. Use isolated test machines
 for the separate cross-host tests. Run the following on both hosts from

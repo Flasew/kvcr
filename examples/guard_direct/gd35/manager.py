@@ -18,6 +18,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     OffloadingConnectorStats,
 )
 from vllm.v1.kv_offload.base import (
+    Locality,
     LookupResult,
     Medium,
     OffloadingEvent,
@@ -25,6 +26,7 @@ from vllm.v1.kv_offload.base import (
     PrepareStoreOutput,
     RequestOffloadingContext,
     StoreTrigger,
+    TierFilter,
 )
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
@@ -60,6 +62,8 @@ class _RequestState:
     hint: dict[str, Any] | None = None
     hint_pending: bool = False
     hint_id: str | None = None
+    read_local: bool = True
+    read_remote: bool = True
     hint_scope: HintScope | None = None
     load_failed: bool = False
     observations_expire_at: float = 0.0
@@ -201,14 +205,23 @@ class DirectGuardManager(OffloadingManager):
             flush=True,
         )
 
-    def _state(self, request_id: str) -> _RequestState:
+    def _state(self, req_context) -> _RequestState:
+        request_id = req_context.req_id
         if self._closed:
             raise RuntimeError("direct manager is closed")
         state = self._requests.get(request_id)
         if state is None:
             if len(self._requests) >= self._max_requests:
                 raise BufferError("direct metadata request bound exceeded")
-            self._requests[request_id] = state = _RequestState()
+            tiers = req_context.load_tier_filter
+            if tiers is TierFilter.ALL:
+                state = _RequestState()
+            else:
+                state = _RequestState(
+                    read_local=tiers.allows(Medium.CPU, Locality.LOCAL),
+                    read_remote=tiers.allows(Medium.CPU, Locality.REMOTE),
+                )
+            self._requests[request_id] = state
         return state
 
     @staticmethod
@@ -341,7 +354,7 @@ class DirectGuardManager(OffloadingManager):
             self._drain()
             self._lookup_passes += 1
             self._lookup_replies += pending - len(self._queries)
-        state = self._state(req_context.req_id)
+        state = self._state(req_context)
         if state.load_failed:
             return LookupResult.MISS
         if key in state.misses:
@@ -350,6 +363,8 @@ class DirectGuardManager(OffloadingManager):
         if key not in state.known and len(state.known) >= self._max_keys:
             raise BufferError("direct metadata key bound exceeded")
         self._ensure_hint(state, req_context)
+        if not state.read_local and not (state.read_remote and state.hint_scope):
+            return LookupResult.MISS
         if self._initial_inventory:
             return LookupResult.RETRY
         if self._inventory_gate and state.hint is None and key not in self._local_ready:
@@ -427,12 +442,12 @@ class DirectGuardManager(OffloadingManager):
             self._stats.increase_counter(RECEIVE_FAILURES)
 
     def on_new_request(self, req_context):
-        state = self._state(req_context.req_id)
+        state = self._state(req_context)
         self._ensure_hint(state, req_context)
         return RequestOffloadingContext()
 
     def prepare_load(self, keys, req_context):
-        state = self._state(req_context.req_id)
+        state = self._state(req_context)
         self._ensure_hint(state, req_context)
         keys = tuple(keys)
         if state.load_failed:
@@ -542,7 +557,7 @@ class DirectGuardManager(OffloadingManager):
             self._post_store_poll = True
 
     def touch(self, keys, req_context):
-        state = self._state(req_context.req_id)
+        state = self._state(req_context)
         keys = tuple(keys)
         new_keys = set(keys).difference(state.known)
         if len(state.known) + len(new_keys) > self._max_keys:
@@ -613,6 +628,8 @@ class DirectGuardManager(OffloadingManager):
                         and key not in state.deferred_requery
                     ):
                         valid_until = expires_at
+                        if tier == "LOCAL_G2" and not state.read_local:
+                            status, tier = "MISS", None
                         if (status in ("HIT", "FETCHABLE") and tier == "REMOTE_G2") or (
                             status == "MISS" and proof is not None
                         ):
@@ -752,7 +769,11 @@ class DirectGuardManager(OffloadingManager):
                 if state.queued:
                     keys = tuple(islice(state.queued, self._query_batch_keys))
                     expires_at = self._clock() + self._status_ttl
-                    rid = self._client.request("query", native_id, keys)
+                    # The filter restricts reads only. Send independent actions
+                    # and retention advice as usual, but never authorize a peer
+                    # probe when only local reads are permitted.
+                    query_id = native_id if state.read_remote else request_id
+                    rid = self._client.request("query", query_id, keys)
                     self._queries[rid] = (
                         request_id,
                         state,
