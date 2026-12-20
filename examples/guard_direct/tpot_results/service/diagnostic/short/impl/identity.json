@@ -1,0 +1,11 @@
+{
+  "files": {
+    "examples/guard_direct/gd35/connector.py": "f5b1120865b03597ffb493a9782f909b8de0b38c061593866d6a86d7281c0dfa"
+  },
+  "inputs": {
+    "examples/guard_direct/gd35/connector.py": "7cc82671fe2d3ff3eb40b98da2353fd65561723a59b8ee0e7d4045c89b15a85d"
+  },
+  "plan": "d1dbdfa0fe60938b53fcdb88048b174df889138c7e09f920bf2cab91a6b4723c",
+  "sha256": "3f0612e3ca8cd645981332879bb959e82d7559348cf573fd1158532b4fa75f14",
+  "live_patch_sha256": "ff4228a10bd56a66b693a7a7bf0b51169f55f772a6db20ffa0a6b6d682dfdbc8"
+}

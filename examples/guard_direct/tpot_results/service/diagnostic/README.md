@@ -4,6 +4,8 @@
 
 [Full serving comparison](../README.md) · [Pilot clients](clients.csv) · [Per-replica checks](activation.csv) · [Wall time](timing.csv)
 
+**[Earlier restores on short prefills](short/README.md) eliminated late cleanup in 43 of 43 eligible batches.** In four comparisons weighted time per token fell by 3.39 ms against Mooncake. The client still averaged 0.99 fewer output tokens/s and higher first-token latency on both clocks. [Where the fresh work landed](short/skew.md) helps explain the last two pairs.
+
 **[NUMA placement](placement/README.md) reduced migration waits but slowed copies.** Guard moved buffers on one of the two replicas. It beat local Guard by 0.45% and 2.22% in the two matched controls. Across four comparisons with Mooncake it averaged 214.72 versus 215.38 output tokens/s. Send p99 improved by 720 ms and ready p99 by 87 ms. Weighted TPOT rose 5.14 ms. Keep local memory as the default.
 
 **[Four more pairs](replay/README.md) put the forced restore behind Mooncake by 1.16% on average.** Two wins did not offset the losses. Even the best leave-one-pair-out mean was negative. Sharing one CUDA stream averaged 5.35 output tokens/s behind Mooncake in two separate pairs.

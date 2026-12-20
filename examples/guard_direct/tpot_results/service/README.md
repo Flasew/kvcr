@@ -6,6 +6,8 @@
 
 The same build had led by 0.50 tokens/s in the original comparison. Across all 24 pairs it won 14 and averaged 0.23 tokens/s behind. That combined number is descriptive. We used the original results to choose a configuration and reserved the fresh pairs to test it.
 
+**[Starting some restores before prefill](diagnostic/short/README.md) improved weighted TPOT by 3.39 ms in four new pairs.** Guard won the first replay and lost the next three. Both stacks ran with local memory after [reloading the private model cache](diagnostic/short/impl/README.md) on one socket. We observed no failed migrations during any of the 16 replica windows.
+
 **Moving the host buffers helped on a fragmented machine.** In [two three-way comparisons](diagnostic/placement/README.md) it beat the same Guard code with local buffers twice. Across all four comparisons with Mooncake the mean throughput difference was −0.30%. Reads from the other socket cost the affected replica 18.22 µs per page on gated restores in the three-way comparison.
 
 **A forced owner restore did not replicate the pilot gain.** In [four new pairs](diagnostic/replay/README.md), Guard won twice and lost 2.50 tokens/s on average. Its mean weighted TPOT rose 0.47 ms. Moving the first eligible restore to the existing TP4 owner path therefore stays experimental. Sharing one delivery stream also lost both comparisons. The [input-matched analysis](diagnostic/token/README.md) and [host memory measurements](diagnostic/migration/README.md) examine two possible sources of delay.
