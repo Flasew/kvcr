@@ -4,6 +4,8 @@
 
 [Full serving comparison](../README.md) · [Pilot clients](clients.csv) · [Per-replica checks](activation.csv) · [Wall time](timing.csv)
 
+**[Fanout initialization added 317 µs per replay.](actor/resources/README.md)** The same captured graph slowed on all 12 fixed comparisons immediately after Guard created the private TP stream, NCCL group and scratch buffers.
+
 **[The gap appeared before any requests arrived.](shapes/README.md)** With the same inputs on the same GPUs, Guard took 299.5 µs longer per graph across 12 fixed comparisons. During serving, the median across 28 matched steps was +302.0 µs. Added copies cost both stacks about 50 µs. Guard ran first and paid for kernel tuning, so this pair leaves startup order unresolved.
 
 [The time breakdown](timing/README.md) puts the graph gap in context. Saving 299.5 µs per full replay at the same call count would account for about 46 ms of the 402 ms client difference on the mean replica clock. Steps with new prompt work also differed in duration and batch composition.

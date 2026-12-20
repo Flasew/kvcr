@@ -4,7 +4,7 @@
 
 **Guard won both follow-up comparisons against Mooncake, by 0.38% and 1.31%. Across all six early-restore pairs, Guard won three and averaged 215.01 versus 215.07 output tokens/s.** The descriptive 95% interval for Guard minus Mooncake was −4.33 to +4.22 tokens/s. These results leave a sustained lead unproven.
 
-**[Where does the decode gap start?](diagnostic/actor/live/README.md)** Starting Guard I/O after graph capture slowed the same graph by a median 319 µs relative to the eager control. No requests had arrived. Moving this work later did not recover the lost time.
+**[Where does the decode gap start?](diagnostic/actor/live/README.md)** Starting Guard I/O after graph capture slowed the same graph by a median 319 µs relative to the eager control. No requests had arrived. A [component test](diagnostic/actor/resources/README.md) located a 317 µs increase at Fanout initialization. Opening the KVCR client changed timing by only +0.2 µs.
 
 **What got faster?** With the [short-prefill change](diagnostic/short/impl/README.md), all 81 targeted jobs finished by the time the scheduler observed the step retiring. On [324 matched restores](visibility.md), Guard reached the first scheduled use 38.2 ms sooner after admission. Requiring the same replica reduced that advantage to 16.5 ms. Guard still spent longer in [one-position rounds](account.md#does-the-gap-persist-away-from-restores), even away from observed transfers.
 

@@ -2,6 +2,8 @@
 
 # When does Guard’s decode graph slow down?
 
+**[A second run isolated the step.](../resources/README.md)** The captured graph slowed by 317 µs as Guard initialized the private Fanout resources.
+
 **Starting the Guard I/O thread and its resources added 319 µs per replay after subtracting the change in the eager control.** Before startup, the median gap to Mooncake was −8 µs. After startup it was +360 µs. All 12 comparisons slowed down. Moving startup past graph capture isolates the effect but leaves it in the serving path.
 
 ![Fixed decode graph time differences before and after startup on the same GPUs](hooks.svg)

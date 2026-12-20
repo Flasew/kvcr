@@ -4,6 +4,8 @@
 
 **Guard had longer isolated decode steps in all 24 original comparisons, including all 12 that started Mooncake first.** Both engines loaded cached FlashInfer settings on both replicas. Cold tuning is therefore insufficient to explain the repeated service gap. In the [live delayed-startup test](live/README.md), the graph slowed by 319 µs when Guard initialized I/O after capture, after adjusting for drift in the eager control.
 
+[The component experiment](resources/README.md) located a 317 µs increase at Fanout initialization. Opening the KVCR client and registering the cache had a median effect of +0.2 µs.
+
 ![Difference in isolated decode step duration across orders](order.svg)
 
 ## Evidence from the earlier clients
