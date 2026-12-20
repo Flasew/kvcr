@@ -132,7 +132,50 @@ class _StoreDispatch:
         return self.event
 
 
+def _reader_mode(config, layout):
+    """Agree at the existing geometry handoff, before any private collective."""
+    mode = os.getenv("D35_READERS_ONLY")
+    root = Path(os.environ["DIRECT_RUN_DIR"])
+    paths = [root / f"reader-mode-{i}" for i in range(4)]
+    if mode is not None:
+        # Low ownership already checks the single-copy TP4 GLM 5.3 prefetch
+        # geometry and excludes move, retention and action hints.
+        valid = (
+            mode in ("0", "1")
+            and layout.owner is low_owner
+            and layout.page_bytes == 3452528
+            and layout.device_index == config.parallel.rank
+            and os.getenv("D35_N196") == "prefetch"
+            and os.getenv("D35_SUBMIT_AFTER") == "sample"
+            and os.getenv("D35_TP_BATCH", "0") == "0"
+            and os.getenv("D35_READER_GROUP", "0") == "0"
+            and all(
+                os.getenv(k) == "1"
+                for k in (
+                    "D35_LOCAL_BATCH",
+                    "D35_READERS",
+                    "D35_PEER_READERS",
+                    "D35_EARLY_READERS",
+                    "D35_READER_NATIVE",
+                    "D35_READER_BLOCKING",
+                )
+            )
+        )
+        with paths[config.parallel.rank].open("x") as f:
+            f.write(mode if valid else "invalid")
+    layout.wait_for_guard(config)
+    # Guard starts only after every rank has published its layout.
+    if mode is None:
+        if any(p.exists() for p in paths):
+            raise RuntimeError("Mixed TP4 reader modes")
+    elif not valid or any(not p.is_file() or p.read_text() != mode for p in paths):
+        raise RuntimeError("Mixed or unsupported TP4 reader modes")
+    return mode
+
+
 class DirectIOActor(threading.Thread):
+    _reader_mode = None
+
     _compact_hit = None
 
     def __init__(
@@ -453,6 +496,12 @@ class DirectIOActor(threading.Thread):
             visibility=self.visibility.proof(),
             adapter_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         )
+        if self._reader_mode == "1":
+            proof["data_paths"] = [
+                "GPU->own Guard",
+                "peer Guard->own Guard",
+                "TP4 Guard pools->GPU",
+            ]
         print(
             "DIRECT_READY",
             json.dumps(
@@ -906,7 +955,11 @@ class DirectIOActor(threading.Thread):
                 if job.hint is not None:
                     timings.update(peer_reader=True)
                 if job.early_claims:
-                    timings.update(early_claims=True, reader_seq=job.reader_seq)
+                    if self._reader_mode == "1" and job.reader_seq is None:
+                        # A certificate is absent. Report the actual CUDA fence.
+                        timings.update(early_claims=True, event_reader=True)
+                    else:
+                        timings.update(early_claims=True, reader_seq=job.reader_seq)
                 if hasattr(job, "_submit_phase"):
                     timings.update(submit_phase=job._submit_phase)
                 if hasattr(job, "_earliest_exchange_ns"):
@@ -1043,12 +1096,30 @@ class DirectIOActor(threading.Thread):
                 else self._create_client()
             )
             if self.single:
-                self.fanout = Fanout(self.config.parallel.rank, self.layout)
+                if self._reader_mode != "1":
+                    self.fanout = Fanout(self.config.parallel.rank, self.layout)
                 if os.getenv("D35_READERS") == "1":
                     from .readers import SharedReaders
 
                     self.readers = SharedReaders(
                         self.config.parallel.rank, self.layout, self.client
+                    )
+                if self._reader_mode is not None:
+                    r = self.readers
+                    if (
+                        (self.fanout is None) != (self._reader_mode == "1")
+                        or r is None
+                        or set(r.addresses) != set(range(4))
+                        or r.device != self.config.parallel.rank
+                        or not r.blocking
+                        or r.submitter is None
+                    ):
+                        raise RuntimeError("Invalid TP4 reader startup")
+                    print(
+                        f"DIRECT_READERS_ONLY {self._reader_mode} {r.device} "
+                        f"{os.getpid()} {int(self.fanout is not None)} "
+                        "END_READERS_ONLY",
+                        flush=True,
                     )
                 self.executor = ThreadPoolExecutor(
                     max_workers=1, thread_name_prefix="mla"
@@ -1157,9 +1228,10 @@ class DirectGuardWorker(OffloadingWorker):
 
     def __init__(self, config, kv_caches):
         self.layout = PackedLayout(config, kv_caches)
-        self.layout.wait_for_guard(config)
+        mode = _reader_mode(config, self.layout)
         self.config = config
         self.actor = DirectIOActor(config, self.layout)
+        self.actor._reader_mode = mode
         if os.getenv("D35_PACK_ONCE") == "1":
             if not self.actor.single or self.actor.owner is not low_owner:
                 raise ValueError("D35_PACK_ONCE requires low-byte TP4 ownership")
@@ -1244,7 +1316,13 @@ class DirectGuardWorker(OffloadingWorker):
                 mapping = {
                     k: row for k, row in mapping.items() if self.actor.owner(k) == rank
                 }
-        shared = self.use_readers and kind == "load"
+        # Ordinary loads use the same CPU claim and TP acknowledgement as
+        # certified reads. They still record and wait for a model stream
+        # event below, and start_load_kv still waits for the whole job.
+        ordinary = (
+            kind == "load" and not self.use_readers and self.actor._reader_mode == "1"
+        )
+        shared = ordinary or (self.use_readers and kind == "load")
         if shared and (
             full_mapping is None
             or self.forward_gate is not None
@@ -1263,7 +1341,9 @@ class DirectGuardWorker(OffloadingWorker):
             )
         ):
             raise RuntimeError("Invalid shared reader restore")
-        early = shared and self.reader_meta is not None
+        if ordinary and self.reader_meta is not None:
+            raise RuntimeError("Unexpected certificate on an ordinary load")
+        early = ordinary or (shared and self.reader_meta is not None)
         seq = getattr(self.reader_meta, "_gd35_reader_seq", None) if early else None
         handoff = kind == "store" and self.store_ready is not None
         if kind == "store" and self.actor.store_waiter is not None:

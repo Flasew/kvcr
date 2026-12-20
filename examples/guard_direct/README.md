@@ -5,6 +5,10 @@ SPDX-License-Identifier: Apache-2.0
 
 # Direct Guard for GLM-5.3 on vLLM 0.35.0
 
+The optional [shared reader path](tpot_results/service/diagnostic/actor/resources/README.md)
+avoids initializing a separate NCCL group for KV restores. The model's own
+TP collectives are unchanged. See the [worker tests](check_readers_only.py).
+
 The optional [metadata controls](METADATA.md) compress complete local
 hits and skip quiet polls when all four ranks can defer the next check.
 
@@ -103,6 +107,22 @@ the rows to the other three GPUs while the next Guard batch runs. Each batch
 has up to 64 rows per owner. The communicator and 40 packed rows of scratch
 (about 134 MiB per GPU here) are initialized at startup. Budget additional
 memory for NCCL itself. The tested PyTorch build is 2.14.0+cu132.
+
+On the aggregate 0.35 GLM-5.3 TP4 path, set `D35_READERS_ONLY=1` on
+all four ranks to omit this private communicator. This setting requires
+single-copy MLA, low-byte ownership, copy-only prefetch, local batch copies,
+early shared readers with blocking native DMA and submission after sampling.
+The input gate and completion checks still apply. Use the existing
+[restore queue configuration](RESTORE.md). Keep TP batching and reader
+grouping off. Leaving the variable unset retains the original Fanout path.
+
+Owners still fetch the pages and hold the host claims. Each rank reads its
+destination pages directly from the four mapped CPU pools. An ordinary
+restore without an early-read certificate waits on the model-stream CUDA
+event before copying and must finish before model execution resumes. The
+ranks compare their transfer plans and complete the acknowledgment before
+releasing claims. Startup rejects mixed reader modes. In a clean run directory
+each enabled rank emits `DIRECT_READERS_ONLY 1 <rank> <pid> 0 END_READERS_ONLY`.
 
 All ranks must submit loads in the same order. Before each exchange the
 ranks compare the job ID, key counts, ordered key digest and row length.

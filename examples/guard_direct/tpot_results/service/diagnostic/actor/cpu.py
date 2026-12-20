@@ -19,7 +19,9 @@ def digest(p):
 
 
 def run(repo):
-    assert __debug__ and "VLLM_SOURCE_ROOT" in os.environ
+    if not __debug__:
+        raise RuntimeError("The archived source checks require assertions")
+    assert "VLLM_SOURCE_ROOT" in os.environ
     vllm = Path(os.environ["VLLM_SOURCE_ROOT"]).resolve()
     assert (vllm / "vllm/v1/worker/worker_base.py").is_file()
     ident = json.loads((HERE / "identity.json").read_text())
@@ -45,10 +47,21 @@ def run(repo):
         with tarfile.open(fileobj=io.BytesIO(archive)) as f:
             assert all(m.isfile() or m.isdir() for m in f.getmembers())
             f.extractall(src, filter="data")
-        for k, h in ident["inputs"].items():
-            assert digest(src / k) == h
         cmd = ["git", "apply", "--whitespace=error-all"]
         git_env = dict(os.environ, GIT_CEILING_DIRECTORIES=str(base))
+        # This experiment predates readers-only restores. Undo that one delta
+        # in the disposable export and verify the archived inputs before use.
+        worker = "examples/guard_direct/gd35/worker.py"
+        if digest(src / worker) != ident["inputs"][worker]:
+            reader = HERE / "resources/reader.patch"
+            assert digest(reader) == (
+                "d525387d9821e804ee641510de31fe6e333266d6375706094bbec15fe82e566b"
+            )
+            subprocess.run(
+                [*cmd, "--reverse", str(reader)], cwd=src, env=git_env, check=True
+            )
+        for k, h in ident["inputs"].items():
+            assert digest(src / k) == h
         for flags in (["--check"], [], ["--check", "--reverse"]):
             subprocess.run(
                 [*cmd, *flags, str(change)], cwd=src, env=git_env, check=True

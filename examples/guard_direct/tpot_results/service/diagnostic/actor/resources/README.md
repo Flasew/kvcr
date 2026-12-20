@@ -6,6 +6,8 @@
 
 ![Time per replay jumps when the private Fanout resources are initialized and stays high](stages.svg)
 
+[The opt-in implementation](../../../../../gd35/worker.py) skips this initialization with `D35_READERS_ONLY=1`. [Tests](../../../../../check_readers_only.py) cover ordinary and early restores, release ordering, failures and rank agreement. The [worker diff](reader.patch) also lets the original startup harness reconstruct its pre-experiment source in a disposable directory. This preserves the earlier experiment independently of the feature flag.
+
 ## Which resource changed the timing?
 
 Fanout restores a page to one GPU and replicates it across the tensor parallel group. Its constructor creates a stream, a private NCCL process group, 131.7 MiB of scratch per rank and a first all-gather. Guard also has a shared reader that can restore directly from the four host pools. These timings identify a step in initialization. They do not isolate a specific NCCL kernel, GPU memory effect or stream assignment. The normal model collectives stayed in place throughout.
