@@ -43,9 +43,11 @@ from ..types import (
     CacheTier,
     OpEntryResult,
     OpHandle,
+    QueryStatus,
     Reason,
 )
 from .dangling_ops import _DanglingOps, _SourceWriteStatus
+from .ready_query import ReadyQueries, _ReadyProbe, _ReadyProbeReply
 from .remote_ops import (
     _ControlMessage,
     _decode_control_message,
@@ -75,6 +77,14 @@ from .remote_sources import _RemoteSources, _SourcePinOp
 if TYPE_CHECKING:
     from ..runtime.core import _KVCRCore
     from .local_dram import _NamedSource
+
+
+def _validate_target_regions(regions: _RegionMaps) -> None:
+    if any(
+        name != region.label for catalog in regions for name, region in catalog.items()
+    ):
+        raise ValueError("registration dictionary names must match region label")
+    _validate_memory_regions([*regions[0].values(), *regions[1].values()])
 
 
 @dataclass(slots=True)
@@ -172,6 +182,7 @@ class _RemoteFWDram:
         self._dangling_ops = _DanglingOps(self)
         self._next_source_op_id = 1
         self._control = kvcr.framework_control
+        self._ready_queries = ReadyQueries(self)
 
     # -------------------------------------------------------------------------
     # Backend interface used by KVCR.
@@ -188,6 +199,13 @@ class _RemoteFWDram:
         kvcr = self._kvcr
         if request_id is not None:
             previous = self._request_hints.get(request_id)
+            if previous is not None and (
+                previous.source != src
+                or previous.block_hashes != block_hashes
+                or previous.state.failed
+                or previous.missing_keys
+            ):
+                self._ready_queries.discard(request_id)
             if previous is not None and previous.source != src:
                 previous.state.failed = True
                 if previous.trace is not None:
@@ -245,6 +263,58 @@ class _RemoteFWDram:
         ) and adapter.encode_to_router(key) not in request_hint.block_hashes:
             return False
         return True
+
+    def _ready_source(self, key: BlockKey, request_id: str) -> str | None:
+        """Even opportunistic queries require explicit membership for READY."""
+        hint = self._request_hints.get(request_id)
+        adapter = self._kvcr._key_adapter
+        if (
+            hint is None
+            or hint.source is None
+            or hint.state.failed
+            or key in hint.missing_keys
+            or adapter is None
+            or adapter.encode_to_router(key) not in hint.block_hashes
+        ):
+            return None
+        return hint.source
+
+    def query_ready(
+        self, keys: list[BlockKey], request_id: str, timeout_ms: int
+    ) -> list[tuple[QueryStatus, CacheTier | None]]:
+        source = None
+        selected = []
+        positions = []
+        result: list[tuple[QueryStatus, CacheTier | None]] = [
+            (QueryStatus.MISS, None)
+        ] * len(keys)
+        if self._control is None:
+            return result
+        for i, key in enumerate(keys):
+            endpoint = self._ready_source(key, request_id)
+            if endpoint is not None:
+                source = endpoint
+                positions.append(i)
+                selected.append(key)
+        if source is not None:
+            statuses = self._ready_queries.query(
+                selected, request_id, source, timeout_ms
+            )
+            for i, status in zip(positions, statuses):
+                result[i] = status
+        return result
+
+    def query_ready_observations(
+        self, keys: Collection[BlockKey], request_id: str
+    ) -> list[dict | None]:
+        observations = self._ready_queries.observations(keys, request_id)
+        return [
+            observation
+            if observation is not None
+            and self._ready_source(key, request_id) == observation["source_endpoint"]
+            else None
+            for key, observation in zip(keys, observations)
+        ]
 
     def evicts_on_finish(
         self, request_id: str | None, named: "_NamedSource | None"
@@ -546,6 +616,7 @@ class _RemoteFWDram:
             self._sources.poll()
 
     def discard_hint(self, request_id: str) -> None:
+        self._ready_queries.discard(request_id)
         hint = self._request_hints.pop(request_id, None)
         if hint is not None and hint.trace is not None:
             hint.trace.mark("hint.discarded", once=True)
@@ -554,6 +625,7 @@ class _RemoteFWDram:
         if self._closed:
             return
         self._closed = True
+        self._ready_queries.close()
         for hint in self._request_hints.values():
             if hint.trace is not None:
                 hint.trace.mark("hint.discarded", once=True, reason=Reason.SHUTDOWN)
@@ -676,6 +748,7 @@ class _RemoteFWDram:
         # Warning suppression can be added if persistent backend faults
         # cause excessive polling logs.
         observed_work |= self._process_control_messages(progress)
+        observed_work |= self._ready_queries.poll(progress)
         if self._pending_local_sources and not progress._stop_requested:
             observed_work |= self._retry_local_sources(progress)
         # Only terminal notifications outrank a refusal for the same operation.
@@ -698,7 +771,10 @@ class _RemoteFWDram:
     def needs_progress_poll(self) -> bool:
         # A source waiting out reader contention retries only when polled: releasing
         # the reader lock does not wake the progress thread.
-        return bool(self._pending_local_sources)
+        return (
+            bool(self._pending_local_sources)
+            or self._ready_queries.needs_progress_poll()
+        )
 
     def flush_progress(self) -> list[object]:
         if self._progress_metrics:
@@ -737,6 +813,7 @@ class _RemoteFWDram:
                 )
         self._pending_local_sources.clear()
         self._received_control.clear()
+        self._ready_queries.close()
         close_control = getattr(self._control, "close", None)
         if close_control is not None:
             close_control()
@@ -786,7 +863,9 @@ class _RemoteFWDram:
             if isinstance(payload, (_TargetMetadataAck, _WriteRefused, _WriteProbeAck)):
                 # Replies name the endpoint this target addressed.
                 self._source_answered(payload.sender_control_endpoint)
-            if isinstance(payload, _StartWrite):
+            if isinstance(payload, (_ReadyProbe, _ReadyProbeReply)):
+                self._ready_queries.receive(payload)
+            elif isinstance(payload, _StartWrite):
                 self._handle_start_write(progress, payload, received_at)
             elif isinstance(payload, (_Invalidate, _KeysToFetch)):
                 # The locked progress phase applies or starts this work.
@@ -924,6 +1003,13 @@ class _RemoteFWDram:
         except Exception:
             return
 
+    def _record_source(self, endpoint: str, incarnation: str) -> None:
+        # Callers reading READY proofs must see the identity update and its
+        # invalidations together. Native peer state stays owned by progress.
+        with self._ready_queries.lock:
+            self._ready_queries.native_ack(endpoint, incarnation)
+            self._dangling_ops.sources[endpoint] = incarnation
+
     def _handle_write_refused(
         self, progress: _KVCRProgress, payload: _WriteRefused
     ) -> None:
@@ -940,8 +1026,10 @@ class _RemoteFWDram:
         # Refresh the generation for future writes, not already in-flight ones.
         # A delayed refusal must not evict a generation learned after this op.
         refused_incarnation = op.source_incarnation
-        if self._dangling_ops.sources.get(endpoint) == refused_incarnation:
-            self._dangling_ops.sources.pop(endpoint, None)
+        with self._ready_queries.lock:
+            self._ready_queries.native_refusal(endpoint, refused_incarnation)
+            if self._dangling_ops.sources.get(endpoint) == refused_incarnation:
+                self._dangling_ops.sources.pop(endpoint, None)
         incarnation = payload.sender_incarnation
         if (
             payload.reason
@@ -975,7 +1063,7 @@ class _RemoteFWDram:
             return
         incarnation = payload.sender_incarnation
         if incarnation:
-            self._dangling_ops.sources[source_endpoint] = incarnation
+            self._record_source(source_endpoint, incarnation)
             handle = payload.op_handle
             if handle is not None:
                 op = progress._in_flight_ops.get(("target", handle))
@@ -1439,16 +1527,6 @@ class _RemoteFWDram:
             regions = payload.target_regions
             if regions is msgspec.UNSET:
                 regions = ({}, {})
-        if regions is not None:
-            if any(
-                name != region.label
-                for catalog in regions
-                for name, region in catalog.items()
-            ):
-                raise ValueError(
-                    "registration dictionary names must match region label"
-                )
-            _validate_memory_regions([*regions[0].values(), *regions[1].values()])
         cached = self._remote_agents_by_target.get(target_agent)
         if cached is not None and cached[1] in progress._disconnected_remote_agents:
             # A disconnect may drop NIXL's native metadata; reload only if it did.
@@ -1468,6 +1546,10 @@ class _RemoteFWDram:
                 reused_at = kvcr._timer()
                 self._record_progress_duration("peer_setup", reused_at, "reused")
                 return target_agent, remote_agent
+        if regions is not None:
+            _validate_target_regions(regions)
+        if cached is not None:
+            _, remote_agent, _ = cached
             # TODO: distinguish peer restarts from additive metadata updates;
             # load additions without disconnecting the existing peer. Changed
             # metadata alone does not establish a restart.

@@ -321,6 +321,11 @@ class _KVCRCore:
             if bindings.on_resilience_event is None
             else bindings.on_resilience_event
         )
+        self._schedule_poll_callback = bindings.schedule_poll
+        self._poll_schedule_lock = threading.Lock()
+        self._poll_schedule_enabled = False
+        self._poll_scheduled = False
+        self._in_poll = False
         self._local_dram = (
             _LocalDram(self, local_dram_config)
             if local_dram_config is not None
@@ -402,6 +407,9 @@ class _KVCRCore:
             needs_poll=lambda: (
                 self._remote_fw_dram.needs_progress_poll()
                 or self._hints_dispatcher.needs_progress_poll()
+            ),
+            schedule_poll=(
+                self._request_poll if self._schedule_poll_callback is not None else None
             ),
         )
 
@@ -528,6 +536,74 @@ class _KVCRCore:
             and not residency.pending_labels
             and len(residency.slots) == len(residency.key_layout)
         )
+
+    def query_ready(
+        self,
+        keys: Collection[BlockKey],
+        request_id: str,
+        *,
+        timeout_ms: int = 5000,
+    ) -> list[tuple[QueryStatus, CacheTier | None]]:
+        if not isinstance(request_id, str) or not request_id:
+            raise ValueError("query_ready requires a nonempty request_id")
+        if type(timeout_ms) is not int or not 0 < timeout_ms <= 5000:
+            raise ValueError("query_ready timeout_ms must be an integer in [1, 5000]")
+        keys = tuple(keys)
+        if len(keys) > 65536 or any(
+            not isinstance(k, bytes) or not 0 < len(k) <= 4096 for k in keys
+        ):
+            raise ValueError("query_ready keys exceed bounded byte-key contract")
+        with self._state_lock:
+            # Only complete local Guard blocks and confirmed remote Guard
+            # publications qualify. No delivery selections or reader claims.
+            layout = tuple(name for name, _ in self.pool_layouts)
+            result: list[tuple[QueryStatus, CacheTier | None]] = []
+            remote: list[BlockKey] = []
+            positions = []
+            for key in keys:
+                record = self._block_record_map.get(key)
+                residency = record.local_dram if record is not None else None
+                if record is not None and record.pending_invalidation:
+                    result.append(_MISS)
+                elif (
+                    residency is not None
+                    and not residency.retire_on_release
+                    and residency.key_layout == layout
+                    and residency.layout == layout
+                    and self._has_complete_local(key)
+                ):
+                    result.append(_LOCAL_HIT)
+                elif (
+                    residency is not None and residency.state is _LocalDramState.FILLING
+                ):
+                    result.append(_LOCAL_FETCHING)
+                else:
+                    positions.append(len(result))
+                    remote.append(key)
+                    result.append(_MISS)
+            if remote:
+                statuses = self._remote_fw_dram.query_ready(
+                    remote, request_id, timeout_ms
+                )
+                for position, status in zip(positions, statuses):
+                    result[position] = status
+            return result
+
+    def query_ready_observations(
+        self,
+        keys: Collection[BlockKey],
+        request_id: str,
+    ) -> list[dict | None]:
+        with self._state_lock:
+            keys = tuple(keys)
+            observations = self._remote_fw_dram.query_ready_observations(
+                keys, request_id
+            )
+            for i, key in enumerate(keys):
+                record = self._block_record_map.get(key)
+                if record is not None and record.pending_invalidation:
+                    observations[i] = None
+            return observations
 
     # TODO(kvcr-g3): Prefer REMOTE_G2 over G3 in query/fetch/deliver once one
     # operation can fall back between both sources.
@@ -657,7 +733,6 @@ class _KVCRCore:
             if local_dram is not None:
                 local_dram._pools._update_capacity_pressure()
 
-    # TODO: Add optional completion callbacks to movement APIs.
     def deliver(
         self,
         blocks: Mapping[BlockKey, list[MemoryRef]],
@@ -913,6 +988,20 @@ class _KVCRCore:
     # TODO: Expose individual entry completions as they become available.
     def poll_completed(self) -> Iterable[OpResult]:
         self._progress.raise_if_failed()
+        if self._schedule_poll_callback is None:
+            return self._poll_once()
+        with self._poll_schedule_lock:
+            self._poll_scheduled = False
+            self._in_poll = True
+        try:
+            return self._poll_once()
+        finally:
+            with self._poll_schedule_lock:
+                self._in_poll = False
+            if self._has_queued_poll_work():
+                self._request_poll()
+
+    def _poll_once(self) -> list[OpResult]:
         if self._background_error is not None:
             # Completion processing failed on progress; report it here, once.
             error, self._background_error = self._background_error, None
@@ -942,6 +1031,45 @@ class _KVCRCore:
                 if trace is not None:
                     trace.returned()
         return completed
+
+    def enable_poll_scheduling(self) -> None:
+        if self._schedule_poll_callback is None:
+            return
+        with self._poll_schedule_lock:
+            if self._closed:
+                return
+            self._poll_schedule_enabled = True
+        if self._has_queued_poll_work():
+            self._request_poll()
+
+    def _has_queued_poll_work(self) -> bool:
+        return (
+            self._progress.has_failed()
+            or self._progress.has_completed()
+            or bool(self._pending_progress_items)
+            or bool(self._resilience_errors)
+            or bool(self._completion_queue)
+        )
+
+    # TODO: Wake the owner at the earliest actionable deadline for work waiting
+    # on the owner thread while preserving each operation's original deadline.
+    # TODO: Arrange an owner poll when a framework pin becomes ready (with a
+    # bounded retry while a pin or release is pending for polling adapters).
+    # TODO: Request an owner poll when source reader releases queue completions.
+    def _request_poll(self) -> None:
+        callback = self._schedule_poll_callback
+        if callback is None:
+            return
+        with self._poll_schedule_lock:
+            if not self._poll_schedule_enabled or self._in_poll or self._poll_scheduled:
+                return
+            self._poll_scheduled = True
+        try:
+            callback()
+        except Exception:
+            with self._poll_schedule_lock:
+                self._poll_scheduled = False
+            logger.warning("KVCR schedule_poll callback failed", exc_info=True)
 
     def _drain_invalidation(self) -> None:
         # Cheap when nothing is pending; otherwise a released or finished user
@@ -1118,6 +1246,8 @@ class _KVCRCore:
         if self._progress.on_thread():
             # Refuse before anything stops: the loop cannot join itself.
             raise RuntimeError("KVCR.close() cannot run inside a KVCR callback")
+        with self._poll_schedule_lock:
+            self._poll_schedule_enabled = False
         # Assumption: the framework drains submitted jobs before close.
         progress_error: BaseException | None = None
         try:
@@ -1678,6 +1808,8 @@ class _KVCRCore:
             self._independent_hint_handler._completed.append((op_handle, entries))
         else:
             self._completion_queue.append((op_handle, entries))
+            if self._schedule_poll_callback is not None and not self._in_poll:
+                self._request_poll()
 
     # Timing and telemetry helpers.
 

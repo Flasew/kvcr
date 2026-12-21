@@ -110,6 +110,29 @@ def channel() -> Iterator[ZmqPeerControlChannel]:
         yield ready
 
 
+def test_probe_backpressure_keeps_queued_write_and_ack(channel) -> None:
+    # Queue the write before any PULL socket exists. Saturating metadata
+    # must not close that socket or lose a single byte of the native send.
+    port = free_port()
+    endpoint = f"tcp://127.0.0.1:{port}"
+    assert channel.send(endpoint, b"write")
+    writer = channel._outgoing[endpoint]
+    for _ in range(32):
+        assert channel.send_observation(endpoint, b"probe")
+    assert not channel.send_observation(endpoint, b"overfull")
+    observer = channel._observation_sockets[endpoint]
+    assert observer is not writer
+    assert channel._outgoing[endpoint] is writer and not writer.closed
+    assert channel.send(endpoint, b"ack")
+    with _channel(port) as receiver:
+        receiver.initialize()
+        frames = _recv_until(receiver, 34)
+        assert [f for f in frames if f != b"probe"] == [b"write", b"ack"]
+        assert frames.count(b"probe") == 32
+    channel.close()
+    assert observer.closed and writer.closed
+
+
 def test_messages_keep_their_boundaries(pair: Pair) -> None:
     sender, receiver = pair
     claim = _Message("claim", {"guard_index": 3})

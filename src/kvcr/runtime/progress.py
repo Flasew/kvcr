@@ -157,6 +157,7 @@ class _KVCRProgress:
         startup_timeout_seconds: float | None = None,
         wait_for_input: Callable[[int, float], bool] = _wait_for_wake,
         needs_poll: Callable[[], bool] | None = None,
+        schedule_poll: Callable[[], None] | None = None,
         # Returns the caller's items and whether it still has work queued.
         consume_completed: Callable[[list[object]], tuple[list[object], bool]]
         | None = None,
@@ -197,6 +198,7 @@ class _KVCRProgress:
         self._wait_for_input = wait_for_input
         # Backend retries may need polling without a wakeup signal.
         self._needs_poll = needs_poll
+        self._schedule_poll = schedule_poll
         self._wake_pipe: tuple[Connection, Connection, int] | None = None
         self._close_requested = False
         self._thread = threading.Thread(
@@ -614,6 +616,12 @@ class _KVCRProgress:
             completed.append(self._completed.get_nowait())
         return completed
 
+    def has_completed(self) -> bool:
+        return not self._completed.empty()
+
+    def has_failed(self) -> bool:
+        return self._failure is not None
+
     def raise_if_failed(self) -> None:
         if self._failure is not None:
             raise self._failure
@@ -704,9 +712,10 @@ class _KVCRProgress:
                     or self._active_transfers
                     or (self._needs_poll is not None and self._needs_poll())
                 ):
-                    # Keep polling when work cannot signal its completion.
+                    # Bound polling when work cannot signal its completion while
+                    # still waking immediately on submissions or control traffic.
                     idle_wait = _IDLE_WAIT_SECONDS
-                    time.sleep(_IDLE_WAIT_SECONDS)
+                    self._wait_for_work(_IDLE_WAIT_SECONDS)
                     continue
                 self._wait_for_work(idle_wait)
                 idle_wait = min(idle_wait * 2, _IDLE_WAIT_MAX_SECONDS)
@@ -732,6 +741,13 @@ class _KVCRProgress:
             except BaseException as error:
                 if self._failure is None:
                     self._failure = error
+            if (
+                self._ready.is_set()
+                and self._failure is not None
+                and not self._close_requested
+                and self._schedule_poll is not None
+            ):
+                self._schedule_poll()
             self._ready.set()
             # Both ends close once the worker and any in-flight wake release the pair.
             self._wake_pipe = None
@@ -749,7 +765,8 @@ class _KVCRProgress:
     def _wait_for_work(self, timeout: float) -> None:
         """Wait for input, then drain pending wake signals."""
         read_fd = self._wake_pipe[0].fileno()
-        self._wait_for_input(read_fd, timeout)
+        if not self._wait_for_input(read_fd, timeout):
+            return
         try:
             while os.read(read_fd, 4096):
                 pass
@@ -822,6 +839,8 @@ class _KVCRProgress:
         while self._caller_backlog and count < limit:
             self._completed.put(self._caller_backlog.popleft())
             count += 1
+        if count and not self._close_requested and self._schedule_poll is not None:
+            self._schedule_poll()
         return count
 
     def _initialize_nixl(self) -> None:

@@ -94,13 +94,13 @@ class InstanceRouter:
                 outputs = {}
 
                 def output(rank: int, kind: str) -> zmq.Socket:
-                    # Connect on first use. Keep hint traffic from crowding out
+                    # Hints and READY retries cannot crowd out
                     # lease acknowledgments while a replacement boots.
                     if (rank, kind) not in outputs:
                         host, port = self.instance.private_address(rank)
                         sock = stack.enter_context(ctx.socket(zmq.PUSH))
                         sock.linger = 0
-                        sock.sndhwm = {"native": 256, "hint": 64}[kind]
+                        sock.sndhwm = {"native": 256, "ready": 32, "hint": 64}[kind]
                         sock.reconnect_ivl = 20
                         sock.connect(f"tcp://{host}:{port}")
                         outputs[rank, kind] = sock
@@ -119,7 +119,14 @@ class InstanceRouter:
                         continue
                     try:
                         routed = route(frame, self.instance.guard_count)
-                        kind = "native" if frame.startswith(MAGIC) else "hint"
+                        kind = "hint"
+                        if frame.startswith(MAGIC):
+                            tag = _CONTROL_ROUTE_DECODER.decode(routed[0][1]).type
+                            kind = (
+                                "ready"
+                                if tag in ("ready_probe", "ready_probe_reply")
+                                else "native"
+                            )
                     except (
                         ValueError,
                         TypeError,
