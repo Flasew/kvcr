@@ -20,6 +20,16 @@ STORE_SKIPPED = "vllm:kvcr_direct_store_skipped_keys"
 STORE_UNSETTLED = "vllm:kvcr_direct_store_unsettled_keys"
 
 
+_COUNTERS = {
+    METADATA_QUERIES: "Batched scheduler metadata queries submitted to the worker.",
+    METADATA_KEYS: "Keys submitted in batched scheduler metadata queries.",
+    STORE_OFFERED: "Logical keys offered by the scheduler for storage.",
+    STORE_SKIPPED: "Offered keys suppressed using all-rank Guard READY inventory.",
+    STORE_UNSETTLED: "Keys offered with pending stores or inventory updates.",
+    RECEIVE_FAILURES: "Request generations quarantined after a KV receive failure.",
+}
+
+
 def metric_definitions(extra_config):
     if not extra_config.get("enable_telemetry", False):
         return {}
@@ -44,31 +54,10 @@ def metric_definitions(extra_config):
             documentation="KV blocks a remote KVCR operation could not serve.",
             labelnames=("scope", "reason"),
         ),
-        METADATA_QUERIES: OffloadingCounterMetadata(
-            documentation="Batched scheduler metadata queries submitted to the worker."
-        ),
-        METADATA_KEYS: OffloadingCounterMetadata(
-            documentation="Keys submitted in batched scheduler metadata queries."
-        ),
-        STORE_OFFERED: OffloadingCounterMetadata(
-            documentation="Logical keys offered by the scheduler for storage."
-        ),
-        STORE_SKIPPED: OffloadingCounterMetadata(
-            documentation=(
-                "Offered keys suppressed using all-rank Guard READY inventory."
-            )
-        ),
-        STORE_UNSETTLED: OffloadingCounterMetadata(
-            documentation=(
-                "Offered keys forwarded while previous stores or inventory "
-                "updates were pending."
-            )
-        ),
-        RECEIVE_FAILURES: OffloadingCounterMetadata(
-            documentation=(
-                "Request generations quarantined after direct KV receive failure."
-            )
-        ),
+        **{
+            key: OffloadingCounterMetadata(documentation=doc)
+            for key, doc in _COUNTERS.items()
+        },
     }
 
 

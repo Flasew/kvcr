@@ -533,8 +533,6 @@ class _ThreadingUnixServer(
 class _KVCRService:
     """Lifecycle wrapper used by the CLI and focused tests."""
 
-    _router: InstanceRouter | None = None
-
     def __init__(
         self,
         socket_path: str | os.PathLike[str],
@@ -556,6 +554,7 @@ class _KVCRService:
         os.close(probe_pidfd)
         if instance is not None and instance.guard_count != guard_count:
             raise ValueError("Guard count does not match endpoint")
+        self._router: InstanceRouter | None = None
         self.socket_path = Path(socket_path).resolve()
         if not self.socket_path.parent.is_dir():
             raise ValueError(
@@ -737,9 +736,17 @@ def _parse_pool_sizes_gb(value: str) -> tuple[int, ...]:
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse and validate the service's command line."""
     parser = argparse.ArgumentParser()
-    parser.add_argument("--instance-host")
-    parser.add_argument("--instance-port", type=int)
-    parser.add_argument("--private-base", type=int)
+    parser.add_argument(
+        "--instance-host", help="Expose a shared control endpoint on this IPv4 address"
+    )
+    parser.add_argument(
+        "--instance-port", type=int, help="Public control port (default 17771)"
+    )
+    parser.add_argument(
+        "--private-base",
+        type=int,
+        help="First private Guard port on loopback (default 27771)",
+    )
     parser.add_argument("--socket-path", required=True)
     parser.add_argument("--pool-dir", required=True)
     parser.add_argument("--guard-count", type=int, required=True)

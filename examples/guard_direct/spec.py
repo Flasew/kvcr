@@ -4,15 +4,22 @@
 """Out-of-tree pinned vLLM spec; no framework CPU data allocation."""
 
 import mmap
+from dataclasses import dataclass
 
-from vllm.v1.kv_offload.base import OffloadingSpec
+from vllm.v1.kv_offload.base import LoadStoreSpec, OffloadingSpec
 
 from .hint_scope import validate_hint_block_size
 from .metrics import metric_definitions
-from .ownership import INSTANCE_MODE
-from .topology import from_config
+from .placement import GIB, INSTANCE_MODE, MAX_HOST_GIB, from_config
 
-GIB = 1024**3
+
+@dataclass
+class DirectSpec(LoadStoreSpec):
+    keys: tuple[bytes, ...]
+    request_id: str
+    hint: dict | None = None
+    prefetch: bool = False
+    local_only: tuple[int, ...] = ()
 
 
 class KVCRDirectGuardSpec(OffloadingSpec):
@@ -22,7 +29,7 @@ class KVCRDirectGuardSpec(OffloadingSpec):
 
     def __init__(self, config):
         super().__init__(config)
-        validate_hint_block_size(config)
+        extra = self.extra_config
         parallel = config.parallel
         tp = from_config(parallel)
         if (
@@ -30,10 +37,12 @@ class KVCRDirectGuardSpec(OffloadingSpec):
                 getattr(parallel, name) != 1
                 for name in ("pp_size", "pcp_size", "dcp_size", "data_parallel_size")
             )
-            or ("direct_private_base" in self.extra_config) != INSTANCE_MODE
-            or len(self.extra_config.get("control_ports", ())) != (1 if INSTANCE_MODE else tp)
+            or ("direct_private_base" in extra) != INSTANCE_MODE
+            or len(extra.get("control_ports", ())) != (1 if INSTANCE_MODE else tp)
         ):
-            raise ValueError("GLM Guard requires DP1/PP1/PCP1/DCP1 and matching control topology")
+            raise ValueError(
+                "Direct requires DP1/PP1/PCP1/DCP1 and matching control topology"
+            )
         if self.blocks_per_chunk != 1:
             raise ValueError("direct Guard requires blocks_per_chunk=1")
         if config.canonical_layout:
@@ -41,35 +50,30 @@ class KVCRDirectGuardSpec(OffloadingSpec):
                 "direct Guard requires canonical_layout=False "
                 "for certified packed pages"
             )
-        if self.extra_config.get("cpu_bytes_to_use", 0) != 0:
+        if extra.get("cpu_bytes_to_use", 0) != 0:
             raise ValueError("direct Guard requires zero CPU primary bytes")
-        budget = self.extra_config.get("guard_pool_bytes")
+        budget = extra.get("guard_pool_bytes")
         if (
             type(budget) is not int
             or budget % mmap.PAGESIZE
-            or not 0 < budget * tp <= 640 * GIB
+            or not 0 < budget * tp <= MAX_HOST_GIB * GIB
         ):
             raise ValueError("Invalid page-aligned Guard share or aggregate budget")
-        single = self.extra_config.get("direct_mla_single", False)
+        single = extra.get("direct_mla_single", False)
         if type(single) is not bool:
             raise ValueError("direct_mla_single must be a boolean")
-        if single:
-            # Leave spec.replicated_layout false. vLLM otherwise suppresses
-            # submit_store on the other ranks, which also own rows in this layout.
-            validate_hint_block_size(config, required=True)
-            if (
-                config.replicated_layout is not True
-                or self.tokens_per_block != (64,)
-            ):
-                raise ValueError(
-                    "Single-copy Guard requires replicated MLA on local TP "
-                    "with one 64-token group"
-                )
+        block_size = validate_hint_block_size(config, required=single)
+        # Leave spec.replicated_layout false. vLLM otherwise suppresses
+        # submit_store on the other ranks, which also own rows in this layout.
+        if single and (
+            config.replicated_layout is not True
+            or self.tokens_per_block != (block_size,)
+        ):
+            raise ValueError(
+                f"Single-copy MLA requires one replicated {block_size}-token group"
+            )
         for name in ("guard_socket_path", "compatibility_digest"):
-            if (
-                not isinstance(self.extra_config.get(name), str)
-                or not self.extra_config[name]
-            ):
+            if not isinstance(extra.get(name), str) or not extra[name]:
                 raise ValueError(f"direct Guard requires {name}")
         self._manager = None
         self._worker = None

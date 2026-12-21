@@ -8,7 +8,7 @@ import math
 import os
 from collections import deque
 from dataclasses import dataclass, field
-from itertools import islice
+from itertools import chain, islice
 from time import monotonic
 from typing import Any
 from uuid import uuid4
@@ -31,6 +31,7 @@ from vllm.v1.kv_offload.base import (
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 from .hint_scope import HintScope, validate_hint_block_size
+from .metadata import RankQuorum
 from .metrics import (
     METADATA_KEYS,
     METADATA_QUERIES,
@@ -40,11 +41,23 @@ from .metrics import (
     STORE_UNSETTLED,
     add_rows,
 )
-from .ownership import owner
-from .protocol import DirectSpec
-from .tp import RankQuorum
+from .placement import PACKED_BLOCK_TOKENS, owner
+from .spec import DirectSpec
 
 logger = logging.getLogger(__name__)
+
+_LOCAL_HIT = ("HIT", "LOCAL_G2")
+_QUERY_STATUSES = ("HIT", "FETCHABLE", "FETCHING", "MISS")
+_QUERY_TIERS = (None, "FW_G1", "FW_G2", "LOCAL_G2", "REMOTE_G2", "G3")
+_HIT_SOURCES = {
+    "LOCAL_G2": CacheHitSource.HOST,
+    "REMOTE_G2": CacheHitSource.P2P,
+    "G3": CacheHitSource.DISK,
+}
+
+
+def _report(name, **fields):
+    print(name, msgspec.json.encode(fields).decode(), flush=True)
 
 
 @dataclass
@@ -57,7 +70,7 @@ class _RequestState:
     # Subset of inflight whose authorization changed after submission.
     deferred_requery: set[bytes] = field(default_factory=set)
     touched: dict[bytes, None] = field(default_factory=dict)
-    # Exact union of the four live key containers; never a lifetime history.
+    # Union of live key containers, never a lifetime history.
     known: set[bytes] = field(default_factory=set)
     hint: dict[str, Any] | None = None
     hint_pending: bool = False
@@ -70,6 +83,38 @@ class _RequestState:
     # Each native owner has its own request generation and peer incarnation.
     # No allocation for the common case of purely local requests.
     remote_sources: dict[int, tuple[tuple, float]] | None = None
+
+    def excluded_by_hint(self, key):
+        return self.hint_scope is not None and not self.hint_scope.allows(key)
+
+    def forget_unused(self, keys):
+        for key in keys:
+            if (
+                key not in self.statuses
+                and key not in self.misses
+                and key not in self.queued
+                and key not in self.inflight
+                and key not in self.touched
+            ):
+                self.known.discard(key)
+                if self.hint_scope is not None:
+                    self.hint_scope.release((key,))
+
+    def invalidate_remote(self, keys, current=()):
+        """Reprobe after a scope or peer change, preserving local READY."""
+        for key in keys:
+            if key in self.inflight:
+                # Drain the old reply before accepting any new observation.
+                self.deferred_requery.add(key)
+            pair = self.statuses.get(key)
+            stale = pair is not None and (pair[0] == "MISS" or pair[1] == "REMOTE_G2")
+            if not stale and key not in self.misses:
+                continue
+            if stale:
+                del self.statuses[key]
+            self.misses.discard(key)
+            if key not in self.inflight and key not in current:
+                self.queued[key] = None
 
 
 class DirectGuardManager(OffloadingManager):
@@ -89,13 +134,10 @@ class DirectGuardManager(OffloadingManager):
             raise ValueError("metadata_query_batch_keys must be in [1, 65536]")
         if min(self._max_requests, self._max_keys) <= 0:
             raise ValueError("metadata bounds must be positive")
-        self._client = (
-            client
-            if client is not None
-            else RankQuorum(
-                config, max_pending=int(extra.get("metadata_max_pending", 1024))
-            )
-        )
+        if client is None:
+            max_pending = int(extra.get("metadata_max_pending", 1024))
+            client = RankQuorum(config, max_pending=max_pending)
+        self._client = client
         self._requests: dict[str, _RequestState] = {}
         self._shards = (
             config.parallel.world_size if extra.get("direct_mla_single") else 1
@@ -137,7 +179,7 @@ class DirectGuardManager(OffloadingManager):
                 and config.parallel.world_size == config.parallel.tp_size > 0
                 and config.replicated_layout
                 and [(g.group_id, g.tokens_per_block) for g in config.groups]
-                == [(0, 64)]
+                == [(0, PACKED_BLOCK_TOKENS)]
                 and config.cache.blocks_per_chunk == 1
                 and type(self._client) is RankQuorum
                 and self._client.single
@@ -163,19 +205,14 @@ class DirectGuardManager(OffloadingManager):
     def _store_report(self, phase, *, disable=False):
         if self._store_candidates is None:
             return
-        print(
+        _report(
             "DIRECT_SAFE_STORE_SKIP",
-            msgspec.json.encode(
-                dict(
-                    phase=phase,
-                    disabled=disable,
-                    slots=self._store_limit,
-                    charged=list(map(len, self._store_candidates)),
-                    skips=self._unsettled_saves,
-                    calls=self._unsettled_calls,
-                )
-            ).decode(),
-            flush=True,
+            phase=phase,
+            disabled=disable,
+            slots=self._store_limit,
+            charged=list(map(len, self._store_candidates)),
+            skips=self._unsettled_saves,
+            calls=self._unsettled_calls,
         )
         if disable:
             self._store_candidates = None
@@ -192,17 +229,12 @@ class DirectGuardManager(OffloadingManager):
             self._store_report("capacity", disable=True)
 
     def _log_lookup_drain(self, phase):
-        print(
+        _report(
             "DIRECT_LOOKUP_DRAIN",
-            msgspec.json.encode(
-                dict(
-                    phase=phase,
-                    passes=self._lookup_passes,
-                    query_replies=self._lookup_replies,
-                    first_hits=self._first_hits,
-                )
-            ).decode(),
-            flush=True,
+            phase=phase,
+            passes=self._lookup_passes,
+            query_replies=self._lookup_replies,
+            first_hits=self._first_hits,
         )
 
     def _state(self, req_context) -> _RequestState:
@@ -224,20 +256,6 @@ class DirectGuardManager(OffloadingManager):
             self._requests[request_id] = state
         return state
 
-    @staticmethod
-    def _forget_unused(state, keys):
-        for key in keys:
-            if (
-                key not in state.statuses
-                and key not in state.misses
-                and key not in state.queued
-                and key not in state.inflight
-                and key not in state.touched
-            ):
-                state.known.discard(key)
-                if state.hint_scope is not None:
-                    state.hint_scope.release((key,))
-
     def _ensure_hint(self, state, req_context):
         if state.hint is None and req_context.kv_hints is not None:
             self._store_report("hint", disable=True)
@@ -257,7 +275,7 @@ class DirectGuardManager(OffloadingManager):
             keys = tuple(state.statuses)
             state.statuses.clear()
             state.observations_expire_at = 0.0
-            self._forget_unused(state, keys)
+            state.forget_unused(keys)
 
     def _remote_observation_deadline(
         self, state, proof, status, expires_at, current_keys, key
@@ -266,10 +284,8 @@ class DirectGuardManager(OffloadingManager):
         # remote host timestamp or restart a lifetime when IPC replies drain.
         if proof is None:
             return None
-        observed, valid_until = (
-            proof.get(name)
-            for name in ("observed_at_monotonic", "valid_until_monotonic")
-        )
+        observed = proof.get("observed_at_monotonic")
+        valid_until = proof.get("valid_until_monotonic")
         if (
             any(
                 type(v) not in (int, float) or not math.isfinite(v)
@@ -285,26 +301,19 @@ class DirectGuardManager(OffloadingManager):
             return None
         if status == "MISS" and proof.get("source_incarnation") is None:
             return deadline  # A bounded timeout observation has no peer identity.
-        identity = tuple(
-            proof.get(name)
-            for name in (
-                "request_generation",
-                "source_endpoint",
-                "source_incarnation",
-                "source_progress_epoch",
-            )
+        epoch = proof.get("source_progress_epoch")
+        residency = proof.get("residency_generation")
+        identity = (
+            proof.get("request_generation"),
+            proof.get("source_endpoint"),
+            proof.get("source_incarnation"),
+            epoch,
         )
         if (
             any(not isinstance(v, str) or not v for v in identity[:3])
-            or type(identity[3]) is not int
-            or identity[3] < 0
-            or (
-                status != "MISS"
-                and (
-                    type(proof.get("residency_generation")) is not int
-                    or proof["residency_generation"] <= 0
-                )
-            )
+            or type(epoch) is not int
+            or epoch < 0
+            or (status != "MISS" and (type(residency) is not int or residency <= 0))
         ):
             raise ValueError("invalid confirmed observation identity")
         if state.hint_scope is not None:
@@ -320,25 +329,16 @@ class DirectGuardManager(OffloadingManager):
         previous, last_time = state.remote_sources.get(rank, (None, -1.0))
         if previous is not None and identity != previous:
             if observed <= last_time or (
-                identity[1:3] == previous[1:3] and identity[3] < previous[3]
+                identity[1:3] == previous[1:3] and epoch < previous[3]
             ):
                 return None  # Late observation cannot roll ownership backward.
 
-            def affected(k):
-                return self._shards == 1 or owner(k, self._shards) == rank
-
-            for key in tuple(state.misses):
-                if not affected(key):
-                    continue
-                state.misses.remove(key)
-                if key not in state.inflight and key not in current_keys:
-                    state.queued[key] = None
-            for key, pair in tuple(state.statuses.items()):
-                if affected(key) and (pair[1] == "REMOTE_G2" or pair[0] == "MISS"):
-                    del state.statuses[key]
-                    if key not in state.inflight and key not in current_keys:
-                        state.queued[key] = None
-            state.deferred_requery.update(filter(affected, state.inflight))
+            # Only pay for a membership index on a peer change.
+            keys = chain(tuple(state.misses), tuple(state.statuses), state.inflight)
+            affected = (
+                k for k in keys if self._shards == 1 or owner(k, self._shards) == rank
+            )
+            state.invalidate_remote(affected, set(current_keys))
         state.remote_sources[rank] = (identity, max(last_time, observed))
         return deadline
 
@@ -355,9 +355,7 @@ class DirectGuardManager(OffloadingManager):
             self._lookup_passes += 1
             self._lookup_replies += pending - len(self._queries)
         state = self._state(req_context)
-        if state.load_failed:
-            return LookupResult.MISS
-        if key in state.misses:
+        if state.load_failed or key in state.misses:
             return LookupResult.MISS
         self._expire_observations(state)
         if key not in state.known and len(state.known) >= self._max_keys:
@@ -373,13 +371,9 @@ class DirectGuardManager(OffloadingManager):
             state.hint_scope.observe(key, req_context.get_offload_key_position(key))
         observed = state.statuses.get(key)
         if observed is not None:
-            status, _ = observed
+            status, tier = observed
             if status in ("HIT", "FETCHABLE"):
-                if (
-                    observed[1] == "REMOTE_G2"
-                    and state.hint_scope is not None
-                    and not state.hint_scope.allows(key)
-                ):
+                if tier == "REMOTE_G2" and state.excluded_by_hint(key):
                     state.statuses[key] = ("MISS", None)
                     return LookupResult.MISS
                 if inflight:
@@ -389,11 +383,61 @@ class DirectGuardManager(OffloadingManager):
                 return LookupResult.MISS
             # FETCHING is transient: never make it a permanent local RETRY.
         if key not in state.queued and key not in state.inflight:
-            if key not in state.known and len(state.known) >= self._max_keys:
-                raise BufferError("direct metadata key bound exceeded")
             state.known.add(key)
             state.queued[key] = None
         return LookupResult.RETRY
+
+    def local_prefix_state(self, keys, req_context, events):
+        """Only plain local requests can skip per-key side effects."""
+        if (
+            type(keys) is not list
+            or len(keys) < 2
+            or not self._inventory_gate
+            or req_context.kv_hints is not None
+            or self.config.enable_kv_cache_events != events
+        ):
+            return None
+        state = self._requests.get(req_context.req_id)
+        if state is None or state.hint is not None or state.hint_scope is not None:
+            return None
+        return state
+
+    def scan_local_prefix(self, state, keys, req_context, events):
+        """Return the checked length, pending flag and hit indices, or expire."""
+        # Keep the real first lookup, including its once-per-step mailbox
+        # drain, retirements, expirations, queueing and request bounds.
+        first = self.lookup(keys[0], req_context)
+        if first is LookupResult.MISS:
+            return 0, False, None
+        pending = first is LookupResult.RETRY
+        # Dynamo needs the same ordered per-hit metadata as vLLM's native
+        # walker. Delay callbacks until validation so a replay cannot duplicate
+        # them. RETRY is not a hit, but later confirmed keys still count.
+        event_indices = ([] if pending else [0]) if events else None
+        epoch = self._epoch
+        ready, statuses = self._local_ready, state.statuses
+        misses, inflight, queued = state.misses, state.inflight, state.queued
+        n = 1
+        for i in range(1, len(keys)):
+            key = keys[i]
+            if key in misses or key not in ready:
+                break
+            pair = statuses.get(key)
+            if pair != _LOCAL_HIT:
+                if pair is not None or (key not in inflight and key not in queued):
+                    break
+                pending = True
+            elif event_indices is not None:
+                event_indices.append(i)
+            n += 1
+
+        # No mailbox drain mid-prefix. Replay natively on expiry, before
+        # emitting any events for this speculative scan.
+        if self._epoch != epoch or (
+            statuses and self._clock() >= state.observations_expire_at
+        ):
+            return None
+        return n, pending, event_indices
 
     def get_load_source(self, key, req_context):
         """Attribute cached lookup provenance without acquiring any residency.
@@ -408,18 +452,9 @@ class DirectGuardManager(OffloadingManager):
         status, tier = state.statuses.get(key, (None, None))
         if status not in ("HIT", "FETCHABLE"):
             return CacheHitSource.EXTERNAL_UNSPECIFIED
-        if (
-            tier == "REMOTE_G2"
-            and state.hint_scope is not None
-            and not state.hint_scope.allows(key)
-        ):
+        if tier == "REMOTE_G2" and state.excluded_by_hint(key):
             return CacheHitSource.EXTERNAL_UNSPECIFIED
-        sources: dict[str | None, CacheHitSource] = {
-            "LOCAL_G2": CacheHitSource.HOST,
-            "REMOTE_G2": CacheHitSource.P2P,
-            "G3": CacheHitSource.DISK,
-        }
-        return sources.get(tier, CacheHitSource.EXTERNAL_UNSPECIFIED)
+        return _HIT_SOURCES.get(tier, CacheHitSource.EXTERNAL_UNSPECIFIED)
 
     def mark_load_failure(self, request_id: str) -> None:
         """Recompute this live request without retrying stale remote hints.
@@ -455,12 +490,12 @@ class DirectGuardManager(OffloadingManager):
         local = []
         if state.hint_scope is not None:
             for index, key in enumerate(keys):
-                if state.statuses.get(key) == ("HIT", "LOCAL_G2"):
+                pair = state.statuses.get(key)
+                if pair == _LOCAL_HIT:
                     local.append(index)
-                elif state.statuses.get(key) != (
-                    "FETCHABLE",
-                    "REMOTE_G2",
-                ) or not state.hint_scope.allows(key):
+                elif pair != ("FETCHABLE", "REMOTE_G2") or not state.hint_scope.allows(
+                    key
+                ):
                     raise ValueError("load key lacks confirmed remote or local READY")
         # The ordered metadata channel installed the hint before query. Sending
         # it again on each load can replay MOVE/INVALIDATE and erase a miss.
@@ -470,13 +505,9 @@ class DirectGuardManager(OffloadingManager):
 
     def get_hint_scope_attestation(self, request_id):
         state = self._requests.get(request_id)
-        return (
-            dict(state.hint_scope.proof)
-            if state
-            and state.hint_scope is not None
-            and state.hint_scope.proof is not None
-            else None
-        )
+        if state is None or state.hint_scope is None or state.hint_scope.proof is None:
+            return None
+        return dict(state.hint_scope.proof)
 
     def prepare_store(self, keys, req_context, *, trigger):
         # No CPU chunk allocation, no framework eviction, no staging-batch flag.
@@ -514,10 +545,7 @@ class DirectGuardManager(OffloadingManager):
                     or key in state.inflight
                     or key in state.queued
                     or (unsettled and key in state.deferred_requery)
-                    or (
-                        key in state.statuses
-                        and state.statuses[key] != ("HIT", "LOCAL_G2")
-                    )
+                    or state.statuses.get(key, _LOCAL_HIT) != _LOCAL_HIT
                 ]
                 if unsettled and len(keys) < offered:
                     self._unsettled_saves += offered - len(keys)
@@ -534,6 +562,10 @@ class DirectGuardManager(OffloadingManager):
         # Empty output consumes the range without creating a transfer job.
         return PrepareStoreOutput(keys, DirectSpec(tuple(keys), req_context.req_id), [])
 
+    def all_local_ready(self, keys):
+        """Inventory gate only. Guard still validates residency when claiming."""
+        return self._local_ready.issuperset(keys)
+
     def complete_store(self, keys, req_context, *, trigger, success=True):
         if self._skip_ready and keys:
             if self._active_stores <= 0:
@@ -549,11 +581,7 @@ class DirectGuardManager(OffloadingManager):
         # In 0.35 a final vLLM job acknowledgement can arrive after the last
         # on_schedule_end(). Keep the scheduler stepping until a post-store
         # inventory poll has reached every rank. Only Guard publishes READY.
-        if (
-            self._inventory_gate
-            and success
-            and any(key not in self._local_ready for key in keys)
-        ):
+        if self._inventory_gate and success and not self.all_local_ready(keys):
             self._post_store_poll = True
 
     def touch(self, keys, req_context):
@@ -576,6 +604,102 @@ class DirectGuardManager(OffloadingManager):
         native_id = state.hint_id if state is not None else None
         self._finishes.append((native_id or req_context.req_id, pending))
 
+    def _accept_query(self, query, response):
+        """Validate the full reply but only cache live, authorized observations."""
+        request_id, state, keys, epoch, expires_at = query
+        state.inflight.difference_update(keys)
+        live = self._requests.get(request_id) is state and not state.load_failed
+        current = live and epoch == self._epoch
+        try:
+            if response.error is not None:
+                return  # _drain still processes withdrawals before raising.
+            if len(response.statuses) != len(keys):
+                raise ValueError("query status count does not match requested keys")
+            observations = response.observations
+            if observations and len(observations) != len(keys):
+                raise ValueError(
+                    "query observation count does not match requested keys"
+                )
+            for i, pair in enumerate(response.statuses):
+                if len(pair) != 2 or pair[0] not in _QUERY_STATUSES:
+                    raise ValueError("invalid query status")
+                status, tier = pair
+                if tier not in _QUERY_TIERS:
+                    raise ValueError("invalid query tier")
+                key = keys[i]
+                if (
+                    not current
+                    or key in state.deferred_requery
+                    or self._clock() >= expires_at
+                ):
+                    continue
+                if tier == "LOCAL_G2" and not state.read_local:
+                    status, tier = "MISS", None
+                valid_until = expires_at
+                proof = observations[i] if observations else None
+                if (tier == "REMOTE_G2" and status in ("HIT", "FETCHABLE")) or (
+                    status == "MISS" and proof is not None
+                ):
+                    valid_until = self._remote_observation_deadline(
+                        state, proof, status, expires_at, keys, key
+                    )
+                    if valid_until is None:
+                        continue
+                if tier == "REMOTE_G2" and state.excluded_by_hint(key):
+                    status, tier = "MISS", None
+                if status == "MISS":
+                    state.misses.add(key)
+                else:
+                    if state.statuses:
+                        valid_until = min(state.observations_expire_at, valid_until)
+                    state.observations_expire_at = valid_until
+                    state.statuses[key] = (status, tier)
+                state.known.add(key)
+        finally:
+            if state.deferred_requery:
+                for key in keys:
+                    if key in state.deferred_requery:
+                        state.deferred_requery.remove(key)
+                        if live:
+                            state.queued[key] = None
+            state.forget_unused(keys)
+
+    def _inventory_event(self, event):
+        tier = event["tier"]
+        if tier not in ("LOCAL_G2", "G3"):
+            raise ValueError(f"unsupported inventory tier: {tier}")
+        keys = event["keys"]
+        if type(event["removed"]) is not bool or not all(
+            isinstance(k, bytes) for k in keys
+        ):
+            raise ValueError("invalid inventory event")
+        if event["removed"]:
+            self._store_report("withdrawal", disable=True)
+            if self._inventory_gate and tier == "LOCAL_G2":
+                self._local_ready.difference_update(keys)
+            self._epoch += 1
+            for state in self._requests.values():
+                for key in keys:
+                    state.statuses.pop(key, None)
+                state.forget_unused(keys)
+        elif self._inventory_gate and tier == "LOCAL_G2":
+            candidates = self._store_candidates
+            if candidates is not None and any(
+                k not in candidates[owner(k, len(candidates))] for k in keys
+            ):
+                self._store_report("unknown-publication", disable=True)
+            self._local_ready.update(keys)
+        if self.config.enable_kv_cache_events and not event.get("recovered"):
+            self._events.append(
+                OffloadingEvent(
+                    keys=list(keys),
+                    medium=Medium.CPU if tier == "LOCAL_G2" else Medium.STORAGE,
+                    removed=event["removed"],
+                    ownership="kvcr",
+                    removal_expected=True,
+                )
+            )
+
     def _drain(self):
         for response in self._client.drain():
             self._controls.discard(response.id)
@@ -585,128 +709,53 @@ class DirectGuardManager(OffloadingManager):
                 self._store_poll_id = None
             query = self._queries.pop(response.id, None)
             if query is not None:
-                request_id, state, keys, epoch, expires_at = query
-                state.inflight.difference_update(keys)
-            if query is not None and response.error is None:
-                if len(response.statuses) != len(keys):
-                    self._forget_unused(state, keys)
-                    raise ValueError("query status count does not match requested keys")
-                if response.observations and len(response.observations) != len(keys):
-                    self._forget_unused(state, keys)
-                    raise ValueError(
-                        "query observation count does not match requested keys"
-                    )
-                observations = response.observations or [None] * len(keys)
-                current_keys = set(keys)
-                for key, pair, proof in zip(
-                    keys, response.statuses, observations, strict=True
-                ):
-                    if len(pair) != 2 or pair[0] not in (
-                        "HIT",
-                        "FETCHABLE",
-                        "FETCHING",
-                        "MISS",
-                    ):
-                        self._forget_unused(state, keys)
-                        raise ValueError("invalid query status")
-                    status, tier = pair
-                    if tier not in (
-                        None,
-                        "FW_G1",
-                        "FW_G2",
-                        "LOCAL_G2",
-                        "REMOTE_G2",
-                        "G3",
-                    ):
-                        self._forget_unused(state, keys)
-                        raise ValueError("invalid query tier")
-                    if (
-                        self._requests.get(request_id) is state
-                        and not state.load_failed
-                        and epoch == self._epoch
-                        and self._clock() < expires_at
-                        and key not in state.deferred_requery
-                    ):
-                        valid_until = expires_at
-                        if tier == "LOCAL_G2" and not state.read_local:
-                            status, tier = "MISS", None
-                        if (status in ("HIT", "FETCHABLE") and tier == "REMOTE_G2") or (
-                            status == "MISS" and proof is not None
-                        ):
-                            valid_until = self._remote_observation_deadline(
-                                state, proof, status, expires_at, current_keys, key
-                            )
-                            if valid_until is None:
-                                continue
-                        if (
-                            tier == "REMOTE_G2"
-                            and state.hint_scope is not None
-                            and not state.hint_scope.allows(key)
-                        ):
-                            status, tier = "MISS", None
-                        if status == "MISS":
-                            state.misses.add(key)
-                        else:
-                            state.observations_expire_at = (
-                                min(state.observations_expire_at, valid_until)
-                                if state.statuses
-                                else valid_until
-                            )
-                            state.statuses[key] = (status, tier)
-                        state.known.add(key)
-            if query is not None:
-                for key in keys:
-                    if key in state.deferred_requery:
-                        state.deferred_requery.remove(key)
-                        if (
-                            self._requests.get(request_id) is state
-                            and not state.load_failed
-                        ):
-                            state.queued[key] = None
-                self._forget_unused(state, keys)
+                self._accept_query(query, response)
             for event in response.events:
-                tier = event["tier"]
-                if tier not in ("LOCAL_G2", "G3"):
-                    raise ValueError(f"unsupported inventory tier: {tier}")
-                keys = event["keys"]
-                if type(event["removed"]) is not bool or not all(
-                    isinstance(k, bytes) for k in keys
-                ):
-                    raise ValueError("invalid inventory event")
-                if event["removed"]:
-                    self._store_report("withdrawal", disable=True)
-                    if self._inventory_gate and tier == "LOCAL_G2":
-                        self._local_ready.difference_update(keys)
-                    self._epoch += 1
-                    for state in self._requests.values():
-                        for key in keys:
-                            state.statuses.pop(key, None)
-                        self._forget_unused(state, keys)
-                elif self._inventory_gate and tier == "LOCAL_G2":
-                    if self._store_candidates is not None and any(
-                        k
-                        not in self._store_candidates[
-                            owner(k, len(self._store_candidates))
-                        ]
-                        for k in keys
-                    ):
-                        self._store_report("unknown-publication", disable=True)
-                    self._local_ready.update(keys)
-                if self.config.enable_kv_cache_events and not event.get("recovered"):
-                    self._events.append(
-                        OffloadingEvent(
-                            keys=list(keys),
-                            medium=Medium.CPU if tier == "LOCAL_G2" else Medium.STORAGE,
-                            removed=event["removed"],
-                            ownership="kvcr",
-                            removal_expected=True,
-                        )
-                    )
+                self._inventory_event(event)
             if self._telemetry:
                 add_rows(self._stats, response.stats)
             if response.error is not None:
                 raise RuntimeError(f"direct worker metadata error: {response.error}")
             self._initial_inventory = False
+
+    def _submit_request(self, request_id, state):
+        native_id = state.hint_id or request_id
+        if state.hint_scope is not None and not state.load_failed:
+            hint, changed, rendered, attest = state.hint_scope.flush()
+            # A canonical MLA group already has all of its hashes.
+            # Re-observing positions must not repeat MOVE/INVALIDATE.
+            if rendered and hint != state.hint:
+                state.hint_pending = True
+                state.hint = hint
+            state.invalidate_remote(changed)
+            if attest:
+                logger.info(
+                    "KVCR_HINT_SCOPE %s",
+                    msgspec.json.encode(state.hint_scope.proof).decode(),
+                )
+        if state.hint_pending:
+            self._controls.add(self._client.request("hint", native_id, hint=state.hint))
+            state.hint_pending = False
+        if state.queued:
+            keys = tuple(islice(state.queued, self._query_batch_keys))
+            expires_at = self._clock() + self._status_ttl
+            # The filter restricts reads only. Send independent actions
+            # and retention advice as usual, but never authorize a peer
+            # probe when only local reads are permitted.
+            query_id = native_id if state.read_remote else request_id
+            rid = self._client.request("query", query_id, keys)
+            self._queries[rid] = (request_id, state, keys, self._epoch, expires_at)
+            state.inflight.update(keys)
+            for key in keys:
+                del state.queued[key]
+            if self._telemetry:
+                self._stats.increase_counter(METADATA_QUERIES)
+                self._stats.increase_counter(METADATA_KEYS, len(keys))
+        if state.touched:
+            keys = tuple(state.touched)
+            self._controls.add(self._client.request("touch", request_id, keys))
+            state.touched.clear()
+            state.forget_unused(keys)
 
     def on_schedule_end(self, context):
         if self._closed:
@@ -732,66 +781,7 @@ class DirectGuardManager(OffloadingManager):
                 self._controls.add(self._client.request("finish", request_id))
                 self._finishes.popleft()
             for request_id, state in self._requests.items():
-                native_id = state.hint_id or request_id
-                if state.hint_scope is not None and not state.load_failed:
-                    hint, changed, rendered, attest = state.hint_scope.flush()
-                    # A canonical MLA group already has all of its hashes.
-                    # Re-observing positions must not repeat MOVE/INVALIDATE.
-                    if rendered and hint != state.hint:
-                        state.hint_pending = True
-                        state.hint = hint
-                    for key in changed:
-                        if key in state.misses:
-                            state.misses.remove(key)
-                            if key not in state.inflight:
-                                state.queued[key] = None
-                        if key in state.inflight:
-                            # Wait for the old query to drain; never accept its
-                            # negative or positive under the new hint snapshot.
-                            state.deferred_requery.add(key)
-                        pair = state.statuses.get(key)
-                        if pair is not None and (
-                            pair[0] == "MISS" or pair[1] == "REMOTE_G2"
-                        ):
-                            state.statuses.pop(key)
-                            if key not in state.inflight:
-                                state.queued[key] = None
-                    if attest:
-                        logger.info(
-                            "KVCR_HINT_SCOPE %s",
-                            msgspec.json.encode(state.hint_scope.proof).decode(),
-                        )
-                if state.hint_pending:
-                    self._controls.add(
-                        self._client.request("hint", native_id, hint=state.hint)
-                    )
-                    state.hint_pending = False
-                if state.queued:
-                    keys = tuple(islice(state.queued, self._query_batch_keys))
-                    expires_at = self._clock() + self._status_ttl
-                    # The filter restricts reads only. Send independent actions
-                    # and retention advice as usual, but never authorize a peer
-                    # probe when only local reads are permitted.
-                    query_id = native_id if state.read_remote else request_id
-                    rid = self._client.request("query", query_id, keys)
-                    self._queries[rid] = (
-                        request_id,
-                        state,
-                        keys,
-                        self._epoch,
-                        expires_at,
-                    )
-                    state.inflight.update(keys)
-                    for key in keys:
-                        del state.queued[key]
-                    if self._telemetry:
-                        self._stats.increase_counter(METADATA_QUERIES)
-                        self._stats.increase_counter(METADATA_KEYS, len(keys))
-                if state.touched:
-                    keys = tuple(state.touched)
-                    self._controls.add(self._client.request("touch", request_id, keys))
-                    state.touched.clear()
-                    self._forget_unused(state, keys)
+                self._submit_request(request_id, state)
             if self._poll_id is None:
                 self._poll_id = self._client.request("poll")
                 if self._initial_inventory:

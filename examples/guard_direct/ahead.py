@@ -6,7 +6,7 @@ import json
 import time
 from dataclasses import dataclass, field
 
-from .topology import launched_size
+from .placement import PACKED_BLOCK_TOKENS, launched_size
 
 WIDTH = 4  # Sessions per local replay group, independent of the TP size.
 MAX_HISTORY = 64
@@ -15,11 +15,8 @@ RESERVE = 3000
 
 
 def log(event, **values):
-    print(
-        "KVCR_AHEAD "
-        + json.dumps({"event": event, "ns": time.monotonic_ns(), "wall": time.time(), **values}),
-        flush=True,
-    )
+    record = dict(event=event, ns=time.monotonic_ns(), wall=time.time(), **values)
+    print("KVCR_AHEAD", json.dumps(record), flush=True)
 
 
 @dataclass
@@ -47,12 +44,15 @@ class CyclicPrefetch:
         self.pending = {}
         self.ready = {}
         self.inflight = set()
-        if pool.hash_block_size != 64 or not pool.enable_caching:
-            raise ValueError("Predictive Direct requires 64-token prefix caching")
+        if pool.hash_block_size != PACKED_BLOCK_TOKENS or not pool.enable_caching:
+            raise ValueError(
+                f"Predictive Direct requires {PACKED_BLOCK_TOKENS}-token prefix caching"
+            )
         log("init", width=WIDTH, hash_block_size=pool.hash_block_size)
 
     def observe(self, req):
-        if not 8192 <= req.num_prompt_tokens <= MAX_PAGES * 64 or not req.block_hashes:
+        max_tokens = MAX_PAGES * self.pool.hash_block_size
+        if not req.block_hashes or not 8192 <= req.num_prompt_tokens <= max_tokens:
             return
         root = req.block_hashes[0]
         if root not in self.recent:
@@ -77,9 +77,11 @@ class CyclicPrefetch:
             )
         previous = self.recent.get(root)
         self.recent[root] = (self.sequence, req)
-        if previous is None or self.sequence - previous[0] >= 2 * WIDTH:
-            return
-        if len(self.order) < 3 * WIDTH:
+        if (
+            previous is None
+            or self.sequence - previous[0] >= 2 * WIDTH
+            or len(self.order) < 3 * WIDTH
+        ):
             return
         # First-observed order within each group can vary. Advancing by
         # one group collectively predicts its members regardless of ordering.
@@ -100,24 +102,23 @@ class CyclicPrefetch:
             or not scheduler._offloading_enabled
             or scheduler._current_batch_load_jobs
             or len(self.pending) >= WIDTH
+            # Only admit on decode or idle steps without new demand loads.
+            or output.total_num_scheduled_tokens > WIDTH * 6
+            or output.scheduled_new_reqs
         ):
-            return
-        # Only admit on decode or idle steps without new demand loads.
-        if output.total_num_scheduled_tokens > WIDTH * 6 or output.scheduled_new_reqs:
             return
         from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
             TransferJob,
         )
         from vllm.v1.kv_offload.base import GPULoadStoreSpec, make_offload_key
-        from .protocol import DirectSpec
+
+        from .spec import DirectSpec
 
         root = next(iter(self.queue))
         req, trigger = self.queue.pop(root)
         pool = self.pool
-        n = min(
-            len(req.block_hashes),
-            (req.num_prompt_tokens - max(1, pool.num_hash_lookahead_tokens)) // 64,
-        )
+        tokens = req.num_prompt_tokens - max(1, pool.num_hash_lookahead_tokens)
+        n = min(len(req.block_hashes), tokens // pool.hash_block_size)
         if n <= 0 or n > MAX_PAGES or pool.get_num_free_blocks() < n + RESERVE:
             log("skip", reason="space", blocks=n)
             return
@@ -127,7 +128,7 @@ class CyclicPrefetch:
         hashes = tuple(req.block_hashes[:n])
         keys = tuple(make_offload_key(h, 0) for h in hashes)
         scheduler._acquire_step()
-        if not all(k in scheduler.manager._local_ready for k in keys):
+        if not scheduler.manager.all_local_ready(keys):
             log("skip", reason="not_ready", blocks=n)
             return
         # The normal store fence sees the new pages before creating its
@@ -180,7 +181,9 @@ class CyclicPrefetch:
                 and self.pool.get_cached_block(root, [0]) is None
             )
             if ok:
-                self.pool.cache_full_blocks(state.request, state.blocks, 0, n, 64, 0)
+                self.pool.cache_full_blocks(
+                    state.request, state.blocks, 0, n, self.pool.hash_block_size, 0
+                )
                 self.ready[root] = (job, time.monotonic_ns(), n, state.hashes[-1])
             self.pool.free_blocks(reversed(state.blocks))
             log("complete", job=job, blocks=n, success=ok, failed=state.failed)

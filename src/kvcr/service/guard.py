@@ -27,8 +27,8 @@ from ..config import (
     RemoteFWDramOptions,
 )
 from ..runtime.control_channels import KVCRServiceError, ZmqPeerControlChannel
-from ..runtime.instance import InstanceEndpoint, ShardChannel
 from ..runtime.core import _BlockRecord, _KVCRCore
+from ..runtime.instance import InstanceEndpoint, ShardChannel
 from ..types import BlockKey, PoolBlockLayouts
 from .memory import (
     KVCRPoolAttachment,
@@ -451,8 +451,8 @@ class _Guard:
         # Attaching is not thread-affine; done here so a failure surfaces
         # directly, with nothing to tear down.
         self._recovery.prepare()
-        # Fail before publishing the public listener if another instance in
-        # this namespace owns ANY private port. Claims reuse this same fd.
+        # Reserve all private ports before the public listener appears.
+        # _PoolLease.bind rejects a claim that requests any other address.
         if self._instance is not None:
             self._pool_lease.bind(self._instance.private_address(self._guard_index))
         self._thread.start()
@@ -776,19 +776,19 @@ class _Guard:
         All fallible work runs before the lease exists, and commit and refusal
         share one lock: a lease is never half-granted.
         """
-        if self._instance is not None and bind != self._instance.private_address(self._guard_index):
-            raise KVCRServiceError("Incorrect private control address for this Guard")
         listener, bound_here = self._pool_lease.bind(bind)
         granted_fd = -1
         try:
             granted_fd = os.dup(listener.fileno())
-            # from_shared_listener detaches its argument; give it a duplicate.
+            # The standby takes ownership of a duplicate listener.
             duplicate = socket.socket(fileno=os.dup(listener.fileno()))
             try:
                 if self._instance is None:
                     control = ZmqPeerControlChannel.from_shared_listener(duplicate)
                 else:
-                    control = ShardChannel.standby(self._instance, self._guard_index, duplicate)
+                    control = ShardChannel.standby(
+                        self._instance, self._guard_index, duplicate
+                    )
             except BaseException:
                 duplicate.close()
                 raise

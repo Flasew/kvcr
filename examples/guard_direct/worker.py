@@ -26,13 +26,11 @@ import zmq
 from vllm.v1.kv_offload.base import OffloadingWorker, get_offload_block_hash
 
 from .fanout import Fanout
-from .hazards import GPUHazards
 from .hint_scope import external_hash
-from .jobs import DirectResult, IOJob
-from .layout import PackedLayout
-from .ownership import owner, stripes
-from .topology import launched_size, rank_devices
-from .visibility import GPUVisibility
+from .jobs import DirectResult, GPUHazards, IOJob
+from .layout import GPUVisibility, PackedLayout
+from .metadata import MessageID, Request, Response, metadata_endpoint
+from .placement import launched_size, owner, rank_devices, stripes
 
 # Failed close cannot let Python free buffers still reachable by native DMA.
 _RETAINED_NONQUIESCENT_WORKERS: list["DirectIOActor | DirectGuardWorker"] = []
@@ -87,6 +85,10 @@ def prepare_direct_transport(rank, agent, *, rank_nics=False):
     )
 
 
+def _log(event, **fields):
+    print(f"{event} {json.dumps(fields)}", flush=True)
+
+
 class Keys:
     """Match vLLM's integer event hash, excluding the four-byte group ID."""
 
@@ -96,6 +98,12 @@ class Keys:
 
 
 class DirectIOActor(threading.Thread):
+    """Own the KVCR client on one thread. Only TP fanout runs off-thread."""
+
+    MAX_OPERATIONS = 16
+    MAX_REPLIES = 1024
+    POLL_BATCH = 16
+
     def __init__(
         self,
         config,
@@ -108,6 +116,7 @@ class DirectIOActor(threading.Thread):
     ):
         super().__init__(name="kvcr-direct-io", daemon=True)
         self.config = config
+        self.rank = config.parallel.rank
         self.layout = layout
         self.incoming: queue.Queue[IOJob] = queue.Queue(maxsize=256)
         self.completed: queue.Queue[DirectResult] = queue.Queue()
@@ -129,9 +138,9 @@ class DirectIOActor(threading.Thread):
         self.fanout = None
         self.operation_jobs = {}
         self.inventory = []
-        self.pending_stats = {}
+        self.pending_stats = None
         self._replies: deque[list[bytes]] = deque()
-        self.finished_requests = OrderedDict()
+        self.finished_requests: set[str] = set()
         self.agent = "KVCR-DIRECT-" + uuid.uuid4().hex
         self.hazards = GPUHazards(self.agent, self.layout.labels)
         self.last_stats = 0.0
@@ -149,17 +158,12 @@ class DirectIOActor(threading.Thread):
         if not isinstance(error, TransferError):
             raise error
         self.hazards.observe(error)
-        print(
+        _log(
             "DIRECT_GPU_HAZARD",
-            json.dumps(
-                dict(
-                    rank=self.config.parallel.rank,
-                    op_handle=error.op_handle,
-                    state=error.state,
-                    active=len(self.hazards.active),
-                )
-            ),
-            flush=True,
+            rank=self.rank,
+            op_handle=error.op_handle,
+            state=error.state,
+            active=len(self.hazards.active),
         )
 
     def _submit_hint(self, hint, request_id):
@@ -171,31 +175,32 @@ class DirectIOActor(threading.Thread):
     def _create_client(self):
         # Each TP rank owns a separate process. Set its device before KVCR
         # imports NIXL. The separate standby service never changes its env.
-        rank = self.config.parallel.rank
+        rank = self.rank
         extra = self.config.extra_config
         self.transport_proof = prepare_direct_transport(
             rank, self.agent, rank_nics=extra.get("direct_rank_nics", False)
         )
-        from kvcr import KVCR, KVCRBindings
-        from kvcr.runtime import control_channels
-
-        control_channels._TIMEOUT_SECONDS = 1200
         from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
             OffloadingConnectorStats,
         )
 
+        from kvcr import KVCR, KVCRBindings
         from kvcr.config import (
             KVCRBackendConfigs,
             KVCRConfig,
             KVCRGuardConfig,
             RemoteFWDramOptions,
         )
+        from kvcr.runtime import control_channels
         from kvcr.types import CacheTier, RegionDescriptor
 
+        # Service registration of large Guard pools can exceed the default
+        # control timeout. Each vLLM TP rank owns its worker process.
+        control_channels._TIMEOUT_SECONDS = 1200
         ports = extra["control_ports"]
         host = extra.get("control_advertise_host", "127.0.0.1")
         if "direct_private_base" in extra:
-            from kvcr.runtime.instance import InstanceEndpoint, ShardChannel
+            from kvcr import InstanceEndpoint, ShardChannel
 
             instance = InstanceEndpoint(
                 host, ports[0], extra["direct_private_base"], self.layout.tp_size
@@ -258,38 +263,23 @@ class DirectIOActor(threading.Thread):
             ),
         )
         self.transport_proof["kvcr_create_begin_ns"] = time.monotonic_ns()
-        client = KVCR(*arguments)
-        try:
-            self.transport_proof["kvcr_create_end_ns"] = time.monotonic_ns()
-            progress = client._core._progress
-            self.transport_proof.update(
-                nixl_initialized=(
-                    progress._ready.is_set()
-                    and progress._nixl_agent is not None
-                    and progress.nixl_agent_metadata is not None
-                ),
-                nixl_progress_tid=progress._thread.native_id,
-                after_create=direct_transport_environment(),
-            )
-            if (
-                not self.transport_proof["nixl_initialized"]
-                or self.transport_proof["after_create"]
-                != self.transport_proof["effective"]
-            ):
-                raise RuntimeError(
-                    "Direct Guard transport/native initialization could not be attested"
-                )
-        except BaseException:
-            try:
-                client.close()
-            except BaseException:
-                # Constructor returned native ownership: failed attestation must
-                # not free registered GPU memory if cleanup cannot quiesce.
-                self.client = client
-                _RETAINED_NONQUIESCENT_WORKERS.append(self)
-                raise
-            raise
-        return client
+        return KVCR(*arguments)
+
+    def _attest_transport(self):
+        proof = self.transport_proof
+        proof["kvcr_create_end_ns"] = time.monotonic_ns()
+        progress = self.client._core._progress
+        proof.update(
+            nixl_initialized=(
+                progress._ready.is_set()
+                and progress._nixl_agent is not None
+                and progress.nixl_agent_metadata is not None
+            ),
+            nixl_progress_tid=progress._thread.native_id,
+            after_create=direct_transport_environment(),
+        )
+        if not proof["nixl_initialized"] or proof["after_create"] != proof["effective"]:
+            raise RuntimeError("Direct Guard NIXL initialization or transport mismatch")
 
     def _proof(self):
         if not all(
@@ -298,23 +288,31 @@ class DirectIOActor(threading.Thread):
         ):
             raise RuntimeError("Direct confirmed READY query APIs are not available")
         core = self.client._core
-        rank = self.config.parallel.rank
+        rank = self.rank
         remote = core._remote_fw_dram
         if remote._framework_pinning or remote._options.opportunistic_query:
             raise RuntimeError("Direct requires Guard sources and confirmed queries")
-        proof = dict(
+        ready = dict(
             rank=rank,
             pid=os.getpid(),
-            agent=self.agent,
-            transport=self.transport_proof,
-            framework_pinning=remote._framework_pinning,
-            remote_query_mode="source_confirmed_ready",
-            opportunistic_query=False,
-            primary_inventory_published=False,
-            primary_host_data_bytes=0,
+            direct_mla_single=self.single,
             guard_pool_bytes=sum(
                 length for _, length, _ in core._local_dram._pools._regions.values()
             ),
+            primary_host_data_bytes=0,
+            framework_pinning=remote._framework_pinning,
+            visibility=self.visibility.proof(),
+        )
+        paths = ["GPU->own Guard", "own Guard->GPU"]
+        if self.single:
+            paths.append(f"GPU->TP peers ({self.fanout_backend.upper()})")
+        proof = dict(
+            **ready,
+            agent=self.agent,
+            transport=self.transport_proof,
+            remote_query_mode="source_confirmed_ready",
+            opportunistic_query=False,
+            primary_inventory_published=False,
             framework_region_mem_types=["VRAM"],
             direct_gpu_guard=True,
             gpu_regions=self.layout.regions,
@@ -325,48 +323,26 @@ class DirectIOActor(threading.Thread):
                 "router_hint_block_size"
             ),
             metadata_endpoint=self.endpoint,
-            direct_mla_single=self.single,
-            data_paths=["GPU->own Guard", "own Guard->GPU"]
-            + (
-                [f"GPU->TP peers ({self.fanout_backend.upper()})"]
-                if self.single
-                else []
-            ),
-            visibility=self.visibility.proof(),
+            data_paths=paths,
             adapter_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         )
-        print(
-            "DIRECT_READY",
-            json.dumps(
-                dict(
-                    rank=rank,
-                    pid=os.getpid(),
-                    direct_mla_single=self.single,
-                    pools=len(self.layout.regions),
-                    page_bytes=self.layout.page_bytes,
-                    guard_pool_bytes=proof["guard_pool_bytes"],
-                    primary_host_data_bytes=0,
-                    framework_pinning=remote._framework_pinning,
-                    visibility=proof["visibility"],
-                    transport=self.transport_proof["effective"],
-                    nixl_initialized=self.transport_proof["nixl_initialized"],
-                )
-            ),
-            flush=True,
+        layout = dict(
+            rank=rank,
+            block_size_bytes=self.layout.page_bytes,
+            gpu_block_count=self.layout.count,
+            group_ids=self.layout.group_ids,
+            framework_host_data_bytes=0,
         )
         run = Path(os.environ["DIRECT_RUN_DIR"])
-        (run / f"option-a-rank-{rank}.json").write_text(json.dumps(proof) + "\n")
-        (run / f"layout-rank-{rank}.json").write_text(
-            json.dumps(
-                dict(
-                    rank=rank,
-                    block_size_bytes=self.layout.page_bytes,
-                    gpu_block_count=self.layout.count,
-                    group_ids=self.layout.group_ids,
-                    framework_host_data_bytes=0,
-                )
-            )
-            + "\n"
+        for name, data in (("option-a", proof), ("layout", layout)):
+            (run / f"{name}-rank-{rank}.json").write_text(json.dumps(data) + "\n")
+        _log(
+            "DIRECT_READY",
+            **ready,
+            pools=len(self.layout.regions),
+            page_bytes=self.layout.page_bytes,
+            transport=self.transport_proof["effective"],
+            nixl_initialized=self.transport_proof["nixl_initialized"],
         )
 
     def _stats(self, force=False):
@@ -375,30 +351,59 @@ class DirectIOActor(threading.Thread):
             return
         self.last_stats = now
         stats = self.client.get_stats()
-        if stats is not None:
-            for name, values in stats._values.items():
-                kind = stats._types[name]
-                for labels, value in values.items():
-                    # Preserve per-rank occupancy through scheduler gauge aggregation.
-                    if (
-                        kind == "gauge"
-                        and name.split(":")[-1] == "kvcr_state"
-                        and labels
-                        and labels[0].startswith("local_g2_")
-                    ):
-                        labels = (f"{labels[0]}:rank{self.config.parallel.rank}",)
-                    key = (name, kind, labels)
-                    if kind == "counter":
-                        self.pending_stats[key] = self.pending_stats.get(key, 0) + value
-                    elif kind == "gauge":
-                        self.pending_stats[key] = value
-                    elif kind == "histogram":
-                        self.pending_stats.setdefault(key, []).extend(value)
-                    else:
-                        raise ValueError("Unknown native metric type")
+        if self.pending_stats is None:
+            self.pending_stats = stats
+        elif stats is not None:
+            self.pending_stats.aggregate(stats)
+
+    def _take_stats(self):
+        # Use vLLM's own counter, histogram and gauge aggregation. Rank-local
+        # occupancy gauges need distinct labels when the scheduler merges them.
+        if self.pending_stats is None:
+            return []
+        types, data = self.pending_stats.metric_sections()
+        self.pending_stats = None
+        rows = []
+        for name, values in data.items():
+            kind = types[name]
+            occupancy = kind == "gauge" and name.rsplit(":", 1)[-1] == "kvcr_state"
+            for labels, value in values.items():
+                if occupancy and labels and labels[0].startswith("local_g2_"):
+                    labels = (f"{labels[0]}:rank{self.rank}",)
+                rows.append([name, kind, labels, value])
+        return rows
+
+    def _finish_request(self, request_id):
+        # Never remove a hint while its last GPU transfer is in flight.
+        if any(job.request_id == request_id for job in self.jobs.values()):
+            self.finished_requests.add(request_id)
+        else:
+            self.client.discard_hint(request_id)
+            self.finished_requests.discard(request_id)
+
+    def _dispatch(self, message: Request, response: Response):
+        request, keys = message.request_id, message.keys
+        if message.kind == "query":
+            try:
+                statuses = self.client.query_ready(keys, request, timeout_ms=5000)
+            except BufferError:
+                # A full READY probe window is an advisory miss.
+                response.statuses = [["MISS", None]] * len(keys)
+                return
+            response.statuses = [
+                [s.name, t.name if t is not None else None] for s, t in statuses
+            ]
+            response.observations = self.client.query_ready_observations(keys, request)
+        elif message.kind == "hint":
+            self._submit_hint(message.hint, request)
+        elif message.kind == "finish":
+            self._finish_request(request)
+        elif message.kind == "touch":
+            self.client.align_sequence(keys, use_current_time=True)
+        # Poll simply collects inventory and metrics in the same sequence.
 
     def _flush_replies(self, socket):
-        for _ in range(min(16, len(self._replies))):
+        for _ in range(min(self.POLL_BATCH, len(self._replies))):
             try:
                 socket.send_multipart(self._replies[0], flags=zmq.NOBLOCK)
             except zmq.Again:
@@ -407,63 +412,40 @@ class DirectIOActor(threading.Thread):
 
     def _metadata(self, socket):
         self._flush_replies(socket)
-        for _ in range(16):
-            if len(self._replies) >= 1024:
-                break
+        for _ in range(min(self.POLL_BATCH, self.MAX_REPLIES - len(self._replies))):
             try:
-                identity, payload = socket.recv_multipart(flags=zmq.NOBLOCK)
+                frames = socket.recv_multipart(flags=zmq.NOBLOCK)
             except zmq.Again:
                 break
-            message = msgspec.msgpack.decode(payload)
-            response = {"id": message["id"]}
+            if len(frames) != 2:
+                continue
+            identity, payload = frames
             try:
-                kind = message["kind"]
-                request = message.get("request_id")
-                if kind == "query":
-                    try:
-                        statuses = self.client.query_ready(
-                            message["keys"], request, timeout_ms=5000
-                        )
-                    except BufferError:
-                        # READY probe admission is bounded. This is an advisory
-                        # cache miss for this batch, never a worker failure.
-                        response["statuses"] = [["MISS", None]] * len(message["keys"])
-                    else:
-                        response["statuses"] = [
-                            [s.name, t.name if t is not None else None]
-                            for s, t in statuses
-                        ]
-                        response["observations"] = self.client.query_ready_observations(
-                            message["keys"], request
-                        )
-                elif kind == "hint":
-                    self._submit_hint(message["hint"], request)
-                elif kind == "finish":
-                    if any(j.request_id == request for j in self.jobs.values()):
-                        self.finished_requests[request] = None
-                    else:
-                        self.client.discard_hint(request)
-                elif kind == "touch":
-                    self.client.align_sequence(message["keys"], use_current_time=True)
-                elif kind != "poll":
-                    raise ValueError("Unknown direct metadata operation")
+                message = msgspec.msgpack.decode(payload, type=Request)
+            except msgspec.ValidationError as error:
+                # A bad frame must neither kill the worker nor drain inventory.
+                try:
+                    sequence = msgspec.msgpack.decode(payload, type=MessageID)
+                except msgspec.DecodeError:
+                    continue
+                reply = Response(sequence.id, error=str(error))
+                self._replies.append([identity, msgspec.msgpack.encode(reply)])
+                continue
+            except msgspec.DecodeError:
+                continue
+            response = Response(message.id)
+            try:
+                self._dispatch(message, response)
             except Exception as error:
-                response["error"] = f"{type(error).__name__}: {error}"
+                response.error = f"{type(error).__name__}: {error}"
             self._stats()
-            response.update(
-                events=self.inventory,
-                stats=[
-                    [name, kind, list(labels), value]
-                    for (name, kind, labels), value in self.pending_stats.items()
-                ],
-            )
-            self.inventory = []
-            self.pending_stats = {}
+            response.events, self.inventory = self.inventory, []
+            response.stats = self._take_stats()
             self._replies.append([identity, msgspec.msgpack.encode(response)])
         self._flush_replies(socket)
 
     def _ingest(self):
-        for _ in range(16):
+        for _ in range(self.POLL_BATCH):
             try:
                 job = self.incoming.get_nowait()
             except queue.Empty:
@@ -478,13 +460,17 @@ class DirectIOActor(threading.Thread):
                 )
 
     def _launch(self):
+        if not self.jobs or len(self.operation_jobs) >= self.MAX_OPERATIONS:
+            return
         from kvcr.types import MemoryRef
 
         # Four GET admissions then one PUT when both kinds are ready.
         # Within a kind the OrderedDict rotation is round-robin across jobs.
-        loads = deque(j for j in self.jobs.values() if j.kind == "load" and j.unsent)
-        stores = deque(j for j in self.jobs.values() if j.kind == "store" and j.unsent)
-        while (loads or stores) and len(self.operation_jobs) < 16:
+        loads, stores = deque(), deque()
+        for job in self.jobs.values():
+            if job.unsent:
+                (loads if job.kind == "load" else stores).append(job)
+        while (loads or stores) and len(self.operation_jobs) < self.MAX_OPERATIONS:
             if stores and (self._load_streak >= 4 or not loads):
                 job = stores.popleft()
                 self._load_streak = 0
@@ -566,47 +552,32 @@ class DirectIOActor(threading.Thread):
                 del self.operation_jobs[handle]
         self._advance_exchanges()
         for job_id, job in list(self.jobs.items()):
-            if not job.releasable(self.hazards):
+            result = job.try_result(self.hazards, self.visibility)
+            if result is None:
                 continue
-            if job.full_mapping is not None:
-                if job.stripes or not all(f.done() for f in job.exchanges):
-                    continue
-                results = [f.result() for f in job.exchanges]
-                job.exchange_failed = not all(results)
-            elif job.kind == "load":
-                self.visibility.complete_reads()
-            result = job.result()
-            print(
+            _log(
                 "DIRECT_JOB",
-                json.dumps(
-                    dict(
-                        rank=self.config.parallel.rank,
-                        kind=job.kind,
-                        job_id=job_id,
-                        requested=len(job.mapping),
-                        successful=len(job.successful),
-                        failed=len(job.failed),
-                        exchange_failed=job.exchange_failed,
-                        bytes=result.transfer_size,
-                        seconds=result.transfer_time,
-                        submit_ns=job.submitted_ns,
-                        cuda_ready_ns=job.ready_ns,
-                        first_api_ns=job.first_api_ns,
-                        last_api_ns=job.last_api_ns,
-                        cleanup_complete_ns=time.monotonic_ns(),
-                        peer_bytes=getattr(self.fanout, "nbytes", 0),
-                        peer_calls=getattr(self.fanout, "calls", 0),
-                    )
-                ),
-                flush=True,
+                rank=self.rank,
+                kind=job.kind,
+                job_id=job_id,
+                requested=len(job.mapping),
+                successful=job.successful,
+                failed=len(job.failed),
+                exchange_failed=job.exchange_failed,
+                bytes=result.transfer_size,
+                seconds=result.transfer_time,
+                submit_ns=job.submitted_ns,
+                cuda_ready_ns=job.ready_ns,
+                first_api_ns=job.first_api_ns,
+                last_api_ns=job.last_api_ns,
+                cleanup_complete_ns=time.monotonic_ns(),
+                peer_bytes=getattr(self.fanout, "nbytes", 0),
+                peer_calls=getattr(self.fanout, "calls", 0),
             )
             self.completed.put(result)
             del self.jobs[job_id]
-            if job.request_id in self.finished_requests and not any(
-                j.request_id == job.request_id for j in self.jobs.values()
-            ):
-                self.client.discard_hint(job.request_id)
-                del self.finished_requests[job.request_id]
+            if job.request_id in self.finished_requests:
+                self._finish_request(job.request_id)
 
     def run(self):
         context = socket = None
@@ -619,31 +590,27 @@ class DirectIOActor(threading.Thread):
                 torch.accelerator.set_device_index(self.layout.device_index)
             if self.visibility is None:
                 self.visibility = GPUVisibility.for_device(self.layout.device_index)
-            self.client = (
-                self.client_factory(self)
-                if self.client_factory
-                else self._create_client()
-            )
+            if self.client_factory is None:
+                self.client = self._create_client()
+                self._attest_transport()
+            else:
+                self.client = self.client_factory(self)
             if self.single:
                 backend = os.getenv("DIRECT_MLA_FANOUT", "nccl")
                 self.fanout_backend = backend
                 if backend == "nixl":
                     from .nixl_peer import NixlFanout
 
-                    self.fanout = NixlFanout(self.config.parallel.rank, self.layout)
+                    self.fanout = NixlFanout(self.rank, self.layout)
                 elif backend == "nccl":
-                    self.fanout = Fanout(self.config.parallel.rank, self.layout)
+                    self.fanout = Fanout(self.rank, self.layout)
                 else:
                     raise ValueError("Unknown MLA redistribution backend")
                 self.executor = ThreadPoolExecutor(
                     max_workers=1, thread_name_prefix="mla"
                 )
             if self.endpoint is None:
-                from .protocol import metadata_endpoint
-
-                self.endpoint = metadata_endpoint(
-                    self.config, self.config.parallel.rank
-                )
+                self.endpoint = metadata_endpoint(self.config, self.rank)
             context = zmq.Context()
             socket = context.socket(zmq.ROUTER)
             socket.linger = 0
@@ -677,6 +644,9 @@ class DirectIOActor(threading.Thread):
                     self.client.close()
                     self.quiescent = True
                 except BaseException:
+                    # A failed startup can outlive the worker constructor.
+                    # Hold registered GPU pages even if shutdown is never called.
+                    _RETAINED_NONQUIESCENT_WORKERS.append(self)
                     self.error = (
                         (self.error or "") + "\nClose failed: " + traceback.format_exc()
                     )
@@ -690,14 +660,17 @@ class DirectIOActor(threading.Thread):
 
 class DirectGuardWorker(OffloadingWorker):
     def __init__(self, config, kv_caches):
+        self.config = config
         self.layout = PackedLayout(config, kv_caches)
         self.layout.wait_for_guard(config)
-        self.config = config
+        self.rank = config.parallel.rank
         self.actor = DirectIOActor(config, self.layout)
         self._active = set()
-        self._finished = OrderedDict()
+        self._finished: dict[int, DirectResult] = {}
         self.actor.start()
         if not self.actor.ready.wait(950):
+            self.actor.stop_requested.set()
+            self.actor.wakeup.set()
             raise RuntimeError("Direct Guard initialization did not finish")
         self._check()
 
@@ -714,19 +687,14 @@ class DirectGuardWorker(OffloadingWorker):
             self._report_async("start")
 
     def _report_async(self, phase):
-        print(
+        _log(
             "DIRECT_ASYNC_NIXL",
-            json.dumps(
-                dict(
-                    rank=self.config.parallel.rank,
-                    phase=phase,
-                    submitted=self._async_submitted,
-                    outstanding=len(self._load_deadlines),
-                    polls_pending=self._async_polled,
-                    across_polls=self._async_across_polls,
-                )
-            ),
-            flush=True,
+            rank=self.rank,
+            phase=phase,
+            submitted=self._async_submitted,
+            outstanding=len(self._load_deadlines),
+            polls_pending=self._async_polled,
+            across_polls=self._async_across_polls,
         )
 
     def _check(self):
@@ -744,7 +712,6 @@ class DirectGuardWorker(OffloadingWorker):
         mapping = self.layout.map_indices(spec.keys, gpu_spec)
         full_mapping = None
         if self.actor.single:
-            rank = self.config.parallel.rank
             if kind == "load":
                 if len(set(mapping.values())) != len(mapping):
                     raise ValueError("Duplicate GPU destination in replicated MLA load")
@@ -752,7 +719,7 @@ class DirectGuardWorker(OffloadingWorker):
             mapping = {
                 k: row
                 for k, row in mapping.items()
-                if owner(k, self.layout.tp_size) == rank
+                if owner(k, self.layout.tp_size) == self.rank
             }
         ready = torch.cuda.Event()
         ready.record(torch.cuda.current_stream(self.layout.device_index))
@@ -794,7 +761,7 @@ class DirectGuardWorker(OffloadingWorker):
         if pending is not None and self._async_polled > pending[1]:
             self._async_across_polls += 1
 
-    def _drain(self):
+    def get_finished(self):
         self._check()
         while True:
             try:
@@ -809,8 +776,6 @@ class DirectGuardWorker(OffloadingWorker):
             if time.monotonic() > next(iter(self._load_deadlines.values()))[0]:
                 raise TimeoutError("NIXL restore did not complete within 600s")
 
-    def get_finished(self):
-        self._drain()
         results = list(self._finished.values())
         self._finished.clear()
         return results
@@ -838,7 +803,8 @@ class DirectGuardWorker(OffloadingWorker):
         self.actor.wakeup.set()
         self.actor.join(120)
         if self.actor.is_alive() or not self.actor.quiescent:
-            _RETAINED_NONQUIESCENT_WORKERS.append(self)
+            if self.actor not in _RETAINED_NONQUIESCENT_WORKERS:
+                _RETAINED_NONQUIESCENT_WORKERS.append(self)
             raise RuntimeError(
                 "Direct Guard shutdown retains GPU buffers until native quiescence"
             )

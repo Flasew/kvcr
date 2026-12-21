@@ -9,6 +9,41 @@ from concurrent.futures import Future
 from dataclasses import dataclass, field
 
 
+class GPUHazards:
+    """Keep the framework's pages reserved until a failed transfer quiesces."""
+
+    def __init__(self, agent, labels):
+        self.labels = frozenset(labels)
+        self.agent = agent
+        self.active = {}
+
+    def observe(self, error):
+        if error.state not in ("uncertain", "quiesced"):
+            raise ValueError("Unknown transfer hazard state")
+        regions = []
+        if error.destination_owner == "framework":
+            regions.extend(error.destination_regions or ())
+        owners = error.source_owners or {}
+        for key, refs in (error.source_blocks or {}).items():
+            if owners.get(key) == "framework":
+                regions.extend(refs)
+        if not regions:
+            return
+        indices = set()
+        for ref in regions:
+            if ref.end_point_name != self.agent or ref.label not in self.labels:
+                raise RuntimeError("Unrecognized framework GPU hazard reference")
+            indices.add(int(ref.element_index))
+        token = error.op_handle
+        if error.state == "uncertain":
+            self.active.setdefault(token, set()).update(indices)
+        else:
+            self.active.pop(token, None)
+
+    def blocks(self, indices):
+        return any(not held.isdisjoint(indices) for held in self.active.values())
+
+
 @dataclass
 class DirectResult:
     job_id: int
@@ -35,7 +70,6 @@ class IOJob:
     last_api_ns: int | None = None
     pending_keys: set = field(init=False)
     batches: dict = field(default_factory=dict)
-    successful: set = field(default_factory=set)
     failed: set = field(default_factory=set)
     unsent: list = field(init=False)
     full_mapping: dict | None = None
@@ -61,31 +95,38 @@ class IOJob:
         if remaining is None or not set(entries) <= remaining:
             raise ValueError("Unknown/duplicate native completion key")
         for key, entry in entries.items():
-            (self.successful if entry.success else self.failed).add(key)
+            if not entry.success:
+                self.failed.add(key)
             self.pending_keys.remove(key)
             remaining.remove(key)
         self.last_api_ns = time.monotonic_ns()
         if not remaining:
             del self.batches[handle]
 
-    def releasable(self, hazards):
-        return (
-            not self.pending_keys
-            and not self.batches
-            and not hazards.blocks((self.full_mapping or self.mapping).values())
-        )
+    @property
+    def successful(self):
+        return len(self.mapping) - len(self.pending_keys) - len(self.failed)
 
-    def result(self):
-        if self.pending_keys or self.batches:
-            raise RuntimeError("GPU job is still in flight")
+    def try_result(self, hazards, visibility):
+        """Release a vLLM job only after DMA and all local TP writes finish."""
+        if self.pending_keys or self.batches or self.stripes:
+            return None
         rows = self.full_mapping or self.mapping
-        failed = set(rows) if self.exchange_failed else self.failed
+        if hazards.blocks(rows.values()) or any(not f.done() for f in self.exchanges):
+            return None
+        if self.full_mapping is None and self.kind == "load":
+            visibility.complete_reads()
+        # Inspect every future so a rank failure never masks a transport error.
+        for future in self.exchanges:
+            if not future.result():
+                self.exchange_failed = True
+        failed = rows if self.exchange_failed else self.failed
         return DirectResult(
             self.job_id,
             not failed,
-            len(self.successful) * self.page_bytes,
+            self.successful * self.page_bytes,
             (time.monotonic_ns() - self.submitted_ns) / 1e9,
             self.kind,
             tuple(sorted({rows[k] for k in failed})) if self.kind == "load" else (),
-            tuple(k for k in rows if k in failed),
+            tuple(k for k in rows if k in failed) if failed else (),
         )

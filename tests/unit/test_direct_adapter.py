@@ -2,18 +2,58 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU checks for request-scoped hints on one sharded Guard endpoint."""
 
+import sys
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
-import check_transport_stub  # noqa: F401  Install vLLM's CPU test doubles.
-from gd35.protocol import Response
-from gd35.tp import RankQuorum
+import pytest
+
+from kvcr import shard_for_hash
+from kvcr.service.server import _parse_pool_sizes_gb
+
+with patch.object(
+    sys, "path", [str(Path(__file__).resolve().parents[2] / "examples"), *sys.path]
+):
+    from guard_direct import placement, run
+    from guard_direct.metadata import RankQuorum, Response
+
+
+@pytest.mark.parametrize("width", [1, 2, 3, 4, 8, 255, 256])
+def test_owner_matches_native_sharding(monkeypatch, width):
+    monkeypatch.setattr(placement, "INSTANCE_MODE", True)
+    for raw in [b"\xff", bytes(range(8)), bytes(range(32)), b"\xff" * 32]:
+        expected = shard_for_hash(int.from_bytes(raw[-8:], "big"), width)
+        for group in (0, 1, 513):
+            assert placement.owner(raw + group.to_bytes(4, "big"), width) == expected
+
+
+def test_launcher_uses_one_host_budget_and_one_public_port(monkeypatch):
+    monkeypatch.setenv("DIRECT_INSTANCE_HOST", "127.0.0.1")
+    monkeypatch.setenv("DIRECT_INSTANCE_PORT", "17771")
+    monkeypatch.setenv("DIRECT_PRIVATE_BASE", "27771")
+    monkeypatch.setenv("DIRECT_MLA_SINGLE", "1")
+    monkeypatch.setenv("DIRECT_TP_SIZE", "3")
+    monkeypatch.setenv("DIRECT_POOL_GIB", "240")
+    monkeypatch.delenv("DIRECT_POOL_GIB_PER_RANK", raising=False)
+    assert run.pool_budget() == 80 * run.GIB
+    config = run.config_for("guard.sock", "digest", run.pool_budget())
+    extra = config["kv_connector_extra_config"]
+    assert config["kv_connector_module_path"] == "guard_direct.connector"
+    assert extra["spec_module_path"] == "guard_direct.spec"
+    assert extra["control_ports"] == [17771]
+    assert extra["guard_pool_bytes"] == 80 * run.GIB
+    monkeypatch.setenv("DIRECT_INSTANCE_PORT", "27773")
+    with pytest.raises(ValueError, match="overlapping"):
+        run.endpoint()
 
 
 class HintQuorumTests(unittest.TestCase):
     def setUp(self):
-        self.enterContext(patch("gd35.ownership.INSTANCE_MODE", True))
+        mode = patch.object(placement, "INSTANCE_MODE", True)
+        mode.start()
+        self.addCleanup(mode.stop)
         self.clients = [Mock() for _ in range(4)]
         for client in self.clients:
             client.request.side_effect = iter(range(8))
@@ -23,7 +63,7 @@ class HintQuorumTests(unittest.TestCase):
             parallel=SimpleNamespace(world_size=4),
             groups=[SimpleNamespace(group_id=0)],
         )
-        with patch("gd35.tp.MetadataClient", side_effect=self.clients):
+        with patch("guard_direct.metadata.MetadataClient", side_effect=self.clients):
             self.q = RankQuorum(config, max_pending=8)
         self.addCleanup(self.q.close)
         self.keys = [n.to_bytes(8, "big") + bytes(4) for n in (2, 0, 6, 3)]
@@ -127,7 +167,7 @@ class HintQuorumTests(unittest.TestCase):
             client.request.assert_not_called()
 
     def test_replaced_fetch_uses_last_valid_scope(self):
-        from gd35.hint_scope import HintScope
+        from guard_direct.hint_scope import HintScope
 
         config = SimpleNamespace(
             extra_config=dict(router_hint_block_size=64),
@@ -149,47 +189,92 @@ class HintQuorumTests(unittest.TestCase):
             [scope.allows(k) for k in self.keys], [False, True, False, False]
         )
 
-    def test_incarnation_change_invalidates_only_its_owner(self):
-        from gd35.manager import DirectGuardManager, _RequestState
 
-        manager = DirectGuardManager(
-            SimpleNamespace(
-                extra_config=dict(direct_mla_single=True),
-                parallel=SimpleNamespace(world_size=4),
-                enable_kv_cache_events=False,
-            ),
-            client=self.q,
-            clock=lambda: 4.0,
+def test_guard_pool_allocation():
+    from guard_direct.run import GIB, pool_sizes
+
+    for budget in [GIB, 100 * GIB]:
+        for sizes in [
+            [41984] * 78 + [8448] * 21,
+            [3503040],
+            [41984] * 79 + [8448] * 22,
+        ]:
+            shares = _parse_pool_sizes_gb(pool_sizes(sizes, budget))
+            assert sum(shares) == budget
+            assert (
+                min(n // size for n, size in zip(shares, sizes))
+                >= budget // sum(sizes) - 1
+            )
+
+
+def response(hit, removed=False, change=False):
+    return Response(
+        id=1,
+        statuses=[["HIT", "LOCAL_G2"] if hit else ["MISS", None]],
+        events=[dict(removed=removed, tier="LOCAL_G2", keys=[b"K"])] if change else [],
+    )
+
+
+def test_replica_quorum_and_withdrawal():
+    tp = RankQuorum.__new__(RankQuorum)
+    tp.owners = {}
+    tp.full_mask = 15
+
+    assert tp._merge([response(1, change=True)] * 3 + [response(0)]).statuses == [
+        ["MISS", None]
+    ]
+    merged = tp._merge([response(1)] * 3 + [response(1, change=True)])
+    assert merged.statuses == [["HIT", "LOCAL_G2"]] and len(merged.events) == 1
+    assert not merged.events[0]["removed"]
+    assert tp._merge([response(1)] * 3 + [response(0, True, True)]).events[0]["removed"]
+
+
+def test_layout_rejects_wrong_address(monkeypatch):
+    np = pytest.importorskip("numpy")
+    from guard_direct.layout import PackedLayout
+
+    monkeypatch.setenv("DIRECT_TP_SIZE", "4")
+    monkeypatch.delenv("DIRECT_MLA_SINGLE", raising=False)
+    S = SimpleNamespace
+
+    plan = [41984] * 78 + [8448] * 21
+    cfg = S(
+        parallel=S(world_size=4, tp_size=4, local_world_size=4, rank=0),
+        cache=S(blocks_per_chunk=1),
+        groups=[S(group_id=0)],
+        worker_kv_bytes_per_block=sum(plan),
+    )
+
+    def make_tensor(i, n):
+        return S(
+            tensor=S(
+                device=S(type="cuda", index=2),
+                shape=[64, n],
+                data_ptr=lambda: 2**40 + i * 2**28,
+                element_size=lambda: 1,
+                stride=lambda j: [n + 32, 1][j],
+            )
         )
-        self.addCleanup(manager.shutdown)
-        state = _RequestState()
-        first, other, sibling, _ = self.keys  # owners 2, 0, 2, 3
 
-        def observe(key, generation, when):
-            proof = dict(
-                request_generation="r",
-                source_endpoint="tcp://source:1",
-                source_incarnation=generation,
-                source_progress_epoch=1,
-                residency_generation=1,
-                observed_at_monotonic=when,
-                valid_until_monotonic=5.0,
-                status="FETCHABLE",
-            )
-            return manager._remote_observation_deadline(
-                state, proof, "FETCHABLE", 6.0, {key}, key
-            )
-
-        for key, incarnation in ((first, "a"), (other, "b")):
-            self.assertEqual(observe(key, incarnation, 2.0), 5.0)
-            state.statuses[key] = ("FETCHABLE", "REMOTE_G2")
-        self.assertIn(first, state.statuses)
-        self.assertEqual(observe(sibling, "new", 3.0), 5.0)
-        self.assertEqual(set(state.statuses), {other})
-        self.assertEqual(set(state.queued), {first})
-        self.assertIsNone(observe(first, "a", 2.0))
-        self.assertEqual(set(state.statuses), {other})
-
-
-if __name__ == "__main__":
-    unittest.main()
+    caches = S(
+        group_data_refs=[
+            [
+                S(tensor_idx=i, page_size_bytes=n, mapping=S(local_page_size_bytes=n))
+                for i, n in enumerate(plan)
+            ]
+        ],
+        tensors=[make_tensor(i, n) for i, n in enumerate(plan)],
+    )
+    layout = PackedLayout(cfg, caches)
+    ids = np.array([1, 3, 17], dtype=np.uint64)
+    spec = S(
+        group_block_counts=(3,),
+        group_data_ref_counts=(len(plan),),
+        ptrs=(layout.addresses[:, None] + layout.strides[:, None] * ids).ravel(),
+        sizes=np.repeat(layout.sizes, len(ids)),
+    )
+    keys = tuple(bytes([i, 0, 0, 0, 0]) for i in range(len(ids)))
+    assert list(layout.map_indices(keys, spec).values()) == ids.tolist()
+    spec.ptrs[-1] += 1
+    with pytest.raises(ValueError):
+        layout.map_indices(keys, spec)

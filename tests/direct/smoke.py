@@ -9,7 +9,7 @@ import os
 import sys
 import time
 
-import run
+from guard_direct import run
 
 # These four requests define the workload, independently of TP size.
 BURST_REQUESTS = 4
@@ -51,9 +51,9 @@ def exercise(rank, barrier, transfer, after_store=None):
 
     tp = run.tp_size()
     torch.cuda.set_device(rank)
-    from gd35.connector import KVCRDirectGuardConnector
-    from gd35.ownership import owner
-    from gd35.protocol import DirectSpec
+    from guard_direct.connector import KVCRDirectGuardConnector
+    from guard_direct.placement import owner
+    from guard_direct.spec import DirectSpec
     from vllm.config.kv_transfer import KVTransferConfig
     from vllm.v1.kv_offload.base import (
         CanonicalKVCacheRef,
@@ -85,7 +85,8 @@ def exercise(rank, barrier, transfer, after_store=None):
     if (
         not single
         or cfg.kv_connector_extra_config.get("direct_one_guard")
-        or len(cfg.kv_connector_extra_config["control_ports"]) != (1 if instance else tp)
+        or len(cfg.kv_connector_extra_config["control_ports"])
+        != (1 if instance else tp)
         or cfg.kv_connector_extra_config["cpu_bytes_to_use"] != 0
     ):
         raise ValueError("Sharded test requires one Guard per GPU and no CPU primary")
@@ -138,6 +139,7 @@ def exercise(rank, barrier, transfer, after_store=None):
         return make_offload_key(digest, 0)
 
     keys = tuple(test_key(i) for i in range(count))
+
     def local_count(subset):
         return sum(owner(k, tp) == rank for k in subset)
 
@@ -213,9 +215,7 @@ def exercise(rank, barrier, transfer, after_store=None):
                     keys, get, trigger=StoreTrigger.ON_COMPUTE
                 )
                 if repeat.keys_to_store or repeat.store_spec.keys:
-                    raise RuntimeError(
-                        "Confirmed duplicate generated another store"
-                    )
+                    raise RuntimeError("Confirmed duplicate generated another store")
                 print("DIRECT_SKIP_VERIFIED", len(keys), flush=True)
             if any(manager.lookup(key, get) == LookupResult.MISS for key in keys):
                 raise RuntimeError("Completed store missing after scheduler went idle")
@@ -346,7 +346,8 @@ def exercise(rank, barrier, transfer, after_store=None):
                 result = results[first + i]
                 if (
                     not result.success
-                    or result.transfer_size != sum(sizes) * int(rank == owner(keys[i], tp))
+                    or result.transfer_size
+                    != sum(sizes) * int(rank == owner(keys[i], tp))
                     or not torch.equal(layers[0][src_rows[i]], layers[0][slot])
                 ):
                     raise RuntimeError(f"Bad concurrent single-owner load {result}")

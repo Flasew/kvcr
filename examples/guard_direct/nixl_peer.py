@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Experimental local TP redistribution, using a second NIXL agent on each GPU."""
+"""Local TP redistribution with a dedicated NIXL agent on each GPU."""
 
 import hashlib
 import os
@@ -10,7 +10,7 @@ import time
 import msgspec
 import numpy as np
 
-from .ownership import owner
+from .placement import owner
 
 
 def _mesh(rank, size):
@@ -137,9 +137,10 @@ class NixlFanout:
     def _exchange(self, job_id, full_mapping, failed, total_keys):
         self.seq += 1
         digest = hashlib.blake2b(digest_size=16)
-        groups = [[] for _ in range(self.tp_size)]
+        take = []
         for i, key in enumerate(full_mapping):
-            groups[owner(key, self.tp_size)].append(i)
+            if owner(key, self.tp_size) == self.rank:
+                take.append(i)
             digest.update(len(key).to_bytes(4, "big"))
             digest.update(key)
         header = [self.seq, job_id, total_keys, len(full_mapping), digest.digest()]
@@ -159,7 +160,6 @@ class NixlFanout:
         # Owner pushes its own RDMA-visible rows. Never assume the same
         # physical IDs on different ranks, even for identical logical keys.
         a = self.agent
-        take = groups[self.rank]
         deadline = time.monotonic() + 30
         if take:
             local = [ids[i] for i in take]

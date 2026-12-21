@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """Route KVCR control traffic only. The service never stages a KV page."""
 
 from __future__ import annotations
@@ -14,15 +15,16 @@ import msgspec
 import zmq
 
 from ..backends.remote_ops import _CONTROL_ROUTE_DECODER
-from ..hints.dispatcher import (
-    KV_INVALIDATE, KV_MOVE, KV_NO_RETAIN, KV_PREFETCH, _MAX_ISOLATED_ACTIONS, _RAW_MESSAGE_BYTES,
-    decode_hint_envelope,
+from ..hints.dispatcher import _RAW_MESSAGE_BYTES, decode_hint_envelope
+from ..hints.partition import independent_hints
+from ..runtime.instance import (
+    HEADER,
+    MAGIC,
+    MAX_CONTROL_BYTES,
+    InstanceEndpoint,
 )
-from ..hints.parser import parse_hints
-from ..runtime.instance import HEADER, MAGIC, MAX_CONTROL_BYTES, InstanceEndpoint
 
 logger = logging.getLogger(__name__)
-_INDEPENDENT = {t.action_type: t for t in (KV_INVALIDATE, KV_MOVE, KV_NO_RETAIN, KV_PREFETCH)}
 
 
 def route(message: bytes, width: int) -> list[tuple[int, bytes]]:
@@ -33,12 +35,12 @@ def route(message: bytes, width: int) -> list[tuple[int, bytes]]:
     The destination's normal KVCR parser and lease checks still run.
     """
     if message.startswith(MAGIC):
-        if len(message) <= HEADER.size:
-            raise ValueError("Missing shard payload")
-        _, tp, rank = HEADER.unpack_from(message)
-        if tp != width or rank >= width:
+        if not HEADER.size < len(message) <= MAX_CONTROL_BYTES + HEADER.size:
+            raise ValueError("Invalid shard payload length")
+        _, peer_width, rank = HEADER.unpack_from(message)
+        if peer_width != width or rank >= width:
             raise ValueError("Incompatible peer shard")
-        payload = message[HEADER.size:]
+        payload = message[HEADER.size :]
         if not isinstance(_CONTROL_ROUTE_DECODER.decode(payload).type, str):
             raise ValueError("A shard header requires a native control message")
         return [(rank, payload)]
@@ -47,24 +49,10 @@ def route(message: bytes, width: int) -> list[tuple[int, bytes]]:
     if _CONTROL_ROUTE_DECODER.decode(message).type is not msgspec.UNSET:
         raise ValueError("Missing peer shard header")
     envelope = decode_hint_envelope(message)
-    if len(envelope.actions) > _MAX_ISOLATED_ACTIONS:
-        raise ValueError("Too many hint actions")
-    targets = {}
-    for action in envelope.actions:
-        singleton = msgspec.structs.replace(envelope, actions=[action])
-        valid, _ = parse_hints(singleton, _INDEPENDENT)
-        if not valid:
-            continue
-        partitions = {}
-        for block in action.payload["block_hashes"]:
-            partitions.setdefault(block % width, []).append(block)
-        for rank, hashes in partitions.items():
-            payload = dict(action.payload, block_hashes=hashes)
-            targets.setdefault(rank, []).append(msgspec.structs.replace(action, payload=payload))
     result = []
     total = 0
-    for rank, actions in targets.items():
-        encoded = msgspec.msgpack.encode(msgspec.structs.replace(envelope, actions=actions))
+    for rank, part in independent_hints(envelope, width):
+        encoded = msgspec.msgpack.encode(part)
         total += len(encoded)
         if len(encoded) > _RAW_MESSAGE_BYTES or total > MAX_CONTROL_BYTES:
             raise ValueError("Expanded hint exceeds the control budget")
@@ -75,7 +63,9 @@ def route(message: bytes, width: int) -> list[tuple[int, bytes]]:
 class InstanceRouter:
     """One socket owner throughout primary death, promotion and reattachment."""
 
-    def __init__(self, instance: InstanceEndpoint, fail: Callable[[BaseException], None]):
+    def __init__(
+        self, instance: InstanceEndpoint, fail: Callable[[BaseException], None]
+    ):
         self.instance = instance
         self._fail = fail
         self._ready = threading.Event()
@@ -84,7 +74,9 @@ class InstanceRouter:
         self.last_progress = time.monotonic()
         self.dropped = 0
         self.drops_by_kind: Counter[str] = Counter()
-        self._thread = threading.Thread(target=self._run, name="kvcr-control", daemon=True)
+        self._thread = threading.Thread(
+            target=self._run, name="kvcr-control", daemon=True
+        )
         self._thread.start()
         self._ready.wait()
         if self._startup_error is not None:
@@ -102,9 +94,8 @@ class InstanceRouter:
                 outputs = {}
 
                 def output(rank: int, kind: str) -> zmq.Socket:
-                    # Connect on first use. No handshake backlog while a
-                    # replacement boots, and READY retries cannot crowd out
-                    # a lease acknowledgement or cancellation.
+                    # Hints and READY retries cannot crowd out
+                    # lease acknowledgments while a replacement boots.
                     if (rank, kind) not in outputs:
                         host, port = self.instance.private_address(rank)
                         sock = stack.enter_context(ctx.socket(zmq.PUSH))
@@ -131,8 +122,18 @@ class InstanceRouter:
                         kind = "hint"
                         if frame.startswith(MAGIC):
                             tag = _CONTROL_ROUTE_DECODER.decode(routed[0][1]).type
-                            kind = "ready" if tag in ("ready_probe", "ready_probe_reply") else "native"
-                    except (ValueError, TypeError, AttributeError, RecursionError, msgspec.DecodeError):
+                            kind = (
+                                "ready"
+                                if tag in ("ready_probe", "ready_probe_reply")
+                                else "native"
+                            )
+                    except (
+                        ValueError,
+                        TypeError,
+                        AttributeError,
+                        RecursionError,
+                        msgspec.DecodeError,
+                    ):
                         self._drop()
                         continue
                     for rank, payload in routed:

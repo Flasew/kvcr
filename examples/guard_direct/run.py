@@ -18,7 +18,6 @@ import contextlib
 import fcntl
 import hashlib
 import importlib.metadata
-import ipaddress
 import json
 import mmap
 import os
@@ -34,12 +33,21 @@ import time
 from decimal import Decimal
 from pathlib import Path
 
-from gd35.topology import rank_devices, size
-
 HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+CHECKS = ROOT / "tests/direct"
+if not __package__:
+    sys.path[:0] = [str(HERE.parent), str(ROOT / "src")]
+
+from guard_direct.placement import (  # noqa: E402
+    GIB,
+    MAX_HOST_GIB,
+    PACKED_BLOCK_TOKENS,
+    rank_devices,
+    size,
+)
+
 DIRECT_SHA = "239b61aae8ab62114a8543891c769ca6f0d664e0"
-GIB = 2**30
-MAX_HOST_GIB = 640
 
 
 def tp_size(args=()):
@@ -55,17 +63,18 @@ def tp_size(args=()):
                 value = args[i + 1]
             values.append(size(value))
     if len(set(values)) != 1:
-        raise ValueError("Provide one consistent --tensor-parallel-size or DIRECT_TP_SIZE")
+        raise ValueError(
+            "Provide one consistent --tensor-parallel-size or DIRECT_TP_SIZE"
+        )
     return values[0]
 
 
 def source_digest():
     # The launcher also runs from an unpacked source tree without Git metadata.
-    root = HERE.parents[1]
     digest = hashlib.sha256()
-    for directory in (root / "src" / "kvcr", HERE / "gd35"):
+    for directory in (ROOT / "src/kvcr", HERE):
         for path in sorted(directory.rglob("*.py")):
-            digest.update(str(path.relative_to(root)).encode() + b"\0")
+            digest.update(str(path.relative_to(ROOT)).encode() + b"\0")
             digest.update(hashlib.sha256(path.read_bytes()).digest())
     return digest.hexdigest()
 
@@ -86,7 +95,9 @@ def pool_budget(*, smoke=False, bench=False):
     else:
         raw = os.environ.get("DIRECT_POOL_GIB", "")
         if not (raw.isascii() and raw.isdecimal() and 1 <= int(raw) <= MAX_HOST_GIB):
-            raise ValueError(f"Set DIRECT_POOL_GIB to a host total in [1, {MAX_HOST_GIB}]")
+            raise ValueError(
+                f"Set DIRECT_POOL_GIB to a host total in [1, {MAX_HOST_GIB}]"
+            )
         gib = int(raw)
     return (gib * GIB // tp_size() // mmap.PAGESIZE) * mmap.PAGESIZE
 
@@ -96,19 +107,19 @@ def endpoint():
         if "DIRECT_INSTANCE_PORT" in os.environ or "DIRECT_PRIVATE_BASE" in os.environ:
             raise ValueError("Set DIRECT_INSTANCE_HOST to use one control endpoint")
         return None
-    host = ipaddress.IPv4Address(os.environ["DIRECT_INSTANCE_HOST"])
-    port = int(os.environ.get("DIRECT_INSTANCE_PORT", "17771"))
-    base = int(os.environ.get("DIRECT_PRIVATE_BASE", "27771"))
-    if (
-        host.is_unspecified or host.is_multicast or host.is_reserved
-        or not 1 <= port <= 65535
-        or not 1 <= base <= 65536 - tp_size()
-        or base <= port < base + tp_size()
-    ):
-        raise ValueError("Invalid instance address or overlapping control ports")
+    # Only the supervisor imports KVCR here. Worker imports remain lazy so
+    # each rank can bind its NIC before NIXL is loaded.
+    from kvcr import InstanceEndpoint
+
+    binding = InstanceEndpoint(
+        os.environ["DIRECT_INSTANCE_HOST"],
+        int(os.environ.get("DIRECT_INSTANCE_PORT", "17771")),
+        int(os.environ.get("DIRECT_PRIVATE_BASE", "27771")),
+        tp_size(),
+    )
     if not enabled("DIRECT_MLA_SINGLE", "0"):
         raise ValueError("Single endpoint requires DIRECT_MLA_SINGLE=1")
-    return str(host), port, base
+    return binding.host, binding.port, binding.private_base
 
 
 def config_for(sock, digest, budget):
@@ -125,15 +136,15 @@ def config_for(sock, digest, budget):
         )
     return {
         "kv_connector": "KVCRDirectGuardConnector",
-        "kv_connector_module_path": "gd35.connector",
+        "kv_connector_module_path": "guard_direct.connector",
         "kv_role": "kv_both",
         "kv_load_failure_policy": "recompute",
         "kv_connector_extra_config": {
             "spec_name": "KVCRDirectGuardSpec",
-            "spec_module_path": "gd35.spec",
+            "spec_module_path": "guard_direct.spec",
             "cpu_bytes_to_use": 0,
             "guard_pool_bytes": budget,
-            "router_hint_block_size": 64,
+            "router_hint_block_size": PACKED_BLOCK_TOKENS,
             "opportunistic_query": False,
             "guard_socket_path": str(sock),
             "compatibility_digest": digest,
@@ -160,8 +171,11 @@ def pool_sizes(sizes, budget):
     by_remainder = sorted(range(len(sizes)), key=lambda i: -share[i][1])
     for i in by_remainder[: pages - sum(counts)]:
         counts[i] += 1
-    if any(n * mmap.PAGESIZE < size for n, size in zip(counts, sizes)) or sum(counts) != pages:
-        raise ValueError("Cannot fit the GLM regions in this budget")
+    if (
+        any(n * mmap.PAGESIZE < size for n, size in zip(counts, sizes))
+        or sum(counts) != pages
+    ):
+        raise ValueError("Cannot fit the registered regions in this budget")
     return ",".join(
         format(Decimal(n * mmap.PAGESIZE) / Decimal(GIB), "f") for n in counts
     )
@@ -209,8 +223,12 @@ def start_guard(root, env, sock, digest, budget, plans, *, external=False):
     if binding:
         host, port, base = binding
         command += [
-            "--instance-host", host, "--instance-port", str(port),
-            "--private-base", str(base),
+            "--instance-host",
+            host,
+            "--instance-port",
+            str(port),
+            "--private-base",
+            str(base),
         ]
     numa = ["numactl", "--interleave=all"]
     if shutil.which(numa[0]) and subprocess.run([*numa, "true"]).returncode == 0:
@@ -222,7 +240,9 @@ def start_guard(root, env, sock, digest, budget, plans, *, external=False):
     if external:
         # The supervisor owns the actual server PID. Hold this lock through
         # exec so a stale socket or digest file cannot confer readiness.
-        fd = os.open(root / "service.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        fd = os.open(
+            root / "service.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600
+        )
         with os.fdopen(fd, "r+b") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             info = os.fstat(fd)
@@ -250,7 +270,9 @@ def persistent_identity(command, sources, versions, budget, devices, binding):
     revision = os.environ.get("DIRECT_MODEL_REVISION", "").strip()
     page = int(os.environ.get("DIRECT_PAGE_BYTES", "0"))
     if not revision or page <= 0 or page % 8 or page > budget:
-        raise ValueError("Set DIRECT_MODEL_REVISION and a valid packed DIRECT_PAGE_BYTES")
+        raise ValueError(
+            "Set DIRECT_MODEL_REVISION and a valid packed DIRECT_PAGE_BYTES"
+        )
     # Keep new model and engine flags in the fence by default. Only these
     # launcher-local values are allowed to vary across worker generations.
     model_args = []
@@ -272,19 +294,26 @@ def persistent_identity(command, sources, versions, budget, devices, binding):
 @contextlib.contextmanager
 def guard_directory(root, service):
     if not root.is_absolute() or len(os.fsencode(root / "guard.sock")) >= 108:
-        raise ValueError("DIRECT_GUARD_DIR must be an absolute path fitting a Unix socket")
+        raise ValueError(
+            "DIRECT_GUARD_DIR must be an absolute path fitting a Unix socket"
+        )
     if service:
         root.mkdir(mode=0o700, exist_ok=True)
     fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         info = os.fstat(fd)
         if info.st_uid != os.geteuid() or info.st_mode & 0o077:
-            raise ValueError("DIRECT_GUARD_DIR must be a private directory owned by this user")
+            raise ValueError(
+                "DIRECT_GUARD_DIR must be a private directory owned by this user"
+            )
         # Serialize service startup and entire worker groups, including a live
         # API server whose launcher died. Native per-rank pidfds still fence
         # actual pool claims. Close-on-exec releases this gate in the service.
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if any((root / name).is_symlink() for name in ("pools", "guard.sock", "service.lock")):
+        if any(
+            (root / name).is_symlink()
+            for name in ("pools", "guard.sock", "service.lock")
+        ):
             raise ValueError("Guard files must not be symbolic links")
         if not service and not (root / "service.lock").is_file():
             raise RuntimeError("Start --guard-service before the model worker")
@@ -337,9 +366,12 @@ def main():
     bench = args == ["--bench"]
     smoke = bench or args == ["--smoke"]
     if (service and not external) or (smoke and external):
-        raise ValueError("DIRECT_GUARD_DIR is required for --guard-service and incompatible with smoke/bench")
+        raise ValueError(
+            "DIRECT_GUARD_DIR is required for --guard-service "
+            "and incompatible with smoke/bench"
+        )
     if smoke:
-        command = [sys.executable, str(HERE / "smoke.py")]
+        command = [sys.executable, str(CHECKS / "smoke.py")]
     elif len(args) > 1 and args[0] == "--":
         command = args[1:]
         if any(arg.split("=")[0] == "--kv-transfer-config" for arg in command):
@@ -354,7 +386,9 @@ def main():
     os.environ["DIRECT_TP_SIZE"] = str(tp)
     binding = endpoint()
     if not enabled("DIRECT_MLA_SINGLE") or not enabled("DIRECT_RANK_NICS"):
-        raise ValueError("Sharded launch requires single-copy MLA and per-rank NIC mapping")
+        raise ValueError(
+            "Sharded launch requires single-copy MLA and per-rank NIC mapping"
+        )
     if os.environ.get("DIRECT_MLA_FANOUT", "nixl") != "nixl":
         raise ValueError("Use DIRECT_MLA_FANOUT=nixl for this sharded deployment")
     if os.environ.get("VLLM_KV_CACHE_LAYOUT") != "BLHNC":
@@ -419,7 +453,7 @@ def main():
             PYTHONPATH=os.pathsep.join(
                 filter(
                     None,
-                    (str(HERE), str(HERE.parents[1] / "src"), env.get("PYTHONPATH")),
+                    (str(HERE.parent), str(ROOT / "src"), env.get("PYTHONPATH")),
                 )
             ),
             KVCR_NVTX_LEVEL="off",
@@ -478,11 +512,17 @@ def main():
                     return worker.returncode
                 if external:
                     check_service(lock, sock)
-                if guard is None and not ready.exists() and all(path.exists() for path in plan_files):
+                if (
+                    guard is None
+                    and not ready.exists()
+                    and all(path.exists() for path in plan_files)
+                ):
                     plans = [json.loads(path.read_bytes()) for path in plan_files]
                     if external:
                         if plans != expected:
-                            raise ValueError("Packed layout differs from persistent Guard")
+                            raise ValueError(
+                                "Packed layout differs from persistent Guard"
+                            )
                         ready.touch()
                     else:
                         guard = start_guard(root, env, sock, digest, budget, plans)

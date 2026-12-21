@@ -3,29 +3,33 @@ SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All 
 SPDX-License-Identifier: Apache-2.0
 -->
 
-# Sharded Direct Guard for GLM-5.3 on vLLM 0.35.0
+# Direct Guard for vLLM
 
-One server process manages one local Guard per tensor-parallel worker. Each
-existing vLLM GPU worker runs its own KVCR client with exclusive ownership of
-one shard, one private control channel and its own NIXL registrations. No separate
-service per GPU is needed. Each replicated MLA block has exactly one host
-copy. No CPU primary is allocated.
+One KVCR service exposes one control address. Each tensor-parallel worker
+leases a Guard shard and registers its local GPU pages with NIXL. The owner
+stores one copy of each replicated MLA block in host memory. On restore,
+the owner reads the block into its GPU and fans it out to the other ranks.
+There is no CPU primary.
 
-This external plugin descends from the [Direct adapter](https://github.com/hxieustc/vllm/tree/239b61aae8ab62114a8543891c769ca6f0d664e0/vllm/distributed/kv_transfer/kv_connector/v1/kvcr/guard_direct).
-This branch includes the four-Guard implementation with KVCR PRs 263 and 264
-already ported. This prototype changes the KVCR service, transport and Direct
-adapter. It uses vLLM 0.35.0 without an additional vLLM source patch.
+The [service API](../../docs/dev-guide.md#one-peer-control-endpoint-for-multiple-guards) owns peer routing, leases and
+shard placement. It has no vLLM dependency. This example owns vLLM metadata,
+packed layout validation and GPU transfers. It uses stock **vLLM 0.35.0**
+and is derived from the [original Direct adapter](https://github.com/hxieustc/vllm/tree/239b61aae8ab62114a8543891c769ca6f0d664e0/vllm/distributed/kv_transfer/kv_connector/v1/kvcr/guard_direct).
+The launcher sets the import paths `guard_direct.connector` and
+`guard_direct.spec`. Update any hand-written transfer config and put
+`examples/` on `PYTHONPATH` if launching separately.
 
 ## Placement and constraints
 
 With `DIRECT_INSTANCE_HOST` set, the owner is the router's unsigned
-64-bit hash modulo TP, excluding the cache group suffix. The legacy
-per-rank port mode still uses the first hash byte modulo TP. Loads read one local Guard and distribute
-the result directly into each peer's final GPU slot with NIXL. Rank-local
-page indices may differ. All ranks join every exchange, including ranks
-with zero local hits. A missing owner fails the logical load. Only one
-complete local TP group is supported, with DP, PP, PCP and DCP equal to 1,
-replicated packed MLA, 64-token blocks and one block per chunk.
+64-bit hash modulo TP, excluding the cache group suffix. The legacy per-rank mode uses the first hash byte modulo TP.
+All ranks join every exchange, even ranks with zero local hits.
+A missing owner fails the logical load.
+
+The adapter requires a single local TP group, DP, PP, PCP and DCP of 1,
+replicated packed MLA, 64-token blocks and one block per chunk. Its TP
+width comes from the launch configuration. Verify layout and NIC placement
+before using a new model or host.
 
 Use `DIRECT_POOL_GIB` for the **total host KV budget** in whole GiB
 (1 through 640). Each Guard gets an equal share rounded down to the
@@ -70,24 +74,9 @@ UCX device. Use the instance IP to serve matching remote peers.
 Loopback is sufficient for the local smoke test. One public control
 port defaults to 17771. Reserve a non-overlapping loopback range of TP
 ports for each instance sharing a network namespace. The service
-reserves the whole range before accepting any public traffic. For the four-concurrent-restore benchmark, retain the
-exports above and run the following.
+reserves the whole range before accepting any public traffic.
 
-```bash
-unset PYTHONUNBUFFERED
-export DIRECT_BENCH_BURST=4 DIRECT_BENCH_BLOCKS=6248
-python3 -B examples/guard_direct/run.py --bench > sharded.log 2>&1
-```
-
-The benchmark uses 32 GiB total across all shards. Four concurrent
-1,562-block loads are independent of TP. Each restore wave moves
-21,886,993,920 host bytes, plus one peer copy per other GPU. It verifies
-all destination bytes after each wave. Exclude iteration 0 as warmup.
-For the TP4 two-layout comparison see
-`validation/parse_burst.py`. That parser expects filenames starting
-with `single-` for public instance IPs and `legacy-` for per-rank ports. Per-rank sample sizes count locally owned blocks.
-`DIRECT_SHARD_SOURCE_ROWS` and `DIRECT_SHARD_DEST_ROWS` describe
-rank-dependent rotations.
+## GLM benchmark example
 
 To launch a separate local benchmark server using a trusted
 [GLM-5.3-NVFP4 snapshot](https://huggingface.co/RadixArk/GLM-5.3-NVFP4/tree/6e389189d564d9d3e4ea7fa284fe91f136d8ae2a),
@@ -128,12 +117,21 @@ to the destination engine. The following example assumes an existing
 ```python
 from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
 
-hint = KvHintsEnvelope("0.1", request_id, [
-    KvHintAction("load", "kv.fetch", "1.0", {
-        "source_control_endpoint": source_uri,  # tcp://<source-ip>:17771
-        "block_hashes": list(prefix_hashes),
-    })
-])
+hint = KvHintsEnvelope(
+    "0.1",
+    request_id,
+    [
+        KvHintAction(
+            "load",
+            "kv.fetch",
+            "1.0",
+            {
+                "source_control_endpoint": source_uri,  # tcp://<source-ip>:17771
+                "block_hashes": list(prefix_hashes),
+            },
+        )
+    ],
+)
 stream = engine.generate(prompt, sampling_params, request_id, kv_hints=hint)
 ```
 
@@ -163,58 +161,30 @@ Failed loads enter vLLM's recompute path. A remote hit never establishes a
 local Guard residency. The legacy per-rank port layout remains local-only
 for request hints.
 
-## Validate deployment and recovery
+## Worker recovery
 
-Use a fresh Linux environment with the pinned vLLM 0.35.0 source and NIXL.
-Set `VLLM_SOURCE_ROOT` to the checkout containing the `vllm/` directory.
-From the repository root run the following commands.
-
-```bash
-bash examples/guard_direct/validation/check.sh
-KVCR_FT_PAGE=3503040 bash examples/guard_direct/validation/ft_helpers/run.sh
-```
-
-The first suite uses simulated GPU transfers. The second uses real NIXL on
-loopback. It also runs vLLM 0.35 scheduler request construction and prefix
-lookup against the Direct manager with host buffers and a simulated local
-exchange. It starts disposable workers and kills its own test child between
-a physical write and journal publication. The published block must remain
-readable and the unpublished block must miss. Use isolated test machines
-for the separate cross-host tests. Run the following on both hosts from
-the repository root with the same two peer addresses and the rank map
-above. Leave the private ports free. The GPU test launches fresh services,
-so unset any previous service configuration first.
+By default the launcher owns the service. For warm worker recovery,
+supervise it separately with the same model command and environment.
+Set `DIRECT_GUARD_DIR` to a private shared tmpfs directory,
+`DIRECT_MODEL_REVISION` to the immutable checkpoint ID and
+`DIRECT_PAGE_BYTES` to the measured packed page size. Start the
+service first and wait for its socket before starting the workers.
 
 ```bash
-unset DIRECT_GUARD_DIR DIRECT_INSTANCE_HOST DIRECT_PRIVATE_BASE
-helpers=examples/guard_direct/validation/ft_helpers
-# Run the first command on the source. After GPU_SOURCE_READY run the
-# second command on the destination. Set SRC and DST to routable IPv4s.
-python3 -Bu "$helpers/gpu_request.py" source "$SRC:21710" "$DST:21710" --tp 4
-python3 -Bu "$helpers/gpu_request.py" target "$SRC:21710" "$DST:21710" --tp 4
+python3 examples/guard_direct/run.py --guard-service -- "${vllm_command[@]}"
+python3 examples/guard_direct/run.py -- "${vllm_command[@]}"
 ```
 
-Require `GPU_REQUEST_PASS` on both hosts and check each GPU's byte counts.
-The test first fetches an entirely remote prefix. It then places half
-the prefix locally, restores the mixed prefix, and checks source eviction.
-No model or predictor is involved.
+Restart only the second command after worker loss. The restarted scheduler
+waits for committed inventory from every owner and confirms hits with them.
+Service loss requires a cold restart. In-flight requests and lost host
+contents cannot be recovered. Changing the code, model or layout requires
+a fresh service and empty pools. Keep control ports on a trusted network.
 
-For host-buffer RDMA checks, use `UCX_TLS=rc,self,cuda_copy` and set
-`UCX_NET_DEVICES` to a local RDMA device with connectivity to the peer.
-Set `TMPDIR=/dev/shm` and `KVCR_FT_PAGE=3503040` for the GLM page size.
-Use the same role and address arguments for each script in turn.
+## Tests
 
-* `request_rdma.py` starts source first. Allow an extra test-only barrier
-  on source port + TP + 1. This checks request fetch before and after a
-  writer crash, including a missing uncommitted row.
-* `rdma.py` starts target first. This checks independent prefetch and
-  acknowledgment across promoted owners.
-
-The external KVCR service must outlive the vLLM workers for recovery.
-After worker loss, replacement workers receive the committed local inventory.
-The restarted scheduler waits for an inventory from every rank and verifies
-hits with the owners. The service does not restore in-flight requests or
-provide replication across hosts. Keep both peers on the same protocol,
-TP width and cache layout. Independent router hints use the standard
-envelope. Native shard messages add the KVCRsh01 header. The public control
-port is for use in a trusted network.
+Run `python3 -m pytest -q tests/unit` from the repository root with KVCR
+and the development dependencies installed. NumPy enables the layout test.
+The GPU smoke and restore microbenchmark are available through
+`run.py --smoke` and `run.py --bench`. The [validation branch](https://github.com/Flasew/kvcr/tree/guard-direct/validation/tests/direct)
+adds the vLLM test doubles, multi-process NIXL and two-host RDMA checks.

@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """One stable service address, with an internal channel per pool owner."""
 
 from __future__ import annotations
@@ -17,20 +18,39 @@ MAGIC = b"KVCRsh01"
 MAX_CONTROL_BYTES = 64 << 20
 
 
+def _validate_guard_count(guard_count: int) -> None:
+    if type(guard_count) is not int or not 1 <= guard_count <= 256:
+        raise ValueError("Invalid Guard count")
+
+
+def shard_for_hash(block_hash: int, guard_count: int) -> int:
+    """Map an unsigned 64-bit router hash to its Guard on every peer."""
+    _validate_guard_count(guard_count)
+    if type(block_hash) is not int or not 0 <= block_hash < 1 << 64:
+        raise ValueError("Invalid block hash")
+    return block_hash % guard_count
+
+
 @dataclass(frozen=True)
 class InstanceEndpoint:
+    """A public control address and a range of private loopback listeners."""
+
     host: str
     port: int
     private_base: int
     guard_count: int
 
     def __post_init__(self) -> None:
-        addr = ipaddress.IPv4Address(self.host)
-        if not isinstance(self.host, str) or addr.is_unspecified or addr.is_multicast or addr.is_reserved:
+        if not isinstance(self.host, str):
             raise ValueError("Use a concrete IPv4 unicast address")
-        if type(self.guard_count) is not int or not 1 <= self.guard_count <= 256:
-            raise ValueError("Invalid Guard count")
-        if any(type(p) is not int or not 1 <= p <= 65535 for p in (self.port, self.private_base)):
+        addr = ipaddress.IPv4Address(self.host)
+        if addr.is_unspecified or addr.is_multicast or addr.is_reserved:
+            raise ValueError("Use a concrete IPv4 unicast address")
+        _validate_guard_count(self.guard_count)
+        if any(
+            type(p) is not int or not 1 <= p <= 65535
+            for p in (self.port, self.private_base)
+        ):
             raise ValueError("Invalid control port")
         end = self.private_base + self.guard_count
         if end > 65536 or self.private_base <= self.port < end:
@@ -60,9 +80,13 @@ class ShardChannel(ZmqPeerControlChannel):
         # Borrow the fd for validation. Ownership transfers only on success.
         borrowed = socket.socket(fileno=listener_fd)
         try:
-            if (borrowed.family != socket.AF_INET
-                    or borrowed.getsockname() != self.control_bind_address()
-                    or not borrowed.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN)):
+            if (
+                borrowed.family != socket.AF_INET
+                or borrowed.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE)
+                != socket.SOCK_STREAM
+                or borrowed.getsockname() != self.control_bind_address()
+                or not borrowed.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN)
+            ):
                 raise ValueError("Wrong private control listener")
         finally:
             borrowed.detach()
@@ -70,7 +94,9 @@ class ShardChannel(ZmqPeerControlChannel):
         self.endpoint = self.instance.uri
 
     @classmethod
-    def standby(cls, instance: InstanceEndpoint, rank: int, listener: socket.socket) -> ShardChannel:
+    def standby(
+        cls, instance: InstanceEndpoint, rank: int, listener: socket.socket
+    ) -> ShardChannel:
         channel = cls(instance, rank)
         fd = listener.detach()
         try:

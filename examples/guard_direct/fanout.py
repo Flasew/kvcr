@@ -6,7 +6,7 @@ import hashlib
 import os
 from datetime import timedelta
 
-from .ownership import owner
+from .placement import owner
 
 
 class Fanout:
@@ -35,7 +35,9 @@ class Fanout:
         # Initialize the communicator and reserve bounded scratch before the
         # first request. Both tensors remain on the exchange stream for life.
         with torch.cuda.stream(self.stream), torch.inference_mode():
-            self.scratch = self.rows.new_empty((self.tp_size * self.CHUNK, self.rows.shape[1]))
+            self.scratch = self.rows.new_empty(
+                (self.tp_size * self.CHUNK, self.rows.shape[1])
+            )
             self.send = self.rows.new_zeros((self.CHUNK, self.rows.shape[1]))
             self.group._allgather_base(self.scratch, self.send).wait()
             # Exercise the indexing kernels on private scratch only.

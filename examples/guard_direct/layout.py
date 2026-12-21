@@ -1,8 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-# Adapted from hxieustc/vllm guard_direct/layout.py for 0.35 DevicePointers.
-"""Register GLM's live, unpadded GPU pages and validate vLLM's pointer vectors."""
+# Adapted from hxieustc/vllm guard_direct/layout.py for vLLM DevicePointers.
+"""Validate vLLM device pointers, register live GPU pages and fence native writes."""
 
+import ctypes
 import json
 import os
 import time
@@ -10,7 +11,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .topology import from_config
+from .placement import from_config
 
 
 class PackedLayout:
@@ -21,7 +22,7 @@ class PackedLayout:
                 "Expected one full-attention group with one block per chunk"
             )
         if len(caches.group_data_refs) != 1 or not caches.group_data_refs[0]:
-            raise ValueError("Unexpected GLM group references")
+            raise ValueError("Unexpected group references")
         single = getattr(config, "extra_config", {}).get("direct_mla_single", False)
         if single and (
             len(caches.tensors) != 1
@@ -31,6 +32,7 @@ class PackedLayout:
             raise ValueError("Single-copy Guard requires one packed tensor")
         self.caches = caches
         self.group_ids = (config.groups[0].group_id,)
+        self.group_suffix = self.group_ids[0].to_bytes(4, "big")
         self.device_index = int(caches.tensors[0].tensor.device.index)
         self.count = int(caches.tensors[0].tensor.shape[0])
         self.regions = []
@@ -46,14 +48,14 @@ class PackedLayout:
                 or not 0 < size <= int(tensor.shape[1])
                 or tensor.stride(0) < size
                 or tensor.stride(1) != 1
-                # 0.35 can attach an optional canonical map even when
+                # vLLM can attach an optional canonical map even when
                 # canonical_layout=False. We always copy each local page.
                 or (
                     ref.mapping is not None
                     and ref.mapping.local_page_size_bytes != size
                 )
             ):
-                raise ValueError("Unsupported GLM cache geometry or canonical mapping")
+                raise ValueError("Unsupported cache geometry or canonical mapping")
             if single and (
                 ref.mapping is not None
                 or size != int(tensor.shape[1])
@@ -103,17 +105,14 @@ class PackedLayout:
         if (
             not count
             or len(set(keys)) != count
-            or any(
-                len(k) < 5 or int.from_bytes(k[-4:], "big") != self.group_ids[0]
-                for k in keys
-            )
+            or any(len(k) < 5 or not k.endswith(self.group_suffix) for k in keys)
         ):
-            raise ValueError("Unexpected or duplicate GLM key")
+            raise ValueError("Unexpected or duplicate key")
         if gpu_spec.group_block_counts != (
             count,
         ) or gpu_spec.group_data_ref_counts != (len(self.regions),):
-            raise ValueError("GPU page count does not match GLM descriptors")
-        # 0.35 flattens pointers in [reference, block] order. Check every
+            raise ValueError("GPU page count does not match descriptors")
+        # vLLM flattens pointers in [reference, block] order. Check every
         # pointer, including aliases and row strides, before indexing NIXL.
         ptrs = gpu_spec.ptrs.reshape(len(self.regions), count)
         sizes = gpu_spec.sizes.reshape(ptrs.shape)
@@ -121,9 +120,63 @@ class PackedLayout:
         if np.any(ids == 0) or np.any(ids >= self.count):
             raise ValueError("GPU block is null or outside the registered tensor")
         if not np.all(sizes == self.sizes[:, None]):
-            raise ValueError("Unexpected GLM page length")
+            raise ValueError("Unexpected page length")
         if not np.array_equal(
             ptrs, self.addresses[:, None] + self.strides[:, None] * ids
         ):
             raise ValueError("GPU pointers span different blocks within a key")
         return dict(zip(keys, ids.tolist(), strict=True))
+
+
+class GPUVisibility:
+    """Enforce write visibility for the GPU owner after native DMA completes."""
+
+    # cuda.h CU_DEVICE_ATTRIBUTE_* and CU_FLUSH_GPU_DIRECT_RDMA_WRITES_*.
+    _ORDERING = 118
+    _FLUSH_OPTIONS = 117
+    _HOST_FLUSH = 1
+    _TO_OWNER = 100
+
+    def __init__(self, ordering, options, flush):
+        self.ordering = int(ordering)
+        self.options = int(options)
+        self._flush = flush
+        if self.ordering < self._TO_OWNER and not self.options & self._HOST_FLUSH:
+            raise RuntimeError("GPU cannot prove owner visibility for GPUDirect writes")
+
+    @classmethod
+    def for_device(cls, ordinal):
+        library = ctypes.CDLL("libcuda.so.1")
+        get = library.cuDeviceGetAttribute
+        get.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int]
+        get.restype = ctypes.c_int
+
+        def attribute(number):
+            value = ctypes.c_int()
+            code = get(ctypes.byref(value), number, int(ordinal))
+            if code:
+                raise RuntimeError(f"cuDeviceGetAttribute({number}) failed: {code}")
+            return value.value
+
+        def flush():
+            function = library.cuFlushGPUDirectRDMAWrites
+            function.argtypes = [ctypes.c_int, ctypes.c_int]
+            function.restype = ctypes.c_int
+            code = function(0, cls._TO_OWNER)  # CURRENT_CTX
+            if code:
+                raise RuntimeError(f"cuFlushGPUDirectRDMAWrites failed: {code}")
+
+        return cls(attribute(cls._ORDERING), attribute(cls._FLUSH_OPTIONS), flush)
+
+    def complete_reads(self):
+        if self.ordering < self._TO_OWNER:
+            self._flush()
+
+    def proof(self):
+        return dict(
+            gpudirect_write_ordering=self.ordering,
+            gpudirect_flush_options=self.options,
+            visibility="native_owner_ordering"
+            if self.ordering >= self._TO_OWNER
+            else "cuFlushGPUDirectRDMAWrites_TO_OWNER",
+        )

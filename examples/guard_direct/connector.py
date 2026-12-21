@@ -9,8 +9,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
     OffloadingConnector,
 )
 
-from vllm.v1.kv_offload.base import LookupResult
-
 
 class _LocalPrefix:
     """Fast read-only pass over *existing* replies in the scheduler step.
@@ -28,11 +26,16 @@ class _LocalPrefix:
         self.report("start")
 
     def report(self, phase):
-        print("DIRECT_BATCH_LOOKUP", json.dumps(dict(
-            phase=phase, calls=self.calls, fast_keys=self.fast_keys,
-            hit_walks=self.hit_walks, pending_walks=self.pending_walks,
-            expired=self.expired, native_suffixes=self.native_suffixes,
-        )), flush=True)
+        counters = dict(
+            phase=phase,
+            calls=self.calls,
+            fast_keys=self.fast_keys,
+            hit_walks=self.hit_walks,
+            pending_walks=self.pending_walks,
+            expired=self.expired,
+            native_suffixes=self.native_suffixes,
+        )
+        print("DIRECT_BATCH_LOOKUP", json.dumps(counters), flush=True)
 
     def __call__(self, keys, req_context, req, group_config, start_chunk_idx):
         self.calls += 1
@@ -41,49 +44,17 @@ class _LocalPrefix:
         s = self.scheduler
         m = s.manager
         events = s._events_tracker.self_describing_enabled
-        if (
-            type(keys) is not list or len(keys) < 2
-            or req_context.kv_hints is not None
-            or not m._inventory_gate or m.config.enable_kv_cache_events != events
-        ):
-            return self.native(keys, req_context, req, group_config, start_chunk_idx)
-        state = m._requests.get(req_context.req_id)
-        if state is None or state.hint is not None or state.hint_scope is not None:
+        state = m.local_prefix_state(keys, req_context, events)
+        if state is None:
             return self.native(keys, req_context, req, group_config, start_chunk_idx)
 
-        # Keep the real first lookup, including its once-per-step mailbox
-        # drain, retirements, expirations, queueing and request bounds.
-        first = m.lookup(keys[0], req_context)
-        if first is LookupResult.MISS:
-            return 0
-        pending = first is LookupResult.RETRY
-        # Dynamo needs the same ordered per-hit metadata as vLLM's native
-        # walker. Delay callbacks until validation so a replay cannot duplicate
-        # them. RETRY is not a hit, but later confirmed keys still count.
-        event_indices = ([] if pending else [0]) if events else None
-        epoch = m._epoch
-        ready, statuses = m._local_ready, state.statuses
-        misses, inflight, queued = state.misses, state.inflight, state.queued
-        n = 1
-        for i in range(1, len(keys)):
-            key = keys[i]
-            if key in misses or key not in ready:
-                break
-            pair = statuses.get(key)
-            if pair != ("HIT", "LOCAL_G2"):
-                if pair is not None or (key not in inflight and key not in queued):
-                    break
-                pending = True
-            elif event_indices is not None:
-                event_indices.append(i)
-            n += 1
-
-        # m._drain is not run mid-prefix. A single conservative deadline
-        # covers every observed key. Replay natively if it expired while
-        # scanning. No effects were applied to the speculative suffix.
-        if m._epoch != epoch or (statuses and m._clock() >= state.observations_expire_at):
+        prefix = m.scan_local_prefix(state, keys, req_context, events)
+        if prefix is None:
             self.expired += 1
             return self.native(keys, req_context, req, group_config, start_chunk_idx)
+        n, pending, event_indices = prefix
+        if n == 0:
+            return 0
         if event_indices is not None:
             record = s._events_tracker.record_lookup
             for i in event_indices:
@@ -93,7 +64,9 @@ class _LocalPrefix:
             # Includes the first possible miss, any new/unconfirmed key,
             # FETCHING, nonlocal tiers and all remaining query side effects.
             self.native_suffixes += 1
-            tail = self.native(keys[n:], req_context, req, group_config, start_chunk_idx + n)
+            tail = self.native(
+                keys[n:], req_context, req, group_config, start_chunk_idx + n
+            )
             if tail is None:
                 return None
             n += tail
@@ -112,7 +85,10 @@ class KVCRDirectGuardConnector(OffloadingConnector):
         self.ahead = None
         self.ahead_requests = set()
         self._batch_lookup = None
-        if self.connector_scheduler is not None and os.getenv("DIRECT_BATCH_LOOKUP") == "1":
+        if (
+            self.connector_scheduler is not None
+            and os.getenv("DIRECT_BATCH_LOOKUP") == "1"
+        ):
             self._batch_lookup = _LocalPrefix(self.connector_scheduler)
             self.connector_scheduler._maximal_prefix_lookup = self._batch_lookup
 
@@ -126,7 +102,7 @@ class KVCRDirectGuardConnector(OffloadingConnector):
         super().bind_kv_cache_manager(kv_cache_manager)
         if os.getenv("DIRECT_MLA_PREFETCH") == "1":
             from .ahead import CyclicPrefetch
-            from .topology import launched_size
+            from .placement import launched_size
 
             cfg = self.scheduler.config
             if (
@@ -169,10 +145,11 @@ class KVCRDirectGuardConnector(OffloadingConnector):
         result = super().get_transfer_results(finished_req_ids)
         # Internal jobs still contribute all TP status votes and their
         # transfer stats. They are never user-visible waiting requests.
-        internal = self.ahead_requests.intersection(result.finished_recving)
-        result.finished_recving.difference_update(internal)
-        result.failed_recving.difference_update(internal)
-        self.ahead_requests.difference_update(internal)
+        if self.ahead_requests:
+            internal = self.ahead_requests.intersection(result.finished_recving)
+            result.finished_recving.difference_update(internal)
+            result.failed_recving.difference_update(internal)
+            self.ahead_requests.difference_update(internal)
         return result
 
     @classmethod
@@ -197,14 +174,15 @@ class KVCRDirectGuardConnector(OffloadingConnector):
         # vLLM 0.35 waits for sync jobs here and keeps async destinations
         # reserved until all ranks report finished_recving.
         jobs = self._connector_metadata.load_jobs
-        speculative = {i for i, job in jobs.items() if job.src_spec.prefetch}
-        if speculative:
-            self.ahead_requests.update(jobs[i].req_id for i in speculative)
+        for job in jobs.values():
+            if job.src_spec.prefetch:
+                self.ahead_requests.add(job.req_id)
         super().start_load_kv(forward_context, **kwargs)
-        jobs = jobs.keys() - speculative
         if jobs:
             worker = self.connector_worker.worker
             if worker.actor.single and not worker.overlap_nixl:
                 # NCCL fanout must stay ordered with model collectives.
                 # NIXL uses an independent agent and a peer completion barrier.
-                worker.wait(set(jobs))
+                demand = {i for i, job in jobs.items() if not job.src_spec.prefetch}
+                if demand:
+                    worker.wait(demand)
