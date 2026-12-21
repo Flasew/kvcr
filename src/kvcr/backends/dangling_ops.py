@@ -74,6 +74,7 @@ class _DanglingOps:
             and self._backend._kvcr._clock() >= cast(float, status.cancel_deadline)
         ):
             status.abandoned = True
+            op.uncertain = True
             self.report_source(op, "uncertain")
             self._backend._progress_outbound.append(replace(op))
         return result
@@ -89,10 +90,14 @@ class _DanglingOps:
         if local is not None:
             local._pools.finish_partial_reads(op.op_id, success=op.success)
         if status is not None and op.local_sources:
-            local._pools.release_readers(
-                op.source_keys, op.local_sources, success=op.success
-            )
-            op.local_sources = ()
+            if status.abandoned:
+                # Retain the slot through the owner's quiescence callback.
+                self._backend._sources._uncertain_readers[op.op_id] = op
+            else:
+                local._pools.release_readers(
+                    op.source_keys, op.local_sources, success=op.success
+                )
+                op.local_sources = ()
         if status is not None and status.abandoned:
             self.report_source(op, "quiesced")
 
@@ -210,7 +215,7 @@ class _DanglingOps:
         expected = op.source_incarnation
         if expected and payload.dead_incarnation == expected:
             # Guard verifies death of this process, not just an expired heartbeat.
-            self.sources[endpoint] = incarnation
+            self._backend._record_source(endpoint, incarnation)
             self._backend._refused_writes[("target", handle)] = {
                 "success": False,
                 "reason": Reason.SOURCE_RESTARTED.value,
