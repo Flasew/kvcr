@@ -95,6 +95,7 @@ class _LocalDramResidency(msgspec.Struct, gc=False, eq=False):
     _pool_counts: tuple[tuple[str, int], ...] | None = None
     _cached_size: int | None = None
     source_readers: int = 0  # Includes completed reads awaiting access accounting.
+    source_generation: int = 0  # Assigned at publication under _SourceState.lock.
 
     def __post_init__(self) -> None:
         self.slots = tuple(self.slots)
@@ -188,6 +189,7 @@ class _SourceState:
         self.lock = threading.Lock()
         # None keeps allocated, unpublished keys on the caller's preparation path.
         self.index: dict[BlockKey, _LocalDramResidency | None] = {}
+        self.export_sequence = 0
         self.active: dict[BlockKey, _LocalDramResidency] = {}
         # Active partial reads protect MOVE admission. Successful completions
         # share one idle deadline per key, independent of the number of peers.
@@ -207,10 +209,13 @@ class _SourceState:
             self.partials_by_op[op_id] = new
         self.partial_readers.update(new.keys())
 
-    def withdraw(self, key: BlockKey) -> None:
-        """Close admission and discard this copy's deadline before replacement."""
-        self.index.pop(key, None)
+    def withdraw(self, key: BlockKey, *, pending: bool = False) -> None:
+        """Close admission under lock, version the export and retire its deadline."""
+        if self.index.pop(key, None) is not None:
+            self.export_sequence += 1
         self.read_grace.pop(key, None)
+        if pending:
+            self.index[key] = None
 
 
 class _LocalDramPools:
@@ -289,8 +294,9 @@ class _LocalDramPools:
             return state.operations
 
     def _mark_source_pending(self, key: BlockKey) -> None:
-        with self._source_state.lock:
-            self._source_state.index[key] = None
+        state = self._source_state
+        with state.lock:
+            state.withdraw(key, pending=True)
 
     def _publish_source(
         self,
@@ -315,7 +321,44 @@ class _LocalDramPools:
         with state.lock:
             if refs is not None:
                 residency.refs = refs
+            state.export_sequence += 1
+            residency.source_generation = state.export_sequence
             state.index[key] = residency
+
+    def probe_export_subset(
+        self, keys: tuple[BlockKey, ...], key_layout: tuple[str, ...]
+    ) -> tuple[list[bool], list[int | None], int] | None:
+        """Snapshot full-pool publications without waiting for or claiming a reader."""
+        state = self._source_state
+        if not state.lock.acquire(blocking=False):
+            return None
+        try:
+            generations = []
+            for key in keys:
+                entry = state.index.get(key)
+                available = (
+                    entry is not None
+                    and entry.state is _LocalDramState.READY
+                    and not entry.retire_on_release
+                    and not entry.pending_labels
+                    and entry.key_layout == key_layout
+                    and entry.layout == key_layout
+                    and isinstance(entry.refs, tuple)
+                    and len(entry.refs) == len(key_layout)
+                    and all(
+                        ref is not None and not ref.framework and ref.label == label
+                        for ref, label in zip(entry.refs, key_layout)
+                    )
+                    and entry.source_generation > 0
+                )
+                generations.append(entry.source_generation if available else None)
+            return (
+                [g is not None for g in generations],
+                generations,
+                state.export_sequence,
+            )
+        finally:
+            state.lock.release()
 
     def acquire_readers(
         self,
@@ -699,7 +742,7 @@ class _LocalDramPools:
                     continue
                 residency.retire_on_release = True
                 if key in state.index:
-                    state.index[key] = None
+                    state.withdraw(key, pending=True)
         if retry_waiters:
             self._resume_capacity_waiters()
 

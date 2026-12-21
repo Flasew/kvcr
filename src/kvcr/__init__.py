@@ -20,6 +20,7 @@ from .runtime.control_channels import (
     KVCRSocketError,
     ZmqPeerControlChannel,
 )
+from .runtime.instance import InstanceEndpoint, ShardChannel, shard_for_hash
 from .service.protocol import (
     KVCRClient,
     KVCRPoolHold,
@@ -32,6 +33,7 @@ __all__ = [
     "TRANSFER_BLOCKS_METRIC",
     "TRANSFER_BYTES_METRIC",
     "UNSERVED_BLOCKS_METRIC",
+    "InstanceEndpoint",
     "KVCRBindings",
     "KVCRClient",
     "KVCRMsgFramingError",
@@ -41,5 +43,7 @@ __all__ = [
     "ROUTER_HINT_CAPABILITIES",
     "ROUTER_HINT_KEY",
     "KVCRSocketError",
+    "ShardChannel",
     "ZmqPeerControlChannel",
+    "shard_for_hash",
 ]

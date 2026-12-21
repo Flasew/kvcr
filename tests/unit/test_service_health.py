@@ -148,7 +148,15 @@ def test_health_tracks_progress_during_preparation_and_promotion(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "failure", ["accept_loop", "guard_loop", "guard_failure", "dead_guard", "shutdown"]
+    "failure",
+    [
+        "accept_loop",
+        "router_loop",
+        "guard_loop",
+        "guard_failure",
+        "dead_guard",
+        "shutdown",
+    ],
 )
 def test_health_fails_closed_without_waiting_on_guard(failure):
     # State snapshots, without racing the live loops that update progress clocks.
@@ -161,12 +169,15 @@ def test_health_fails_closed_without_waiting_on_guard(failure):
     )
     service = object.__new__(_KVCRService)
     service._closed = False
+    service._router = None
     service._server = SimpleNamespace(_fatal_error=None, _last_progress=now)
     service._registry = SimpleNamespace(
         _refusing=threading.Event(), _guards={0: guard}, _guard_count=1
     )
     if failure == "accept_loop":
         service._server._last_progress = now - 31
+    elif failure == "router_loop":
+        service._router = SimpleNamespace(last_progress=now - 31)
     elif failure == "guard_loop":
         guard._last_progress = now - 31
     elif failure == "guard_failure":

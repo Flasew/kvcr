@@ -231,7 +231,7 @@ uv run kvcr-service \
   --compatibility-digest example-model-layout
 ```
 
-The five flags above are required. Logging, heartbeat fencing, Guard startup timeout, and HTTP health options are optional.
+The five flags above are required. Logging, heartbeat fencing, Guard startup timeout, shared control, and HTTP health options are optional.
 
 When loading a wheel through `PYTHONPATH` without installing it, use `python3 -m kvcr.service.server` with the same flags.
 
@@ -248,6 +248,10 @@ Use readiness probes for a Guard sidecar. Do not configure automatic sidecar-onl
 | `--socket-path` | Unix socket the workers connect to |
 | `--pool-dir` | Writable directory holding the pool files |
 | `--guard-count` | Number of Guard-owned pool groups available by index |
+| `--instance-host` | Opt into one shared peer control endpoint on this local unicast IPv4 address |
+| `--instance-port` | Shared control port, default 17771 |
+| `--private-base` | First of `--guard-count` consecutive loopback ports, default 27771 |
+| `--rank-local` | Each Guard stores a separate slice of every logical block. Requires `--instance-host` |
 | `--pool-sizes-gb` | Comma-separated usable sizes of the ordered pools in every group |
 | `--compatibility-digest` | Exact digest every claimant must provide |
 | `--heartbeat-timeout-ms` | Opt in to Guard promotion after a missed heartbeat; omitted means pidfd-only detection. Workers send heartbeats every 50 ms; minimum timeout is 1000 ms. |
@@ -267,6 +271,23 @@ A worker calls `KVCRClient.claim(guard_index, pool_layouts, compatibility_digest
 The compatibility digest must match the service and change whenever the KV layout changes. A group's first claim fixes its ordered pool layout and, when G3 is configured, its ordered paths, per-file capacity, backend and options, and remote framework DRAM backend. Later mismatches are refused; changing the layout requires restarting the service, which recreates the groups.
 
 Pool mappings and the `KVCRPoolHold` must not be used by forked children; create the shareable framework-control listener after the final fork. The service requires `pidfd_open` (Linux 5.3+). On kernels without `SO_PEERPIDFD`, the worker passes its own pidfd over the claim socket. The service fences each group by the claimant's pidfd until process exit. Closing the claim socket, including across exec, does not release a live claimant's lease. `KVCRPoolHold.release()` unmaps the group locally, explicitly releases the lease, and waits for acknowledgement.
+
+#### One peer control endpoint for multiple Guards
+
+Set `--instance-host` to the address peers should use. The service reserves each Guard's loopback listener before opening the public port. The service and workers must share a network namespace. Use separate port ranges for multiple services in one namespace. If the shared router stalls, both health probes return 503.
+
+Each worker passes `ShardChannel(instance, rank)` as `KVCRBindings.framework_control`, with the same rank as `KVCRGuardConfig.guard_index`. Construct `instance` with `InstanceEndpoint(host, port, private_base, guard_count)` from the service flags. Advertise `instance.uri` to peers. These classes and `shard_for_hash` are available from `kvcr`.
+
+All peers must use the same Guard count, placement mode and per-rank KV layout. The service routes native control messages to the matching rank even after Guard promotion. KV bytes travel directly between peers.
+
+- **Whole blocks (default).** Place each complete block on `shard_for_hash(router_hash, guard_count)` using its unsigned 64-bit router hash.
+- **Sharded blocks.** Pass `--rank-local` to the service and `rank_local=True` to `InstanceEndpoint` in each worker. Each rank stores its own slice under the same full key. A worker fetches from the peer with the same rank. The framework must confirm all required slices before advertising a block or consuming it as a hit.
+
+For sharded blocks, include the placement mode, Guard count and rank mapping in the compatibility digest. `ShardChannel` supplies the width automatically when claiming a pool. A low-level `KVCRClient.claim` caller must pass `rank_local_width=guard_count`. The service rejects a different placement mode or sharded width before handing over a pool. The peer protocol checks mode and width. It assumes matching head order and does not redistribute slices across different tensor-parallel layouts.
+
+For request-scoped `kv.fetch` and `kv.evict_on_fetch`, call `kvcr.hints.partition.request_hints(envelope, guard_count, rank_local=instance.rank_local)`. Submit the resulting dictionaries to each worker's `submit_hint` API in order, even for workers with no blocks in the batch. This preserves fetch replacement and revocation across ranks.
+
+Independent `kv.prefetch`, `kv.move`, `kv.invalidate` and `kv.no_retain` actions can accompany a request or arrive directly at the shared listener. They reach each named block's owner in whole-block mode and every rank in sharded mode. Each worker applies its actions independently. An incomplete transfer can leave some slices missing, so a single rank's success cannot establish a complete hit.
 
 #### Crash recovery
 

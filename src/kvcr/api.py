@@ -83,9 +83,13 @@ class KVCRBindings(msgspec.Struct, frozen=True):
     stats_factory: Callable[[], TelemetryStats] | None = None
     policy: "KVCachePolicy | None" = None
 
-    # Resilience and transfer lifecycle events (logged by default), and poll scheduling.
+    # Resilience events (defaults to logging) and non-blocking owner-poll scheduling.
     on_resilience_event: Callable[[Exception], None] | None = None
     schedule_poll: Callable[[], None] | None = None
+
+    # Seed the replacement framework's private presence filter once, before
+    # progress starts. Do not advertise these keys as fresh router stores.
+    recovered_local_keys: Callable[[list[BlockKey]], None] | None = None
 
 
 class KVCR:
@@ -118,6 +122,14 @@ class KVCR:
                     config, bindings, backend_configs, claimed
                 )
                 _recovery.adopt_claimed_pool(core, claimed)
+                if bindings.recovered_local_keys is not None:
+                    local = [
+                        key
+                        for key, record in core._block_record_map.items()
+                        if record.local_dram is not None
+                    ]
+                    if local:
+                        bindings.recovered_local_keys(local)
             core.start()
             _recovery.commit_claimed_pool(claimed)
         except BaseException as exc:
@@ -166,6 +178,31 @@ class KVCR:
     ) -> list[tuple[QueryStatus, CacheTier | None]]:
         """Return the best currently known status and tier for each key."""
         return self._core.query(keys, request_id)
+
+    def query_ready(
+        self,
+        keys: Collection[BlockKey],
+        request_id: str,
+        *,
+        timeout_ms: int = 5000,
+    ) -> list[tuple[QueryStatus, CacheTier | None]]:
+        """Nonblocking full-pool Guard READY observation, not a residency lease.
+
+        FETCHING means pending. Remote FETCHABLE requires source confirmation.
+        Legacy query() remains advisory. Poll again for completion and use
+        query_ready_observations() to expire external status caches.
+        """
+        return self._core.query_ready(keys, request_id, timeout_ms=timeout_ms)
+
+    def query_ready_observations(
+        self, keys: Collection[BlockKey], request_id: str
+    ) -> list[dict | None]:
+        """Target-clock validity/identity for remote observations, in key order.
+
+        None means no current observation. valid_until_monotonic bounds external
+        caches. A positive snapshot never guarantees a later GET claim.
+        """
+        return self._core.query_ready_observations(keys, request_id)
 
     def align_sequence(
         self, ordered_keys: list[BlockKey], use_current_time: bool = False

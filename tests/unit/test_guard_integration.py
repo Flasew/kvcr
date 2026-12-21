@@ -31,7 +31,14 @@ from _kvcr_test_utils import (
     free_port,
 )
 
-from kvcr import KVCR, KVCRBindings, KVCRClient
+from kvcr import (
+    KVCR,
+    InstanceEndpoint,
+    KVCRBindings,
+    KVCRClient,
+    KVCRServiceError,
+    ShardChannel,
+)
 from kvcr.backends.local_dram_pools import _LocalDramResidency, _LocalDramState
 from kvcr.config import (
     G3Options,
@@ -43,6 +50,7 @@ from kvcr.config import (
 from kvcr.runtime import progress as kvcr_progress
 from kvcr.runtime.control_channels import ZmqPeerControlChannel
 from kvcr.service.guard import _Guard
+from kvcr.service.instance_router import InstanceRouter
 from kvcr.service.recovery_journal import (
     RecoveryJournal,
     _recovery_frames,
@@ -127,6 +135,7 @@ def _make_kvcr(
     agent_name: str,
     *,
     agent: FakeNixlAgent | None = None,
+    instance: InstanceEndpoint | None = None,
     framework: "ctypes.Array | None" = None,
     pool_layouts: list[tuple[str, int]] | None = None,
 ) -> KVCR:
@@ -157,9 +166,9 @@ def _make_kvcr(
                 pinning.poll_pin_results,
                 pinning.release_pin,
                 key_adapter=_KEY_ADAPTER,
-                framework_control=ZmqPeerControlChannel(
-                    "127.0.0.1", int(control_port), "127.0.0.1"
-                ),
+                framework_control=ShardChannel(instance, 0)
+                if instance
+                else ZmqPeerControlChannel("127.0.0.1", int(control_port), "127.0.0.1"),
             ),
             KVCRBackendConfigs(
                 framework_regions=framework_regions,
@@ -202,7 +211,12 @@ def _deposit_two_blocks(
 
 
 def _primary_child(
-    socket_path: str, g3_path: str, control_port: str, mode: str
+    socket_path: str,
+    g3_path: str,
+    control_port: str,
+    mode: str,
+    public_port: str | None = None,
+    layout: str = "shared",
 ) -> None:
     """Claim the pool, deposit unless idle, then hold it -- stalled mid-write
     when asked -- until killed."""
@@ -211,7 +225,21 @@ def _primary_child(
     agent.state = "DONE"
     source = ctypes.create_string_buffer(slot_bytes)
     kvcr = _make_kvcr(
-        socket_path, g3_path, control_port, mode, agent=agent, framework=source
+        socket_path,
+        g3_path,
+        control_port,
+        mode,
+        agent=agent,
+        framework=source,
+        instance=InstanceEndpoint(
+            "127.0.0.1",
+            int(public_port),
+            int(control_port),
+            1,
+            rank_local=layout == "rank-local",
+        )
+        if public_port
+        else None,
     )
     if mode != "idle":
         spilled_key = BlockKey(b"spilled-b" if mode == "collision" else b"resident-a")
@@ -301,6 +329,7 @@ def live_service(
         if getattr(request, "param", 1) == 2
         else (page_size,)
     )
+    layout = getattr(request, "param", None)
     service = _KVCRService(
         tmp_path / "service.sock",
         pool_dir,
@@ -308,6 +337,11 @@ def live_service(
         pool_sizes_bytes=pool_sizes,
         journal_bytes=2 * page_size,
         compatibility_digest=_DIGEST,
+        instance=InstanceEndpoint(
+            "127.0.0.1", free_port(), free_port(), 1, rank_local=layout == "rank-local"
+        )
+        if layout in ("shared", "rank-local")
+        else None,
     )
     server_thread = threading.Thread(target=service.serve_forever)
     server_thread.start()
@@ -552,9 +586,29 @@ def test_two_pool_group_survives_guard_failover_and_reclaim(
         replacement.release()
 
 
+@pytest.mark.parametrize("live_service", ["shared", "rank-local"], indirect=True)
+def test_claim_requires_matching_primary_and_guard_layout(live_service):
+    service, _ = live_service
+    source = service._router.instance
+    client = KVCRClient(service.socket_path)
+    args = (0, [("", os.sysconf("SC_PAGE_SIZE"))], _DIGEST, source.private_address(0))
+    for wrong in (None, 1, 2):
+        if wrong != source.rank_local_width:
+            with pytest.raises(KVCRServiceError, match="rank layout"):
+                client.claim(*args, rank_local_width=wrong)
+    client.claim(*args, rank_local_width=source.rank_local_width).release()
+
+
 @pytest.mark.parametrize(
-    ("recovery", "late_promotion"),
-    [("kept", False), ("kept", True), ("given-up", True)],
+    ("live_service", "recovery", "late_promotion"),
+    [
+        (1, "kept", False),
+        (1, "kept", True),
+        (1, "given-up", True),
+        ("shared", "kept", True),
+        ("rank-local", "kept", True),
+    ],
+    indirect=["live_service"],
 )
 def test_request_timeout_during_promotion_then_retry_uses_guard(
     tmp_path: Path,
@@ -567,8 +621,10 @@ def test_request_timeout_during_promotion_then_retry_uses_guard(
     page_size = os.sysconf("SC_PAGE_SIZE")
     second_payload = b"B" * page_size
     g3_path = tmp_path / "g3.data"
-    primary_port = free_port()
-    source_endpoint = f"tcp://127.0.0.1:{primary_port}"
+    service, spawn = live_service
+    source = service._router.instance if service._router else None
+    primary_port = source.private_base if source else free_port()
+    source_endpoint = source.uri if source else f"tcp://127.0.0.1:{primary_port}"
     guard_agent = _FileBackedNixlAgent()
     promotion_started = threading.Event()
     continue_promotion = threading.Event()
@@ -590,17 +646,36 @@ def test_request_timeout_during_promotion_then_retry_uses_guard(
     monkeypatch.setattr(kvcr_progress, "nixl_agent_config", lambda **kwargs: kwargs)
     monkeypatch.setattr(kvcr_progress, "nixl_agent", guard_agent.create)
 
-    service, spawn = live_service
     target = None
+    router = None
+    failures = []
     try:
         # The stalled write must die with its process: only a SIGKILL mid-flight
         # leaves the journal the way a crashed primary would.
         child = spawn(
-            "_primary_child", service.socket_path, g3_path, primary_port, "stall"
+            "_primary_child",
+            service.socket_path,
+            g3_path,
+            primary_port,
+            "stall",
+            *(
+                [source.port, "rank-local" if source.rank_local else "shared"]
+                if source
+                else []
+            ),
         )
         _await_marker(child, "stable")
 
-        target_control = ZmqPeerControlChannel("127.0.0.1", free_port(), "127.0.0.1")
+        if source:
+            endpoint = InstanceEndpoint(
+                "127.0.0.1", free_port(), free_port(), 1, rank_local=source.rank_local
+            )
+            router = InstanceRouter(endpoint, failures.append)
+            target_control = ShardChannel(endpoint, 0)
+        else:
+            target_control = ZmqPeerControlChannel(
+                "127.0.0.1", free_port(), "127.0.0.1"
+            )
         target_agent = FakeNixlAgent(b"target-md")
         target_memory = ctypes.create_string_buffer(3 * page_size)
         target = _new_kvcr(
@@ -709,8 +784,11 @@ def test_request_timeout_during_promotion_then_retry_uses_guard(
         assert completed[0][1][key].success
     finally:
         continue_promotion.set()
+        if router is not None:
+            router.close()
         if target is not None:
             target.close()
+        assert not failures
 
 
 def test_replacement_primary_takes_the_cache_back_from_a_guard(

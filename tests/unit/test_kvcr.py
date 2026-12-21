@@ -468,7 +468,7 @@ def test_service_journal_is_attached_before_primary_start(
         "clear_recovery_snapshot",
         lambda _pool: events.append("clear"),
     )
-    primary_control = Mock()
+    primary_control = Mock(rank_local_width=4)
     primary_control.control_bind_address.return_value = ("127.0.0.1", 5555)
     primary_control.adopt_listener.side_effect = lambda fd: events.append(f"adopt:{fd}")
     g3_config = G3Options(
@@ -497,6 +497,7 @@ def test_service_journal_is_attached_before_primary_start(
         ("127.0.0.1", 5555),
         g3_config,
         "REMOTE",
+        rank_local_width=4,
     )
     assert constructor.call_args.args[1].framework_control is primary_control
     assert constructor.call_args.args[2].g3 is g3_config
