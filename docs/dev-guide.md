@@ -227,7 +227,7 @@ uv run kvcr-service \
   --compatibility-digest example-model-layout
 ```
 
-The five flags above are required. Logging, heartbeat fencing, Guard startup timeout, and HTTP health options are optional.
+The five flags above are required. Logging, heartbeat fencing, Guard startup timeout, shared control, and HTTP health options are optional.
 
 When loading a wheel through `PYTHONPATH` without installing it, use `python3 -m kvcr.service.server` with the same flags.
 
@@ -244,6 +244,9 @@ Use readiness probes for a Guard sidecar. Do not configure automatic sidecar-onl
 | `--socket-path` | Unix socket the workers connect to |
 | `--pool-dir` | Writable directory holding the pool files |
 | `--guard-count` | Number of Guard-owned pool groups available by index |
+| `--instance-host` | Opt into one shared peer control endpoint on this local unicast IPv4 address |
+| `--instance-port` | Shared control port, default 17771 |
+| `--private-base` | First of `--guard-count` consecutive loopback ports, default 27771 |
 | `--pool-sizes-gb` | Comma-separated usable sizes of the ordered pools in every group |
 | `--compatibility-digest` | Exact digest every claimant must provide |
 | `--heartbeat-timeout-ms` | Opt in to Guard promotion after a missed heartbeat; omitted means pidfd-only detection. Workers send heartbeats every 50 ms; minimum timeout is 1000 ms. |
@@ -263,6 +266,16 @@ A worker calls `KVCRClient.claim(guard_index, pool_layouts, compatibility_digest
 The compatibility digest must match the service and change whenever the KV layout changes. A group's first claim fixes its ordered pool layout and, when G3 is configured, its ordered paths, per-file capacity, backend and options, and remote framework DRAM backend. Later mismatches are refused; changing the layout requires restarting the service, which recreates the groups.
 
 Pool mappings and the `KVCRPoolHold` must not be used by forked children; create the shareable framework-control listener after the final fork. The service requires `pidfd_open` (Linux 5.3+). On kernels without `SO_PEERPIDFD`, the worker passes its own pidfd over the claim socket. The service fences each group by the claimant's pidfd until process exit. Closing the claim socket, including across exec, does not release a live claimant's lease. `KVCRPoolHold.release()` unmaps the group locally, explicitly releases the lease, and waits for acknowledgement.
+
+#### One peer control endpoint for multiple Guards
+
+Set `--instance-host` to the address peers should use. The service reserves each Guard's loopback listener before opening the public port. The service and workers must share a network namespace. Use separate port ranges for multiple services in one namespace. If the shared router stalls, both health probes return 503.
+
+Each worker passes `ShardChannel(instance, rank)` as `KVCRBindings.framework_control`, with the same rank as `KVCRGuardConfig.guard_index`. Construct `instance` with `InstanceEndpoint(host, port, private_base, guard_count)` from the service flags. Advertise `instance.uri` to peers. These classes and `shard_for_hash` are available from `kvcr`.
+
+All peers must use shared control and the same Guard count. Place each block on `shard_for_hash(router_hash, guard_count)` using its unsigned 64-bit router hash. The service partitions independent `kv.prefetch`, `kv.move`, `kv.invalidate` and `kv.no_retain` hints by this rule. Submit request-scoped `kv.fetch` and `kv.evict_on_fetch` through the owning worker's `submit_hint` API. Native peer messages go to the matching rank even after Guard promotion. Only control messages pass through the service. KV transfers still go directly between peers.
+
+For a request that can span multiple owners, `kvcr.hints.partition.request_hints(envelope, guard_count)` returns one dictionary per worker. Submit each dictionary in order, even for a worker with no blocks in the current batch. This preserves fetch replacement and revocation across shards. Independent actions in the same request go only to the owners of the named hashes. The shared listener also accepts independent actions directly.
 
 #### Crash recovery
 
