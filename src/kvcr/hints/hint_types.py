@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, ClassVar, Literal
 
 import msgspec
 
@@ -95,9 +95,15 @@ class HintType:
     ``ValueError(reason)``, which becomes the hint's rejection reason.
     ``handler_factory(core, dispatcher)`` builds the handler: ``core`` for
     backend access, ``dispatcher`` to ``report`` results.
+
+    Routing is opt-in. Fetches establish request scope on every rank.
+    Hash owners queue independent actions for the progress thread and run
+    inline actions immediately. Their parsers must validate the wire list
+    of uint64 hashes and expose them as ``hint.block_hashes``.
     """
 
     action_type: str
     version: str
     parse: _HintParser
     handler_factory: _HintHandlerFactory
+    route: Literal["fetch", "independent", "inline"] | None = None

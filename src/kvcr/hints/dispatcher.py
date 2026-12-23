@@ -46,12 +46,14 @@ KV_FETCH = HintType(
     "1.0",
     partial(_parse_payload, peer="source", hint_factory=_KVFetchHint),
     _FetchHintHandler,
+    route="fetch",
 )
 KV_EVICT_ON_FETCH = HintType(
     _KVEvictOnFetchHint.ACTION_TYPE,
     "1.0",
     partial(_parse_payload, peer="source", hint_factory=_KVEvictOnFetchHint),
     _FetchHintHandler,
+    route="fetch",
 )
 # Core builds the shared prefetch/move handler before the dispatcher.
 KV_PREFETCH = HintType(
@@ -59,24 +61,28 @@ KV_PREFETCH = HintType(
     "1.0",
     partial(_parse_payload, peer="destination", hint_factory=_KVPrefetchHint),
     lambda core, dispatcher: core._independent_hint_handler,
+    route="independent",
 )
 KV_MOVE = HintType(
     _KVMoveHint.ACTION_TYPE,
     "1.0",
     partial(_parse_payload, peer="destination", hint_factory=_KVMoveHint),
     lambda core, dispatcher: core._independent_hint_handler,
+    route="independent",
 )
 KV_NO_RETAIN = HintType(
     _KVNoRetainHint.ACTION_TYPE,
     "1.0",
     partial(_parse_payload, peer=None, hint_factory=_KVNoRetainHint),
     _NoRetainHintHandler,
+    route="inline",
 )
 KV_INVALIDATE = HintType(
     _KVInvalidateHint.ACTION_TYPE,
     "1.0",
     _parse_invalidate,
     lambda core, dispatcher: core._independent_hint_handler,
+    route="independent",
 )
 
 # The supported hint types. Every dispatcher builds one handler per entry.
@@ -276,9 +282,11 @@ class HintDispatcher:
 
         independent = []
         for hint in hints:
-            if isinstance(hint, (_KVPrefetchHint, _KVInvalidateHint)):
+            entry = self._types.get(hint.ACTION_TYPE)
+            route = entry.route if entry else None
+            if route == "independent":
                 independent.append(hint)
-            elif direct and not isinstance(hint, _KVNoRetainHint):
+            elif direct and route != "inline":
                 reject(hint, "request_scoped_hint")
             else:
                 self._submit_to_handler(hint, request_id, message_id)

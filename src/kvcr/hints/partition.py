@@ -8,24 +8,9 @@ from collections.abc import Iterator
 
 import msgspec
 
-from .dispatcher import (
-    _MAX_ISOLATED_ACTIONS,
-    KV_EVICT_ON_FETCH,
-    KV_FETCH,
-    KV_INVALIDATE,
-    KV_MOVE,
-    KV_NO_RETAIN,
-    KV_PREFETCH,
-    decode_hint_envelope,
-)
+from . import dispatcher
 from .hint_types import KvHintsEnvelope
 from .parser import parse_hints
-
-_INDEPENDENT = {
-    t.action_type: t for t in (KV_INVALIDATE, KV_MOVE, KV_NO_RETAIN, KV_PREFETCH)
-}
-_FETCH = {t.action_type: t for t in (KV_FETCH, KV_EVICT_ON_FETCH)}
-_REQUEST = _INDEPENDENT | _FETCH
 
 
 def _validate_guard_count(guard_count: int) -> None:
@@ -42,13 +27,17 @@ def shard_for_hash(block_hash: int, guard_count: int) -> int:
 
 
 def _actions(envelope: KvHintsEnvelope, *, request: bool) -> Iterator[str | None]:
-    if len(envelope.actions) > _MAX_ISOLATED_ACTIONS:
+    if len(envelope.actions) > dispatcher._MAX_ISOLATED_ACTIONS:
         raise ValueError("Too many hint actions")
-    types = _REQUEST if request else _INDEPENDENT
+    types = {
+        t.action_type: t
+        for t in dispatcher._HINT_TYPES
+        if t.route in ("independent", "inline") or (request and t.route == "fetch")
+    }
     for action in envelope.actions:
         singleton = msgspec.structs.replace(envelope, actions=[action])
         valid, _ = parse_hints(singleton, types)
-        yield valid[0].ACTION_TYPE if valid else None
+        yield types[action.action_type].route if valid else None
 
 
 def _owners(hashes, width):
@@ -83,10 +72,10 @@ def independent_hints(envelope: KvHintsEnvelope, width: int):
 
 def last_fetch_index(hint: dict) -> int | None:
     """Select the last valid scope. The native handler enforces source conflicts."""
-    envelope = decode_hint_envelope(msgspec.msgpack.encode(hint))
+    envelope = dispatcher.decode_hint_envelope(msgspec.msgpack.encode(hint))
     latest = None
     for index, kind in enumerate(_actions(envelope, request=True)):
-        if kind in _FETCH:
+        if kind == "fetch":
             latest = index
     return latest
 
@@ -96,16 +85,22 @@ def request_hints(hint: dict, width: int, *, rank_local: bool = False) -> list[d
     _validate_guard_count(width)
     if type(rank_local) is not bool:
         raise ValueError("Expected a boolean rank_local setting")
-    envelope = decode_hint_envelope(msgspec.msgpack.encode(hint))
+    envelope = dispatcher.decode_hint_envelope(msgspec.msgpack.encode(hint))
     parts = [[] for _ in range(width)]
     for index, kind in enumerate(_actions(envelope, request=True)):
         action = hint["actions"][index]
-        if kind in _FETCH or (rank_local and kind is not None):
+        if kind == "fetch" or (rank_local and kind is not None):
             # All ranks share the fetch generation. In rank-local mode
             # every rank also owns a distinct slice of each named block.
             for part in parts:
                 part.append(action)
         elif kind is None:
+            # A registered handler without a route could execute on rank zero.
+            if any(
+                t.action_type == action["action_type"] and t.route is None
+                for t in dispatcher._HINT_TYPES
+            ):
+                continue
             # Preserve a single rejection without splitting a malformed move.
             parts[0].append(action)
         else:
