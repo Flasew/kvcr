@@ -595,6 +595,7 @@ class _KVCRCore:
         request_id: str,
         *,
         timeout_ms: int = 5000,
+        proofs: dict[BlockKey, dict] | None = None,
     ) -> list[tuple[QueryStatus, CacheTier | None]]:
         if not isinstance(request_id, str) or not request_id:
             raise ValueError("query_ready requires a nonempty request_id")
@@ -635,7 +636,7 @@ class _KVCRCore:
                     result.append(_MISS)
             if remote:
                 statuses = self._remote_fw_dram.query_ready(
-                    remote, request_id, timeout_ms
+                    remote, request_id, timeout_ms, proofs
                 )
                 for position, status in zip(positions, statuses):
                     result[position] = status

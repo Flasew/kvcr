@@ -128,3 +128,44 @@ def test_obsolete_confirmation_cannot_authorize_another_read(peers, change):
         target.discard_hint("req")
         expected = _MISS
     assert _read(target, [b"a"]) == ([expected], [None])
+
+
+def test_snapshot_matches_two_calls_without_rescanning_observations(peers, monkeypatch):
+    source, target, confirm = peers
+    keys = [b"a", b"outside", b"b", b"a"]
+    assert target.query_ready_snapshot(keys, "req") == (
+        [_PENDING, _MISS, _PENDING, _PENDING],
+        [None] * 4,
+    )
+    expected = confirm(keys)
+
+    def second_read(*args):
+        pytest.fail("snapshot made a second observation pass")
+
+    queries = target._core._remote_fw_dram._ready_queries
+    monkeypatch.setattr(queries, "observations", second_read)
+    rows, proofs = target.query_ready_snapshot(keys, "req")
+    assert (rows, proofs) == expected
+    proofs[0].clear()
+    assert proofs[3]["status"] == "FETCHABLE"
+    assert target.query_ready_snapshot(keys, "req") == expected
+    assert source.query_ready_snapshot([b"a"], "local") == (
+        [(QueryStatus.HIT, CacheTier.LOCAL_G2)],
+        [None],
+    )
+
+
+def test_snapshot_preserves_the_matching_proof_across_discard(peers, monkeypatch):
+    _, target, confirm = peers
+    expected = confirm([b"a"])
+    query = target._core.query_ready
+
+    def discard_after_unlock(*args, **kwargs):
+        rows = query(*args, **kwargs)
+        target.discard_hint("req")
+        return rows
+
+    with monkeypatch.context() as patch:
+        patch.setattr(target._core, "query_ready", discard_after_unlock)
+        assert target.query_ready_snapshot([b"a"], "req") == expected
+    assert _read(target, [b"a"]) == ([_MISS], [None])

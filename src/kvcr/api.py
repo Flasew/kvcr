@@ -191,9 +191,35 @@ class KVCR:
 
         FETCHING means pending. Remote FETCHABLE requires source confirmation.
         Legacy query() remains advisory. Poll again for completion and use
-        query_ready_observations() to expire external status caches.
+        query_ready_snapshot() for status and remote expiry in one call.
         """
         return self._core.query_ready(keys, request_id, timeout_ms=timeout_ms)
+
+    def query_ready_snapshot(
+        self,
+        keys: Collection[BlockKey],
+        request_id: str,
+        *,
+        timeout_ms: int = 5000,
+    ) -> tuple[list[tuple[QueryStatus, CacheTier | None]], list[dict | None]]:
+        """Read READY states and their remote evidence in one snapshot.
+
+        The two lists follow input order. Local, pending and unhinted rows
+        have no remote evidence. A remote observation is valid only until
+        valid_until_monotonic on this host. Delivery still needs a claim.
+        """
+        keys = tuple(keys)
+        proofs: dict[BlockKey, dict] = {}
+        status = self._core.query_ready(
+            keys, request_id, timeout_ms=timeout_ms, proofs=proofs
+        )
+        if not proofs:
+            return status, [None] * len(keys)
+        # A caller may mutate its rows independently, including duplicate keys.
+        return status, [
+            dict(proof) if (proof := proofs.get(key)) is not None else None
+            for key in keys
+        ]
 
     def query_ready_observations(
         self, keys: Collection[BlockKey], request_id: str

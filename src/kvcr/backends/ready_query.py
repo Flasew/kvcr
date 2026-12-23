@@ -223,6 +223,7 @@ class ReadyQueries:
         request_id: str,
         endpoint: str,
         timeout_ms: int,
+        proofs: dict[BlockKey, dict] | None = None,
     ) -> list[tuple[QueryStatus, CacheTier | None]]:
         with self.lock:
             if self.closed:
@@ -302,6 +303,11 @@ class ReadyQueries:
                 if observation.ready is None:
                     result.append((QueryStatus.FETCHING, CacheTier.REMOTE_G2))
                 else:
+                    # Source, generation and expiry were checked above under
+                    # the same locks. _finish publishes a fresh dict once.
+                    # The public API copies it for each output position.
+                    if proofs is not None and observation.metadata is not None:
+                        proofs[key] = observation.metadata
                     result.append(
                         (QueryStatus.FETCHABLE, CacheTier.REMOTE_G2)
                         if observation.ready

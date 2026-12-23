@@ -278,7 +278,11 @@ class _RemoteFWDram:
         return hint.source
 
     def query_ready(
-        self, keys: list[BlockKey], request_id: str, timeout_ms: int
+        self,
+        keys: list[BlockKey],
+        request_id: str,
+        timeout_ms: int,
+        proofs: dict[BlockKey, dict] | None = None,
     ) -> list[tuple[QueryStatus, CacheTier | None]]:
         source = None
         selected = []
@@ -296,7 +300,7 @@ class _RemoteFWDram:
                 selected.append(key)
         if source is not None:
             statuses = self._ready_queries.query(
-                selected, request_id, source, timeout_ms
+                selected, request_id, source, timeout_ms, proofs
             )
             for i, status in zip(positions, statuses):
                 result[i] = status
