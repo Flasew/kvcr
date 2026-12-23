@@ -84,9 +84,13 @@ class KVCRBindings(msgspec.Struct, frozen=True):
     stats_factory: Callable[[], TelemetryStats] | None = None
     policy: "KVCachePolicy | None" = None
 
-    # Resilience and transfer lifecycle events (logged by default), and poll scheduling.
+    # Resilience events (defaults to logging) and non-blocking owner-poll scheduling.
     on_resilience_event: Callable[[Exception], None] | None = None
     schedule_poll: Callable[[], None] | None = None
+
+    # Seed the replacement framework's private presence filter once, before
+    # progress starts. Do not advertise these keys as fresh router stores.
+    recovered_local_keys: Callable[[list[BlockKey]], None] | None = None
 
 
 class KVCR:
@@ -119,6 +123,14 @@ class KVCR:
                     config, bindings, backend_configs, claimed
                 )
                 _recovery.adopt_claimed_pool(core, claimed)
+                if bindings.recovered_local_keys is not None:
+                    local = [
+                        key
+                        for key, record in core._block_record_map.items()
+                        if record.local_dram is not None
+                    ]
+                    if local:
+                        bindings.recovered_local_keys(local)
             core.start()
             _recovery.commit_claimed_pool(claimed)
         except BaseException as exc:
