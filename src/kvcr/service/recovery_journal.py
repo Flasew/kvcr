@@ -550,7 +550,11 @@ def claimed_core(
     )
 
 
-def adopt_claimed_pool(core: _KVCRCore, claimed: ClaimedPool) -> None:
+def adopt_claimed_pool(
+    core: _KVCRCore,
+    claimed: ClaimedPool,
+    recovered_local_keys: Callable[[list[BlockKey]], None] | None,
+) -> None:
     """Wire a core the caller already owns to the pool it was granted.
 
     The listener is adopted last, and disowned only once the channel has taken
@@ -567,7 +571,12 @@ def adopt_claimed_pool(core: _KVCRCore, claimed: ClaimedPool) -> None:
     _attach_journal(
         core._local_dram._pools, RecoveryJournal(hold._attachment), core._g3
     )
-    install_recovery_records(core, claimed.recovered.take_records())
+    records = claimed.recovered.take_records()
+    install_recovery_records(core, records)
+    if recovered_local_keys is not None:
+        local = [k for k, record in records.items() if record.local_dram is not None]
+        if local:
+            recovered_local_keys(local)
     hold.hand_listener_to(claimed.adopt_listener)
 
 
