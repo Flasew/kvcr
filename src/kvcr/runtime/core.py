@@ -581,13 +581,25 @@ class _KVCRCore:
             and len(residency.slots) == len(residency.key_layout)
         )
 
-    def _has_complete_local(self, key: BlockKey) -> bool:
+    def _complete_local(self, key: BlockKey) -> _LocalDramResidency | None:
         record = self._block_record_map.get(key)
-        return (
-            record is not None
-            and not record.pending_invalidation
-            and self._is_complete_local_residency(record.local_dram)
-        )
+        if record is None or record.pending_invalidation:
+            return None
+        local = record.local_dram
+        return local if self._is_complete_local_residency(local) else None
+
+    @staticmethod
+    def _local_status(
+        local: _LocalDramResidency, layout: tuple[str, ...] | None
+    ) -> tuple[QueryStatus, CacheTier | None]:
+        if layout is not None and (
+            local.retire_on_release
+            or local.pending_labels
+            or local.key_layout != layout
+            or local.layout != layout
+        ):
+            return _MISS
+        return _LOCAL_HIT
 
     # TODO(kvcr-g3): Prefer REMOTE_G2 over G3 in query/fetch/deliver once one
     # operation can fall back between both sources.
@@ -595,6 +607,8 @@ class _KVCRCore:
         self,
         keys: Collection[BlockKey],
         request_id: str | None = None,
+        *,
+        expected_layout: list[str] | None = None,
     ) -> list[tuple[QueryStatus, CacheTier | None]]:
         """Return the best available local or remote path for each key.
 
@@ -603,6 +617,7 @@ class _KVCRCore:
         Usable remote selections persist until successful fetch or discard_hint.
         Residency is advisory; fetch/deliver revalidate it before claiming storage.
         """
+        layout = self._validate_expected_layout(expected_layout)
         statuses = []
         remote_keys = self._remote_delivery_keys.get(request_id)
         for key in keys:
@@ -628,11 +643,16 @@ class _KVCRCore:
                     if self._remote_fw_dram.query(key, request_id):
                         statuses.append(_REMOTE_FETCHABLE)
                         continue
-                    if not self._has_complete_local(key):
+                    residency = self._complete_local(key)
+                    if residency is None:
                         statuses.append(_MISS)
                         continue
             if residency is not None and residency.state is _LocalDramState.READY:
-                statuses.append(_LOCAL_HIT)
+                statuses.append(
+                    _LOCAL_HIT
+                    if layout is None
+                    else self._local_status(residency, layout)
+                )
             elif residency is not None and residency.state is _LocalDramState.FILLING:
                 statuses.append(_LOCAL_FETCHING)
             elif record is not None and record.g3 is not None:
@@ -647,9 +667,10 @@ class _KVCRCore:
                 # a fetch has published READY. Select, then look again, so a
                 # fetch that completed since the first look wins.
                 remote_keys.add(key)
-                if self._has_complete_local(key):
+                local = self._complete_local(key)
+                if local is not None:
                     remote_keys.discard(key)
-                    statuses.append(_LOCAL_HIT)
+                    statuses.append(self._local_status(local, layout))
                     continue
                 statuses.append(_REMOTE_FETCHABLE)
             else:
@@ -909,10 +930,24 @@ class _KVCRCore:
         keys: Collection[BlockKey],
         request_id: str | None = None,
         expected_layout: list[str] | None = None,
+        *,
+        confirm: bool = False,
     ) -> OpHandle:
-        """Check readiness on the current delivery route without reserving data."""
+        """Check readiness on the current delivery route without reserving data.
+
+        With confirm=True, check up to 256 complete keys against an explicit
+        layout. A remote hit requires a fresh reply from the hinted source.
+        Its OpEntryResult carries confirmation until the operation deadline.
+        A subsequent delivery still has to claim the bytes.
+        """
         deadline = self._operation_deadline()
         declaration = self._validate_expected_layout(expected_layout)
+        if confirm:
+            if not declaration or len(declaration) > 1024:
+                raise ValueError("Confirmed probes require an explicit piece layout")
+            if len(keys) > 256 or any(not 0 < len(key) <= 4096 for key in keys):
+                raise ValueError("Confirmed probe exceeds the batch limit")
+            deadline = min(deadline, self._clock() + 5)
         op_handle = next(self._op_handles)
         immediate_results: dict[BlockKey, OpEntryResult] | None = None
         with self._state_lock:
@@ -926,9 +961,17 @@ class _KVCRCore:
                     initial_results[key] = _NOT_RESIDENT_RESULT
                 elif tier is CacheTier.LOCAL_G2:
                     assert record is not None and record.local_dram is not None
-                    initial_results[key] = self._classify_local_probe_key(
-                        record.local_dram, declaration
-                    )
+                    local = record.local_dram
+                    if confirm and (
+                        local.retire_on_release
+                        or local.key_layout != local.layout
+                        or local.layout != declaration
+                    ):
+                        initial_results[key] = _NOT_RESIDENT_RESULT
+                    else:
+                        initial_results[key] = self._classify_local_probe_key(
+                            local, declaration
+                        )
                 elif tier is CacheTier.G3:
                     assert record is not None and record.g3 is not None
                     layout = record.g3.layout
@@ -936,7 +979,10 @@ class _KVCRCore:
                         _SUCCESS_RESULT
                         if declaration is None
                         or declaration == layout
-                        or _layout_indices(layout, declaration) is not None
+                        or (
+                            not confirm
+                            and _layout_indices(layout, declaration) is not None
+                        )
                         else _LAYOUT_MISMATCH_RESULT
                     )
                 elif request_id is not None:
@@ -953,6 +999,7 @@ class _KVCRCore:
                     initial_results,
                     request_id,
                     deadline=deadline,
+                    confirm=confirm,
                 )
         if immediate_results is not None:
             self._complete(op_handle, immediate_results)

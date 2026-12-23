@@ -2990,6 +2990,136 @@ def _learn_peer(peer, endpoint, incarnation):
     _wait_until(lambda: backend._dangling_ops.sources.get(endpoint) == incarnation)
 
 
+def test_confirmed_probe_requires_scope_and_all_named_pieces(pair):
+    source, target = pair.source, pair.target
+    key = BlockKey(b"piece")
+    source.agent.state = target.agent.state = "DONE"
+    layout = [":first", ":second"]
+    client = target.kvcr
+    client._core._key_adapter = _ConstantHashAdapter()
+    client.submit_hint(_router_hint(source.control.endpoint, [999]), "r")
+
+    def check(labels):
+        h = client.probe([key], "r", labels, confirm=True)
+        pair.until(lambda: h in target.results)
+        return target.results[h][key]
+
+    with pytest.raises(ValueError, match="explicit"):
+        check(None)
+    with pytest.raises(ValueError, match="limit"):
+        client.probe([key] * 257, "r", layout, confirm=True)
+    for i, label in enumerate(layout):
+        h = source.kvcr.deposit({key: [source.ref(i, label)]}, expected_layout=layout)
+        pair.until(lambda: h in source.results)
+        assert source.results[h][key].success
+        if i == 0:
+            assert not check(layout).success
+            client.submit_hint(_router_hint(source.control.endpoint), "r")
+            assert not check(layout).success
+    assert not check(layout[:1]).success
+    hit = check(layout)
+    assert hit.success and hit.confirmation["status"] == "FETCHABLE"
+    assert hit.confirmation["source_endpoint"] == source.control.endpoint
+    assert hit.confirmation["residency_generation"] > 0
+    assert hit.release_handle is None
+    assert not any(
+        _decode_control_message(raw)["type"] == "start_write"
+        for _, raw in target.control.sent
+    )
+    target.primary.raw = b"0" * 32
+    h = client.deliver(
+        {key: [target.ref(i, name) for i, name in enumerate(layout)]}, "r"
+    )
+    pair.until(lambda: h in target.results)
+    assert target.results[h][key].success
+    assert target.primary.raw == source.primary.raw
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "nonce",
+        "keys",
+        "source",
+        "scope",
+        "legacy",
+        "replaced_after_ack",
+        "restarted_after_ack",
+    ],
+)
+def test_confirmed_probe_rejects_stale_or_unbound_replies(change):
+    peer, endpoint, key = _probe_target()
+    _learn_peer(peer, endpoint, "old")
+    h = peer.kvcr.probe([key], "r1", [""], confirm=True)
+    _wait_until(
+        lambda: any(
+            _decode_control_message(b).get("op_handle") == h
+            for _, b in peer.control.sent
+        )
+    )
+    frame = next(
+        _decode_control_message(raw)
+        for _, raw in peer.control.sent
+        if _decode_control_message(raw).get("op_handle") == h
+    )
+    if change == "scope":
+        peer.kvcr.discard_hint("r1")
+        peer.kvcr.submit_hint(_router_hint(endpoint), "r1")
+    elif change == "source":
+        _learn_peer(peer, endpoint, "new")
+    ack = _LayoutProbeAck(
+        op_handle=h,
+        sender_control_endpoint=endpoint,
+        sender_incarnation="old",
+        nonce="other" if change == "nonce" else frame["nonce"],
+        publications=((b"other" if change == "keys" else key, 1),),
+    )
+    peer.control.incoming.append(
+        _layout_ack(h, key, incarnation="old")
+        if change == "legacy"
+        else msgspec.msgpack.encode(ack)
+    )
+    if change == "restarted_after_ack":
+        _wait_until(lambda: not peer.kvcr._core._progress._completed.empty())
+        _learn_peer(peer, endpoint, "new")
+        _learn_peer(peer, endpoint, "old")  # Delayed metadata from the old worker.
+    if change == "replaced_after_ack":
+        # Progress prepared the proof, but the caller has not accepted it.
+        _wait_until(lambda: not peer.kvcr._core._progress._completed.empty())
+        peer.kvcr.discard_hint("r1")
+        peer.kvcr.submit_hint(_router_hint(endpoint), "r1")
+    result = dict(_poll_until(peer.kvcr, bool))[h][key]
+    assert not result.success and result.confirmation is None
+
+
+def test_probe_relearns_restarted_peer_without_eager_connect(pair):
+    src, dst = pair.source, pair.target
+    endpoint, key = src.control.endpoint, BlockKey(b"restart")
+    core = dst.kvcr._core
+    core._key_adapter = _ConstantHashAdapter()
+    backend = core._remote_fw_dram
+    backend._options = msgspec.structs.replace(
+        backend._options, eager_ctrl_connect=False
+    )
+    src.deposit(key)
+    _learn_peer(dst, endpoint, "previous")
+
+    def request(scope):
+        dst.kvcr.submit_hint(_router_hint(endpoint), scope)
+        h = dst.kvcr.probe([key], scope, [""], confirm=True)
+        pair.until(lambda: h in dst.results)
+        return dst.results[h][key]
+
+    assert request("first").reason == "source_restarted"
+    pair.until(lambda: backend._dangling_ops.sources.get(endpoint) != "previous")
+    assert request("next").success
+    assert dst.kvcr.query([key], "next")[0][0] == QueryStatus.FETCHABLE
+    current = backend._dangling_ops.sources[endpoint]
+    _learn_peer(dst, endpoint, "another")
+    _learn_peer(dst, endpoint, current)
+    assert dst.kvcr.query([key], "next")[0][0] == QueryStatus.MISS
+
+
 def test_old_probe_reply_is_advisory_after_peer_replacement():
     peer, endpoint, key = _probe_target()
     _learn_peer(peer, endpoint, "old")
@@ -3026,7 +3156,8 @@ def test_probe_reply_does_not_refresh_write_metadata():
         assert address not in backend._dangling_ops.sources
 
 
-def test_probe_replies_while_reader_lock_is_held():
+@pytest.mark.parametrize("confirm", [False, True])
+def test_probe_replies_while_reader_lock_is_held(confirm):
     peer = _Peer("source")
     endpoint, key = "tcp://target:1", BlockKey(b"ready")
     peer.deposit(key)
@@ -3038,6 +3169,8 @@ def test_probe_replies_while_reader_lock_is_held():
                     sender_control_endpoint=endpoint,
                     keys=(key,),
                     key_layout=("",),
+                    nonce="check" if confirm else None,
+                    piece_sizes=(16,) if confirm else (),
                 )
             )
         )
@@ -3045,11 +3178,12 @@ def test_probe_replies_while_reader_lock_is_held():
     receiver, raw = peer.control.sent[0]
     ack = _decode_control_message(raw)
     assert receiver == endpoint
-    assert (ack["type"], ack["op_handle"], ack["present_keys"]) == (
-        "layout_probe_ack",
-        1,
-        [key],
-    )
+    assert (ack["type"], ack["op_handle"]) == ("layout_probe_ack", 1)
+    if confirm:
+        assert ack["nonce"] == "check"
+        assert ack["publications"] == [[key, 1]]
+    else:
+        assert ack["present_keys"] == [key]
 
 
 def test_control_telemetry_exception_does_not_lose_probe_completions(monkeypatch):

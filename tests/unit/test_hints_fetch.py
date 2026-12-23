@@ -697,7 +697,8 @@ def test_query_keeps_remote_selection_after_duplicate_local_hit(pair, monkeypatc
     assert len(pair.source.agent.xfers) == writes + 1  # Not from the local copy.
 
 
-def test_fetch_completed_inside_query_is_not_left_selected(pair):
+@pytest.mark.parametrize("layout", [None, [""], [":different"]])
+def test_fetch_completed_inside_query_is_not_left_selected(pair, layout):
     source, target = pair.source, pair.target
     core, fetches, armed = target.kvcr._core, [], [True]
 
@@ -715,8 +716,10 @@ def test_fetch_completed_inside_query_is_not_left_selected(pair):
 
     target.kvcr.submit_hint(_router_hint(source.control.endpoint), "req")
     core._key_adapter = Adapter()
-    hit = [_HIT]  # Also from the racing call.
-    assert [target.kvcr.query([_KEY], "req") for _ in range(2)] == [hit, hit]
+    expected = [_MISS if layout == [":different"] else _HIT]
+    for _ in range(2):
+        assert target.kvcr.query([_KEY], "req", expected_layout=layout) == expected
+    assert target.kvcr.query([_KEY], "req") == [_HIT]
     claim = dict(target.kvcr.poll_completed())[fetches[0]][_KEY].release_handle
     assert target.kvcr.release([claim]) == [(claim, True)]
 

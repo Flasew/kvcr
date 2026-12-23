@@ -14,6 +14,7 @@ Source: start_write -> local claim/framework pin -> write -> write_done.
 import logging
 import math
 import time
+import uuid
 from collections import deque
 from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, field, replace
@@ -88,6 +89,9 @@ class _HintState:
     """A pull may fail its own submission, including after replacement."""
 
     failed: bool = False
+    generation: str | None = None
+    confirmed_source: str | None = None
+    source_epoch: object | None = None
 
 
 @dataclass(frozen=True)
@@ -106,6 +110,7 @@ class _TargetMetadataRequest:
     """Request eager peer metadata setup from progress."""
 
     endpoint: str
+    refresh: bool = False
 
 
 @dataclass
@@ -176,6 +181,8 @@ class _RemoteFWDram:
         self._source_answers_pruned_at = 0.0
         self._refused_writes: dict[_OpId, dict[str, Any]] = {}
         self._dangling_ops = _DanglingOps(self)
+        self._probe_epoch = 0
+        self._last_progress: float | None = None
         self._next_source_op_id = 1
         self._control = kvcr.framework_control
 
@@ -245,6 +252,13 @@ class _RemoteFWDram:
             or adapter is None
         ):
             return False
+        confirmed = request_hint.state.confirmed_source
+        if confirmed and (
+            self._dangling_ops.sources.get(request_hint.source, confirmed) != confirmed
+            or self._dangling_ops.source_epochs.get(request_hint.source)
+            is not request_hint.state.source_epoch
+        ):
+            return False
         # Evict-on-fetch is limited to advertised keys.
         if (
             request_hint.evict_on_finish or not self._options.opportunistic_query
@@ -289,6 +303,7 @@ class _RemoteFWDram:
         request_id: str | None,
         *,
         deadline: float,
+        confirm: bool = False,
     ) -> dict[BlockKey, OpEntryResult] | None:
         """Start a metadata-only remote probe; return immediate results on fast-fail."""
         kvcr = self._kvcr
@@ -316,6 +331,22 @@ class _RemoteFWDram:
             initial_results[key] = _failed_result(why)
         if not keys:
             return initial_results
+        if confirm:
+            adapter = kvcr._key_adapter
+            allowed = []
+            for key in keys:
+                if adapter and adapter.encode_to_router(key) in hint.block_hashes:
+                    allowed.append(key)
+                else:
+                    initial_results[key] = _failed_result(Reason.HINT_UNAVAILABLE.value)
+            if not allowed:
+                return initial_results
+            keys = tuple(allowed)
+            if hint.state.generation is None:
+                hint.state.generation = uuid.uuid4().hex
+                hint.state.source_epoch = self._dangling_ops.source_epochs.get(
+                    hint.source
+                )
         op = _TargetLayoutProbeOp(
             op_id=("layout_probe", op_handle),
             keys=frozenset(),  # Probes hold no block dependencies.
@@ -325,6 +356,9 @@ class _RemoteFWDram:
             ordered_keys=keys,
             key_layout=key_layout,
             initial_results=initial_results,
+            nonce=uuid.uuid4().hex if confirm else None,
+            request_id=request_id,
+            hint_state=hint.state if confirm else None,
         )
         kvcr._progress.submit(op)
         kvcr._outstanding_operations += 1
@@ -698,6 +732,11 @@ class _RemoteFWDram:
         op_handle = cast(OpHandle, op.op_id[1])
         reason = op.failure_reason
         results = op.initial_results
+        if op.nonce and reason is None:
+            reason = self._confirm_layout_probe(op)
+            if reason is None:
+                kvcr._complete(op_handle, results)
+                return
         if reason is not None:
             failed = _failed_result(reason.value)
             for key in op.ordered_keys:
@@ -711,6 +750,58 @@ class _RemoteFWDram:
                 else:
                     results[key] = _NOT_RESIDENT_RESULT
         kvcr._complete(op_handle, results)
+
+    def _confirm_layout_probe(self, op: _TargetLayoutProbeOp) -> Reason | None:
+        """Recheck the request scope when handing the result to the caller."""
+        hint = self._request_hints.get(op.request_id)
+        reply = op.receipt
+        if self._kvcr._clock() >= op.deadline:
+            return Reason.DEADLINE
+        if not hint or hint.state is not op.hint_state or hint.state.failed:
+            return Reason.HINT_INVALIDATED
+        if reply is None:
+            return Reason.INVALID_RESULT
+        known = self._dangling_ops.sources.get(op.remote_ctrl_ep)
+        if known and reply.sender_incarnation != known:
+            # Relearn through the regular, rate-limited handshake. Trusting
+            # a delayed probe alone could resurrect a retired transfer route.
+            self._kvcr._progress.submit(
+                _TargetMetadataRequest(op.remote_ctrl_ep, refresh=True)
+            )
+            return Reason.SOURCE_RESTARTED
+        if (
+            hint.state.confirmed_source not in (None, reply.sender_incarnation)
+            or self._dangling_ops.source_epochs.get(op.remote_ctrl_ep)
+            is not hint.state.source_epoch
+        ):
+            return Reason.SOURCE_RESTARTED
+        hint.state.confirmed_source = reply.sender_incarnation
+        if hint.missing_keys:
+            for key in hint.missing_keys.intersection(op.ordered_keys):
+                op.initial_results[key] = _NOT_RESIDENT_RESULT
+        return None
+
+    @staticmethod
+    def _stage_confirmations(op: _TargetLayoutProbeOp, reply: _LayoutProbeAck) -> None:
+        # Build per-key responses on progress. Only the caller can release
+        # them after rechecking the scope, deadline and peer incarnation.
+        assert op.hint_state is not None
+        stamp = dict(
+            observed_at_monotonic=op.issued_at,
+            valid_until_monotonic=op.deadline,
+            source_endpoint=op.remote_ctrl_ep,
+            source_incarnation=reply.sender_incarnation,
+            source_progress_epoch=reply.epoch,
+            request_generation=op.hint_state.generation,
+        )
+        for key, generation in reply.publications:
+            result = _SUCCESS_RESULT if generation else _NOT_RESIDENT_RESULT
+            proof = stamp.copy()
+            proof["status"] = "FETCHABLE" if generation else "MISS"
+            proof["residency_generation"] = generation
+            op.initial_results[key] = OpEntryResult(
+                result.status, reason=result.reason, confirmation=proof
+            )
 
     def _release_target_dependencies(self, op: _TargetPullOp) -> None:
         if op.local_fill:
@@ -732,10 +823,20 @@ class _RemoteFWDram:
     def poll_progress(
         self, progress: _KVCRProgress, submissions: list[object]
     ) -> tuple[dict[object, object], bool]:
+        now = self._kvcr._clock()
+        if (
+            self._last_progress is not None
+            and now - self._last_progress
+            >= self._kvcr.config.operation_timeout_ms / 1000
+        ):
+            self._probe_epoch += 1
+        self._last_progress = now
         observed_work = bool(submissions)
         for item in submissions:
             if isinstance(item, _TargetMetadataRequest):
-                if self._source_quiet(item.endpoint, self._kvcr._clock()):
+                if item.refresh or self._source_quiet(
+                    item.endpoint, self._kvcr._clock()
+                ):
                     # An old ack says nothing about whether the source still
                     # answers; ask again so the answer overlaps scheduling.
                     self._metadata_acked_sources.discard(item.endpoint)
@@ -944,7 +1045,10 @@ class _RemoteFWDram:
             payload.target_agent_metadata = progress.nixl_agent_metadata
             payload.target_regions = progress._memory_regions
         try:
-            sent = self._control.send(endpoint, msgspec.msgpack.encode(payload))
+            send = self._control.send
+            if isinstance(payload, (_LayoutProbe, _LayoutProbeAck)) and payload.nonce:
+                send = getattr(self._control, "send_observation", send)
+            sent = send(endpoint, msgspec.msgpack.encode(payload))
         except Exception:
             logger.warning("KVCR control send failed to %s", endpoint, exc_info=True)
             sent = False
@@ -1011,6 +1115,37 @@ class _RemoteFWDram:
         # TODO: Query framework-owned blocks through an optional read-only
         # probe_blocks() binding when G2 cannot satisfy the request.
         local = self._kvcr._local_dram
+        if payload.nonce is not None:
+            if not (
+                0 < len(payload.nonce) <= 128
+                and 0 < len(payload.keys) <= 256
+                and all(0 < len(k) <= 4096 for k in payload.keys)
+                and 0 < len(payload.key_layout) <= 1024
+            ):
+                return
+            # Piece names can differ from pool names. Compare each parent
+            # pool's byte size before answering for the declared layout.
+            sizes = tuple(
+                self._kvcr._block_sizes.get(label.partition(":")[0])
+                for label in payload.key_layout
+            )
+            verified = local is not None and sizes == payload.piece_sizes
+            rows = (
+                local._pools.publications(payload.keys, payload.key_layout)
+                if verified
+                else tuple((k, None) for k in payload.keys)
+            )
+            self._send_control(
+                progress,
+                reply_to,
+                _LayoutProbeAck(
+                    op_handle=payload.op_handle,
+                    nonce=payload.nonce,
+                    epoch=self._probe_epoch,
+                    publications=rows,
+                ),
+            )
+            return
         present, mismatched = (
             local._pools.check_layouts(payload.keys, payload.key_layout)
             if local is not None
@@ -1040,6 +1175,23 @@ class _RemoteFWDram:
         if payload.sender_control_endpoint != probe.remote_ctrl_ep:
             return
         if self._kvcr._clock() >= probe.deadline:
+            return
+        if probe.nonce:
+            if (
+                not payload.nonce
+                or probe.nonce != payload.nonce
+                or not payload.sender_incarnation
+                or payload.epoch < 0
+                or payload.present_keys
+                or payload.mismatched_keys
+                or tuple(k for k, _ in payload.publications) != probe.ordered_keys
+                or any(g is not None and g <= 0 for _, g in payload.publications)
+            ):
+                probe.failure_reason = Reason.INVALID_RESULT
+            else:
+                self._stage_confirmations(probe, payload)
+                probe.receipt = payload
+            probe.replied = True
             return
         probe.present_keys = frozenset(payload.present_keys)
         probe.mismatched_keys = frozenset(payload.mismatched_keys)
@@ -1073,7 +1225,7 @@ class _RemoteFWDram:
         # A delayed refusal must not evict a generation learned after this op.
         refused_incarnation = op.source_incarnation
         if self._dangling_ops.sources.get(endpoint) == refused_incarnation:
-            self._dangling_ops.sources.pop(endpoint, None)
+            self._dangling_ops.remember_source(endpoint, None)
         incarnation = payload.sender_incarnation
         if (
             payload.reason
@@ -1107,7 +1259,7 @@ class _RemoteFWDram:
             return
         incarnation = payload.sender_incarnation
         if incarnation:
-            self._dangling_ops.sources[source_endpoint] = incarnation
+            self._dangling_ops.remember_source(source_endpoint, incarnation)
             handle = payload.op_handle
             if handle is not None:
                 op = progress._in_flight_ops.get(("target", handle))
