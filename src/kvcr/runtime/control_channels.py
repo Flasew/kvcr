@@ -14,6 +14,7 @@ import socket
 import struct
 import time
 from array import array
+from collections import OrderedDict
 from collections.abc import Callable, Collection
 from contextlib import ExitStack
 from typing import TypeVar
@@ -207,6 +208,7 @@ class ZmqPeerControlChannel:
         self._ctx = None
         self._socket = None
         self._outgoing = {}
+        self._observation_sockets: OrderedDict[str, zmq.Socket] = OrderedDict()
         self._input_poller = None
         self._input_wake_fd = None
 
@@ -300,6 +302,41 @@ class ZmqPeerControlChannel:
             return False
         return True
 
+    def send_observation(self, endpoint: str, message: bytes) -> bool:
+        """Best-effort probe traffic cannot close a native write/ack socket.
+
+        Like send(), this runs only on progress. The metadata protocol may
+        drop and retry a frame. Bound both queued frames and peer sockets.
+        """
+        if self._ctx is None or self._socket is None:
+            raise RuntimeError("KVCR control channel is not initialized")
+        sockets = self._observation_sockets
+        sender = sockets.get(endpoint)
+        if sender is None:
+            sender = self._ctx.socket(zmq.PUSH)
+            try:
+                sender.linger = 0
+                sender.sndhwm = 32
+                sender.connect(endpoint)
+            except zmq.ZMQError:
+                sender.close()
+                return False
+            if len(sockets) >= 64:
+                sockets.popitem(last=False)[1].close()
+            sockets[endpoint] = sender
+        else:
+            sockets.move_to_end(endpoint)
+        try:
+            sender.send(message, flags=zmq.NOBLOCK)
+        except zmq.Again:
+            # A disconnected endpoint stays bounded. Reopening its socket
+            # on every retry would lose queued work and reset backoff.
+            return False
+        except zmq.ZMQError:
+            sockets.pop(endpoint).close()
+            return False
+        return True
+
     def wait_for_input(self, wake_fd: int, timeout: float) -> bool:
         """Block until a peer message or ``wake_fd`` is readable, or ``timeout`` ends.
 
@@ -344,10 +381,16 @@ class ZmqPeerControlChannel:
         """
         self._input_poller = self._input_wake_fd = None
         with ExitStack() as sockets:
-            for target in (*self._outgoing.values(), self._socket, self._listener):
+            for target in (
+                *self._outgoing.values(),
+                *self._observation_sockets.values(),
+                self._socket,
+                self._listener,
+            ):
                 if target is not None:
                     sockets.callback(target.close)
             # Dropped before any close runs: a raising close is not retried.
             self._outgoing = {}
+            self._observation_sockets.clear()
             self._socket = None
             self._listener = None

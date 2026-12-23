@@ -87,7 +87,7 @@ class _TierConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
                 )
 
 
-class _Claim(msgspec.Struct, frozen=True, tag="claim"):
+class _Claim(msgspec.Struct, frozen=True, tag="claim", omit_defaults=True):
     guard_index: Annotated[int, msgspec.Meta(ge=0)]
     compatibility_digest: str
     tier_config: _TierConfig
@@ -95,6 +95,7 @@ class _Claim(msgspec.Struct, frozen=True, tag="claim"):
     control_port: Annotated[int, msgspec.Meta(ge=1, le=65535)]
     version: ProtocolVersion
     incarnation: Annotated[str, msgspec.Meta(min_length=1)] | None = None
+    shard_layout: tuple[str, int, int, bool] | None = None
 
     def __post_init__(self) -> None:
         # A literal address, because the service binds this holding the lock
@@ -128,6 +129,7 @@ class _Granted(msgspec.Struct, frozen=True, tag="granted"):
     version: ProtocolVersion
     dead_incarnations: tuple[str, ...] = ()
     heartbeat_enabled: bool = False
+    shard_layout: tuple[str, int, int, bool] | None = None
 
 
 class _Released(msgspec.Struct, frozen=True, tag="released"):
@@ -314,6 +316,8 @@ class KVCRClient:
         control_bind: tuple[str, int],
         g3: G3Options | None = None,
         remote_fw_dram_backend: str = "UCX",
+        *,
+        shard_layout: tuple[str, int, int, bool] | None = None,
     ) -> KVCRPoolHold:
         """Claim and map one Guard-owned pool group."""
         g3_config = g3 and {
@@ -335,6 +339,7 @@ class KVCRClient:
                 },
                 "control_host": control_bind[0],
                 "control_port": control_bind[1],
+                "shard_layout": shard_layout,
                 "version": _PROTOCOL_VERSION,
                 "incarnation": uuid.uuid4().hex,
             },
@@ -362,6 +367,8 @@ class KVCRClient:
                 raise KVCRServiceError(response.message)
             pool_fd, listener_fd = received_fds
             grant_received = True
+            if response.shard_layout != request.shard_layout:
+                raise KVCRServiceError("Guard did not confirm this rank layout")
             spec, granted_pools = _grant_layout(
                 response, guard_index, request.tier_config
             )
