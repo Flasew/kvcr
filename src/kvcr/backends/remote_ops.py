@@ -23,6 +23,7 @@ from ..runtime.progress import (
     _TransferRef,
 )
 from ..types import BlockKey, OpEntryResult, OpEntryStatus, OpHandle, Reason
+from .ready_query import _ReadyProbe, _ReadyProbeReply
 
 if TYPE_CHECKING:
     from .local_dram_pools import _LocalDramResidency
@@ -134,7 +135,9 @@ _ControlMessage = (
     | _LayoutProbe
     | _LayoutProbeAck
 )
-_CONTROL_DECODER = msgspec.msgpack.Decoder(_ControlMessage)
+_CONTROL_DECODER = msgspec.msgpack.Decoder(
+    _ControlMessage | _ReadyProbe | _ReadyProbeReply
+)
 
 
 class _ControlRoute(msgspec.Struct):
@@ -145,7 +148,9 @@ class _ControlRoute(msgspec.Struct):
 _CONTROL_ROUTE_DECODER = msgspec.msgpack.Decoder(_ControlRoute)
 
 
-def _decode_control_message(message: bytes) -> _ControlMessage | bytes:
+def _decode_control_message(
+    message: bytes,
+) -> _ControlMessage | _ReadyProbe | _ReadyProbeReply | bytes:
     """Decode a typed peer message; an untagged hint envelope stays undecoded."""
     try:
         return _CONTROL_DECODER.decode(message)

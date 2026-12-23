@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """Native peer routes and independent hints across a shared control address."""
 
+import socket
 from contextlib import closing
 
 import msgspec
@@ -77,3 +78,42 @@ def test_public_socket_drops_multipart_then_forwards_to_the_right_shard(rank_loc
             assert sorted(received) == sorted([frame, probe, write])
             assert router.drops_by_kind == {"invalid": 1}
     assert not failures
+
+
+def test_observation_backlog_cannot_displace_native_acknowledgments():
+    # Hold the private rank offline until observation backpressure is visible.
+    errors = []
+    with socket.socket() as offline, zmq.Context() as ctx:
+        offline.bind((_LOCAL, 0))
+        ep = InstanceEndpoint(_LOCAL, free_port(), offline.getsockname()[1], 1)
+        with (
+            closing(InstanceRouter(ep, errors.append)) as router,
+            ctx.socket(zmq.PUSH) as sender,
+            closing(ShardChannel(ep, 0)) as receiver,
+        ):
+            sender.linger = 0
+            sender.sndtimeo = 2000
+            sender.connect(ep.uri)
+            header = HEADER.pack(MAGIC, 1, 0)
+            first, second = (
+                msgspec.msgpack.encode({"type": "write_accepted", "op_handle": i})
+                for i in (1, 2)
+            )
+            probe = msgspec.msgpack.encode({"type": "ready_probe_reply"})
+            sender.send(header + first)
+            for _ in range(300):
+                sender.send(header + probe)
+            sender.send(header + second)
+            _wait_until(lambda: router.dropped, timeout=2)
+            offline.close()
+            receiver.initialize()
+            received = []
+
+            def both_received():
+                received.extend(payload for payload, _ in receiver.recv())
+                return first in received and second in received
+
+            _wait_until(both_received, timeout=2)
+            assert set(router.drops_by_kind) == {"ready"}
+            assert [item for item in received if item != probe] == [first, second]
+    assert not errors
