@@ -129,6 +129,7 @@ def _make_kvcr(
     agent: FakeNixlAgent | None = None,
     framework: "ctypes.Array | None" = None,
     pool_layouts: list[tuple[str, int]] | None = None,
+    recovered_local_keys: Callable[[list[BlockKey]], None] | None = None,
 ) -> KVCR:
     """A claiming KVCR: a fake agent gets a MOCK G3, a real one POSIX plus
     NIXL-registered framework memory every descriptor it hands KVCR points into."""
@@ -156,6 +157,7 @@ def _make_kvcr(
                 pinning.request_pin,
                 pinning.poll_pin_results,
                 pinning.release_pin,
+                recovered_local_keys=recovered_local_keys,
                 key_adapter=_KEY_ADAPTER,
                 framework_control=ZmqPeerControlChannel(
                     "127.0.0.1", int(control_port), "127.0.0.1"
@@ -453,15 +455,19 @@ def test_promoted_guard_serves_real_nixl_transfers(
     allocation = ctypes.create_string_buffer(framework_size + page_size - 1)
     offset = -ctypes.addressof(allocation) % page_size
     framework = (ctypes.c_char * framework_size).from_buffer(allocation, offset)
+    inventory: list[BlockKey] = []
     replacement = _make_kvcr(
         str(service.socket_path),
         None if multi_pool else str(g3_path),
         control_port,
         "real-replacement",
+        recovered_local_keys=inventory.extend,
         framework=framework,
         pool_layouts=layout,
     )
     try:
+        # The spilled block remains recoverable but does not belong in the DRAM filter.
+        assert inventory == [BlockKey(b"resident-b")]
         destination = ctypes.addressof(framework) + len(second_payload)
         recovered = [(BlockKey(b"resident-b"), second_payload)]
         if not multi_pool:
