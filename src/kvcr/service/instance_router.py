@@ -31,8 +31,9 @@ def route(message: bytes, width: int, *, rank_local: bool = False):
     """Classify a frame once and validate a whole action before partitioning it."""
     partition._validate_guard_count(width)
     if message.startswith((MAGIC, RANK_MAGIC)):
-        rank, payload, _ = unpack_shard(message, width, rank_local)
-        return "native", [(rank, payload)]
+        rank, payload, tag = unpack_shard(message, width, rank_local)
+        kind = "ready" if tag in ("ready_probe", "ready_probe_reply") else "native"
+        return kind, [(rank, payload)]
     if len(message) > _RAW_MESSAGE_BYTES:
         raise ValueError("Oversized hint")
     if _CONTROL_ROUTE_DECODER.decode(message).type is not msgspec.UNSET:
@@ -96,13 +97,13 @@ class InstanceRouter:
                 outputs = {}
 
                 def output(rank: int, kind: str) -> zmq.Socket:
-                    # Repeated hints cannot crowd out
+                    # Hints and READY retries cannot crowd out
                     # lease acknowledgments while a replacement boots.
                     if (rank, kind) not in outputs:
                         host, port = self.instance.private_address(rank)
                         sock = stack.enter_context(ctx.socket(zmq.PUSH))
                         sock.linger = 0
-                        sock.sndhwm = {"native": 256, "hint": 64}[kind]
+                        sock.sndhwm = {"native": 256, "ready": 32, "hint": 64}[kind]
                         sock.reconnect_ivl = 20
                         sock.connect(f"tcp://{host}:{port}")
                         outputs[rank, kind] = sock

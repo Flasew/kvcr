@@ -63,15 +63,17 @@ def test_public_socket_drops_multipart_then_forwards_to_the_right_shard(rank_loc
             hint = _router_hint(None, keys, action_type="kv.invalidate")
             frame = msgspec.msgpack.encode(hint)
             sender.send(frame)
+            probe = msgspec.msgpack.encode({"type": "ready_probe"})
             write = msgspec.msgpack.encode({"type": "start_write"})
+            assert channel.send_observation(ep.uri, probe)
             assert channel.send(ep.uri, write)
             received = []
 
             def poll():
                 received.extend(message for message, _ in channel.recv())
-                return len(received) >= 2
+                return len(received) >= 3
 
             _wait_until(poll, timeout=2)
-            assert sorted(received) == sorted([frame, write])
+            assert sorted(received) == sorted([frame, probe, write])
             assert router.drops_by_kind == {"invalid": 1}
     assert not failures

@@ -131,3 +131,8 @@ class ShardChannel(ZmqPeerControlChannel):
         if len(message) > MAX_CONTROL_BYTES:
             return False
         return super().send(endpoint, self._header + message)
+
+    def send_observation(self, endpoint: str, message: bytes) -> bool:
+        if len(message) > MAX_CONTROL_BYTES:
+            return False
+        return super().send_observation(endpoint, self._header + message)
