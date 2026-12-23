@@ -70,9 +70,9 @@ class InstanceEndpoint:
             raise ValueError("Invalid or overlapping private control ports")
 
     @property
-    def shard_layout(self) -> tuple[str, int, bool]:
+    def shard_layout(self) -> tuple[str, int, int, bool]:
         """The service must agree with its claimant before handing over a pool."""
-        return self.uri, self.guard_count, self.rank_local
+        return self.uri, self.private_base, self.guard_count, self.rank_local
 
     @property
     def uri(self) -> str:
