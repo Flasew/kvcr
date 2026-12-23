@@ -705,7 +705,7 @@ class _LocalDram:
             ):
                 with state.lock:
                     if self._kvcr.framework_control is not None:
-                        state.index[key] = None
+                        state.withdraw(key, pending=True)
                     residency.state = _LocalDramState.DISCARDING
             if residency.remote_indices is not None:
                 residency.remote_cancelled = True

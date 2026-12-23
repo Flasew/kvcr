@@ -1964,3 +1964,33 @@ def test_recovered_history_bounds_records_and_reports_callback_failure(
     kvcr._core._inventory_sink_callback = fail
     assert not kvcr._core._publish_inventory((key,), CacheTier.LOCAL_G2, removed=True)
     assert _key_history(caplog)[-1]["event"] == "inventory_failed"
+
+
+def test_export_snapshot_tracks_residency_without_pinning_a_read():
+    agent = FakeNixlAgent()
+    agent.state = "DONE"
+    memory = ctypes.create_string_buffer(16)
+    primary = ctypes.create_string_buffer(b"a" * 16, 16)
+    kvcr = _new_kvcr(
+        agent,
+        FakePrimaryPinning(),
+        FakeBytesControl(),
+        framework_regions=[_buffer_region(primary, 16)],
+        local_dram=LocalDramOptions([("", ctypes.addressof(memory), len(memory))]),
+    )
+    pools = kvcr._core._local_dram._pools
+    key = BlockKey(b"block")
+    other = BlockKey(b"other")
+    previous = 0
+    for current in (key, other, key):
+        handle = kvcr.deposit({current: [_mem_descriptor(0)]})
+        assert _poll_until(kvcr, bool) == [(handle, _op_entries({current: True}))]
+        ready, generations, version = pools.probe_export_subset((key, other), ("",))
+        assert version > previous
+        previous = version
+        assert ready == [current == key, current == other]
+        assert generations == [version if k == current else None for k in (key, other)]
+    assert pools.probe_export_subset((key,), ("missing",))[0] == [False]
+    assert not pools.source_operations
+    with pools._source_state.lock:
+        assert pools.probe_export_subset((key,), ("",)) is None
