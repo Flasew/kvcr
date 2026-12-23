@@ -119,7 +119,14 @@ class _NoRetainHintHandler(_HintHandler):
         if hint.no_retain is None:
             return
         if hint.no_retain:
-            core._no_retain.update(hint.block_hashes)
+            from ..runtime.instance import ShardChannel
+
+            # Broadcast fetches can be cleared later by owner-only kv.no_retain.
+            control = core.framework_control
+            if isinstance(hint, _KVFetchHint) and isinstance(control, ShardChannel):
+                core._no_retain.update(control.owned_hashes(hint.block_hashes))
+            else:
+                core._no_retain.update(hint.block_hashes)
         else:
             core._no_retain.difference_update(hint.block_hashes)
 

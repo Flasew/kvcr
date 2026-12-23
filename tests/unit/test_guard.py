@@ -307,6 +307,7 @@ def test_delayed_lease_end_cannot_touch_a_replacement(operation) -> None:
     guard._pool_lease.poll_pidfd.return_value = select.POLLIN
     guard._observe_holder()
     guard._reserve_claim()
+    guard._serving = False  # Handback stopped the Guard before the new lease.
     guard._pool_lease.current = replacement
     guard._phase = _Phase.PRIMARY
     # The replacement's own release has reserved, but not queued, work.

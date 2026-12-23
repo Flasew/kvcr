@@ -11,6 +11,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import nullcontext
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -129,6 +130,8 @@ def _make_kvcr(
     agent: FakeNixlAgent | None = None,
     framework: "ctypes.Array | None" = None,
     pool_layouts: list[tuple[str, int]] | None = None,
+    recovered_local_keys: Callable[[list[BlockKey]], None] | None = None,
+    control: ZmqPeerControlChannel | None = None,
 ) -> KVCR:
     """A claiming KVCR: a fake agent gets a MOCK G3, a real one POSIX plus
     NIXL-registered framework memory every descriptor it hands KVCR points into."""
@@ -156,10 +159,10 @@ def _make_kvcr(
                 pinning.request_pin,
                 pinning.poll_pin_results,
                 pinning.release_pin,
+                recovered_local_keys=recovered_local_keys,
                 key_adapter=_KEY_ADAPTER,
-                framework_control=ZmqPeerControlChannel(
-                    "127.0.0.1", int(control_port), "127.0.0.1"
-                ),
+                framework_control=control
+                or ZmqPeerControlChannel("127.0.0.1", int(control_port), "127.0.0.1"),
             ),
             KVCRBackendConfigs(
                 framework_regions=framework_regions,
@@ -453,15 +456,19 @@ def test_promoted_guard_serves_real_nixl_transfers(
     allocation = ctypes.create_string_buffer(framework_size + page_size - 1)
     offset = -ctypes.addressof(allocation) % page_size
     framework = (ctypes.c_char * framework_size).from_buffer(allocation, offset)
+    inventory: list[BlockKey] = []
     replacement = _make_kvcr(
         str(service.socket_path),
         None if multi_pool else str(g3_path),
         control_port,
         "real-replacement",
+        recovered_local_keys=inventory.extend,
         framework=framework,
         pool_layouts=layout,
     )
     try:
+        # The spilled block remains recoverable but does not belong in the DRAM filter.
+        assert inventory == [BlockKey(b"resident-b")]
         destination = ctypes.addressof(framework) + len(second_payload)
         recovered = [(BlockKey(b"resident-b"), second_payload)]
         if not multi_pool:
@@ -765,14 +772,26 @@ def test_replacement_primary_takes_the_cache_back_from_a_guard(
     replacement_agent = _FileBackedNixlAgent()
     replacement_agent.state = "DONE"
     destination = ctypes.create_string_buffer(page_size)
-    replacement = _make_kvcr(
+    reclaim = partial(
+        _make_kvcr,
         str(service.socket_path),
         str(g3_path),
         control_port,
         "replacement",
         agent=replacement_agent,
         framework=destination,
+        control=ZmqPeerControlChannel("127.0.0.1", control_port, "127.0.0.1"),
     )
+
+    def fail_seed(keys):
+        assert keys == [BlockKey(b"resident-b")]
+        raise ValueError("seed failed")
+
+    with pytest.raises(ValueError, match="seed failed"):
+        reclaim(recovered_local_keys=fail_seed)
+    _wait_until(lambda: first_guard._serving, timeout=_TIMEOUT_SECONDS)
+    # A failed seed must leave the same channel free to reclaim the listener.
+    replacement = reclaim()
     try:
         assert replacement._core.resolve_hashes((ord("b"),)) == collision
         assert replacement._core._remote_fw_dram._dangling_ops.dead_incarnations == {
