@@ -28,6 +28,7 @@ from kvcr.backends.remote_ops import _WriteProbe
 from kvcr.config import LocalDramOptions
 from kvcr.runtime.control_channels import KVCRServiceError, ZmqPeerControlChannel
 from kvcr.runtime.core import _BlockRecord
+from kvcr.runtime.instance import InstanceEndpoint
 from kvcr.runtime.progress import _KVCRProgress
 from kvcr.service import guard as guard_module
 from kvcr.service.guard import (
@@ -1021,6 +1022,55 @@ def test_a_handback_without_a_mirror_does_not_close_the_core() -> None:
         guard._hand_back()
 
     core.close.assert_not_called()
+
+
+@pytest.mark.parametrize("outcome", ["release", "abort", "failed"])
+def test_only_clean_primary_release_resolves_a_lost_write(outcome: str) -> None:
+    guard = _configurable_guard(instance=InstanceEndpoint("127.0.0.1", 8000, 8001, 1))
+    guard._phase = _Phase.PRIMARY
+    lease = Mock(incarnation="primary")
+    guard._pool_lease.current = lease
+    guard._submit = lambda cmd: guard._ops[cmd.operation](*cmd.args)
+    if outcome == "abort":
+        guard.abort_grant(lease)
+    elif outcome == "failed":
+        guard._release = Mock(side_effect=RuntimeError("release failed"))
+        with pytest.raises(RuntimeError, match="release failed"):
+            guard.release(lease)
+    else:
+        guard.release(lease)
+
+    # A dropped start_write left no operation on the old primary. The
+    # replacement must answer a later probe using only the handoff evidence.
+    backend = Mock()
+    replacement = _DanglingOps(backend)
+    replacement.dead_incarnations.update(guard.dead_incarnations)
+    probe = _WriteProbe(
+        target_agent="target",
+        op_handle=1,
+        sender_control_endpoint="tcp://target:1",
+        source_control_endpoint=guard._instance.uri,
+        source_incarnation="primary",
+    )
+    replacement.handle_probe(Mock(), probe)
+    ack = backend._send_control.call_args.args[2]
+    assert ack.dead_incarnation == ("primary" if outcome == "release" else None)
+
+
+def test_handback_fences_the_serving_guard_only_after_close() -> None:
+    guard = _configurable_guard(instance=InstanceEndpoint("127.0.0.1", 8000, 8001, 1))
+    guard._recovery.mirror = _RecoveryMirror(("",))
+    guard._recovery._write_handback = Mock()
+    core = _give_serving_core(guard)
+    core._remote_fw_dram._dangling_ops.incarnation = "serving"
+    core.close.side_effect = [RuntimeError("not quiescent"), None]
+
+    with pytest.raises(RuntimeError, match="not quiescent"):
+        guard._hand_back()
+    assert guard.dead_incarnations == ()
+
+    guard._hand_back()
+    assert guard.dead_incarnations == ("serving",)
 
 
 def test_a_handback_the_filesystem_refuses_leaves_a_cold_pool() -> None:

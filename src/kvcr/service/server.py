@@ -22,16 +22,20 @@ from types import FrameType
 from typing import Any
 from urllib.parse import urlsplit
 
+import msgspec
+
 from ..runtime.control_channels import (
     FramedConnection,
     KVCRGuardProtocolError,
     KVCRMsgFramingError,
     KVCRServiceError,
 )
+from ..runtime.instance import InstanceEndpoint
 from ..runtime.progress import _STARTUP_TIMEOUT_SECONDS
 from . import memmap
 from .guard import _Guard, _Lease, _Phase
 from .health import _serve_health
+from .instance_router import InstanceRouter
 from .memory import (
     _OPEN_FLAGS,
     _POOL_PREFIX,
@@ -54,6 +58,7 @@ from .protocol import (
     _Heartbeat,
     _PoolDescriptor,
     _Released,
+    _Retired,
     _TierConfig,
 )
 
@@ -68,6 +73,19 @@ _LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 # Matches names produced by memory._pool_filename: "kvcr-<pool_id>-<32 hex>".
 _ORPHANED_POOL_NAME = re.compile(rf"{re.escape(_POOL_PREFIX)}-.+-[0-9a-f]{{32}}")
 _GB = 1 << 30
+
+
+def _pool_nodes(count: int) -> tuple[int | None, ...]:
+    """Optional list of preferred host memory nodes in Guard index order."""
+    value = os.getenv("KVCR_GUARD_NUMA_NODES")
+    if value is None:
+        return (None,) * count
+    parts = value.split(",")
+    if len(parts) != count or any(
+        not re.fullmatch(r"[0-9]{1,4}", s) or int(s) >= 1024 for s in parts
+    ):
+        raise ValueError("KVCR_GUARD_NUMA_NODES requires one node (0-1023) per Guard")
+    return tuple(map(int, parts))
 
 
 class _PoolRegistry:
@@ -86,17 +104,20 @@ class _PoolRegistry:
         compatibility_digest: str,
         heartbeat_timeout_seconds: float | None = None,
         startup_timeout_seconds: int | None = None,
+        instance: InstanceEndpoint | None = None,
     ) -> None:
         self._pool_dir = Path(pool_dir).resolve()
         if not self._pool_dir.is_dir():
             raise ValueError(f"KVCR pool directory does not exist: {self._pool_dir}")
         self._guard_count = guard_count
+        self.shard_layout = instance.shard_layout if instance else None
         self._guards: dict[int, _Guard] = {}
         self._refusing = threading.Event()
         # Stand-in until the owning server takes over; only it can stop the service.
         self.on_uncontained_failure = functools.partial(
             logger.critical, "Uncontained KVCR pool failure: %s"
         )
+        nodes = _pool_nodes(guard_count)
         self._purge_orphaned_pools()
         mapping_bytes = journal_bytes + sum(pool_sizes_bytes)
         for rank in range(guard_count):
@@ -106,6 +127,7 @@ class _PoolRegistry:
                     pool_size_bytes=mapping_bytes,
                     journal_bytes=journal_bytes,
                     pool_dir=self._pool_dir,
+                    preferred_node=nodes[rank],
                 )
                 # Built with the group, not a claim: a Guard that cannot attach its
                 # allocation is better discovered at startup than when a worker dies.
@@ -115,6 +137,7 @@ class _PoolRegistry:
                         functools.partial(self._guard_failed, rank),
                         compatibility_digest=compatibility_digest,
                         guard_index=rank,
+                        instance=instance,
                         pool_sizes_bytes=pool_sizes_bytes,
                         owner=owner,
                         refusing=self._refusing.is_set,
@@ -350,18 +373,30 @@ class _RequestHandler(socketserver.BaseRequestHandler):
 
         guard_index, listener_fd, lease = grant
         try:
+            if request.accept_retired_batches and response.dead_incarnations:
+                try:
+                    FramedConnection._encode_frame(response)
+                except KVCRMsgFramingError:
+                    self._send_retired(response.dead_incarnations)
+                    response = msgspec.structs.replace(response, dead_incarnations=())
             pool_fd = _open_pool_fd(response.spec)
-        except Exception:  # noqa: BLE001 - nothing sent yet: take the grant back
-            logger.exception("KVCR could not open the pool for a claimant")
+        except Exception:  # noqa: BLE001 - no pool sent yet: take the grant back
+            logger.exception("KVCR could not prepare a pool grant")
             os.close(listener_fd)
             self._release_or_fail(guard_index, lease, activated=False)
-            self._send_error(KVCRServiceError("KVCR could not open the pool"))
+            self._send_error(KVCRServiceError("KVCR could not prepare a pool grant"))
             return
         try:
             # No timeout: a held connection must wait as long as the lease lives.
             # Inside the try: shutdown may have landed; listener_fd closes either way.
             self.request.settimeout(None)
             self.channel.send_with_fd(response, pool_fd, listener_fd)
+        except KVCRMsgFramingError as error:
+            # Encoding failed before sendmsg, e.g. an old client cannot
+            # receive a large history. Neither descriptor has crossed.
+            if self._release_or_fail(guard_index, lease, activated=False):
+                self._send_error(error)
+            return
         # The lease is already granted and the send may have partially
         # crossed: releasing could double-grant a pool a claimant just mapped.
         # Hold it instead, under the same fencing as any lease: the claimant's
@@ -375,6 +410,18 @@ class _RequestHandler(socketserver.BaseRequestHandler):
                 with contextlib.suppress(OSError):
                     os.close(file_descriptor)
         self._await_release(guard_index, lease)
+
+    def _send_retired(self, identities: tuple[str, ...]) -> None:
+        """Keep every retirement proof. Only the final grant carries descriptors."""
+        try:
+            self.channel.send(_Retired(identities))
+        except KVCRMsgFramingError:
+            # Split by the actual encoded size limit, independent of ID length.
+            mid = len(identities) // 2
+            if not mid:
+                raise
+            self._send_retired(identities[:mid])
+            self._send_retired(identities[mid:])
 
     def _await_release(self, guard_index: int, lease: "_Lease") -> None:
         """Keep the lease alive with heartbeats until its release.
@@ -471,6 +518,8 @@ class _ThreadingUnixServer(
             raise KVCRServiceError(
                 "KVCR compatibility digest does not match the service"
             )
+        if request.shard_layout != self.registry.shard_layout:
+            raise KVCRServiceError("KVCR Guard rank layout does not match the service")
         liveness.incarnation = request.incarnation
         # Retain the Guard across a concurrent close; claim validates the request.
         guard = self.registry._guards.get(request.guard_index)
@@ -491,6 +540,7 @@ class _ThreadingUnixServer(
                 _PROTOCOL_VERSION,
                 dead_incarnations=guard.dead_incarnations,
                 heartbeat_enabled=guard.heartbeat_enabled,
+                shard_layout=request.shard_layout,
             ),
             (request.guard_index, listener_fd, lease),
         )
@@ -539,6 +589,7 @@ class _KVCRService:
         journal_bytes: int = _DEFAULT_JOURNAL_BYTES,
         heartbeat_timeout_seconds: float | None = None,
         startup_timeout_seconds: int | None = None,
+        instance: InstanceEndpoint | None = None,
     ) -> None:
         try:
             probe_pidfd = os.pidfd_open(os.getpid())
@@ -547,6 +598,9 @@ class _KVCRService:
                 "KVCR-Service requires pidfd_open (Linux 5.3+)"
             ) from error
         os.close(probe_pidfd)
+        if instance is not None and instance.guard_count != guard_count:
+            raise ValueError("Guard count does not match endpoint")
+        self._router: InstanceRouter | None = None
         self.socket_path = Path(socket_path).resolve()
         if not self.socket_path.parent.is_dir():
             raise ValueError(
@@ -563,6 +617,7 @@ class _KVCRService:
             compatibility_digest,
             heartbeat_timeout_seconds,
             startup_timeout_seconds,
+            instance=instance,
         )
         try:
             self._server = _ThreadingUnixServer(
@@ -570,6 +625,8 @@ class _KVCRService:
             )
             socket_stat = self.socket_path.stat(follow_symlinks=False)
             self._socket_identity = (socket_stat.st_dev, socket_stat.st_ino)
+            if instance is not None:
+                self._router = InstanceRouter(instance, self._server.fail)
         except BaseException:
             self._release_partial_construction()
             raise
@@ -581,6 +638,9 @@ class _KVCRService:
         if server is not None:
             with contextlib.suppress(OSError):
                 server.server_close()
+        if hasattr(self, "_socket_identity"):
+            with contextlib.suppress(OSError):
+                _unlink_if_identity(self.socket_path, self._socket_identity)
         with contextlib.suppress(BufferError, OSError):
             self._registry.close()
 
@@ -591,6 +651,8 @@ class _KVCRService:
         if self._server._fatal_error is not None:
             return 503, "service failed"
         now = time.monotonic()
+        if self._router is not None and now - self._router.last_progress > timeout:
+            return 503, "control router stalled"
         progress = self._server._last_progress
         if progress is not None and now - progress > timeout:
             return 503, "service stalled"
@@ -625,6 +687,8 @@ class _KVCRService:
         if self._closed:
             return
         first_error: BaseException | None = None
+        if self._router is not None:
+            self._router.close()
         try:
             self._server.close_connections()
         except OSError as error:
@@ -718,6 +782,22 @@ def _parse_pool_sizes_gb(value: str) -> tuple[int, ...]:
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse and validate the service's command line."""
     parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--instance-host", help="Expose a shared control endpoint on this IPv4 address"
+    )
+    parser.add_argument(
+        "--rank-local",
+        action="store_true",
+        help="Each Guard holds a different slice of the same logical block",
+    )
+    parser.add_argument(
+        "--instance-port", type=int, help="Public control port (default 17771)"
+    )
+    parser.add_argument(
+        "--private-base",
+        type=int,
+        help="First private Guard port on loopback (default 27771)",
+    )
     parser.add_argument("--socket-path", required=True)
     parser.add_argument("--pool-dir", required=True)
     parser.add_argument("--guard-count", type=int, required=True)
@@ -760,6 +840,24 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=os.environ.get("KVCR_LOG_LEVEL", "INFO"),
     )
     args = parser.parse_args(argv)
+    args.instance = None
+    if args.instance_host is not None:
+        try:
+            args.instance = InstanceEndpoint(
+                args.instance_host,
+                args.instance_port if args.instance_port is not None else 17771,
+                args.private_base if args.private_base is not None else 27771,
+                args.guard_count,
+                rank_local=args.rank_local,
+            )
+        except ValueError as error:
+            parser.error(str(error))
+    elif (
+        args.instance_port is not None
+        or args.private_base is not None
+        or args.rank_local
+    ):
+        parser.error("instance ports and --rank-local require --instance-host")
     if args.guard_count < 1:
         parser.error("--guard-count must be at least 1")
     if args.health_port is not None and not 1 <= args.health_port <= 65535:
@@ -826,6 +924,7 @@ def main() -> None:
                     args.socket_path,
                     args.pool_dir,
                     guard_count=args.guard_count,
+                    instance=args.instance,
                     pool_sizes_bytes=args.pool_sizes_bytes,
                     compatibility_digest=args.compatibility_digest,
                     heartbeat_timeout_seconds=(

@@ -1422,6 +1422,38 @@ def _metadata_refusal(source: str, wire_handle: int, **fields) -> dict:
     }
 
 
+def test_fresh_refusal_does_not_authorize_an_unidentified_shard_write():
+    from kvcr import ShardChannel
+
+    class RoutedControl(FakeBytesControl, ShardChannel):
+        initialize = close = None
+
+    control = RoutedControl(answers=False)
+    agent = FakeNixlAgent()
+    target = _new_kvcr(agent, FakePrimaryPinning(), control)
+    now = 0.0
+    target._core._clock = lambda: now
+    endpoint = "tcp://source:1"
+    _, wire = _acked_deliver(control, target, endpoint, BlockKey(b"k0"))
+    control.incoming.append(msgspec.msgpack.encode(_metadata_refusal(endpoint, wire)))
+    assert _start_write_sent(control, 1)["source_incarnation"] == "guard"
+    # The retry completed, but its metadata acknowledgement was lost.
+    agent.notifs["guard"] = [_write_done_notification(wire)]
+    assert _poll_until(target, bool)
+
+    control.sent.clear()
+    key = BlockKey(b"k1")
+    target.submit_hint(_router_hint(endpoint), request_id="next")
+    handle = target.deliver({key: [_mem_descriptor()]}, request_id="next")
+    _await_control_turn(target, control)
+    _await_control_turn(target, control, "again")
+    assert not control.sent
+    now = 1000.0
+    assert _poll_until(target, bool) == [
+        (handle, _op_entries({key: (OpEntryStatus.TIMEOUT, "deadline")}))
+    ]
+
+
 def test_retries_keep_metadata_despite_a_stale_ack_in_the_same_batch():
     control, agent = FakeBytesControl(), FakeNixlAgent(metadata=b"target-md")
     target = _new_kvcr(agent, FakePrimaryPinning(), control)
@@ -2938,6 +2970,8 @@ def test_probe_repeated_labels_require_all_positions(pair):
 
 def test_fresh_probe_succeeds_after_peer_replacement(pair):
     source, target = pair.source, pair.target
+    for peer in (source, target):
+        peer.control.send_observation = Mock(wraps=peer.control.send)
     kvcr = target.kvcr
     kvcr._core._key_adapter = _ConstantHashAdapter()
     key = BlockKey(b"k-probe")
@@ -2956,6 +2990,9 @@ def test_fresh_probe_succeeds_after_peer_replacement(pair):
     pair.until(lambda: delivery in target.results and pair.idle())
     assert target.results[delivery][key].success
     assert target.primary.raw[:16] == b"b" * 16
+    # Only the layout probe and its reply use the observation sockets.
+    for peer in (source, target):
+        peer.control.send_observation.assert_called_once()
 
 
 def _probe_target(*, config=None):

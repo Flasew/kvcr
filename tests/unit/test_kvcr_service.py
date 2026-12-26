@@ -27,7 +27,7 @@ from _kvcr_test_utils import _wait_until, free_port, listening_socket
 
 from kvcr import KVCRClient, KVCRServiceError
 from kvcr.config import G3Options
-from kvcr.runtime.control_channels import FramedConnection
+from kvcr.runtime.control_channels import FramedConnection, KVCRGuardProtocolError
 from kvcr.runtime.progress import _wait_for_wake
 from kvcr.service import protocol as guard_protocol
 from kvcr.service.guard import _Command, _Phase
@@ -269,6 +269,38 @@ def test_socket_is_private(tmp_path: Path) -> None:
     """Only the service owner can access its Unix socket."""
     with _running_server(tmp_path) as harness:
         assert stat.S_IMODE(harness.server.socket_path.stat().st_mode) == 0o600
+
+
+def test_claim_keeps_retired_sources_beyond_one_control_frame(tmp_path):
+    retired = tuple(f"{i:032x}" for i in range(33_000))
+    with _running_server(tmp_path) as harness:
+        guard = harness.server._registry._guards[0]
+        guard._dead_incarnations.update(retired)
+        # A legacy claimant gets an error, never an ambiguous held lease.
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+            connection.settimeout(3)
+            connection.connect(str(harness.server.socket_path))
+            channel = FramedConnection(connection)
+            worker = os.pidfd_open(os.getpid())
+            try:
+                channel.send_with_fd(_claim_request(), worker)
+            finally:
+                os.close(worker)
+            response = channel.receive(_CLAIM_RESPONSE_DECODER)
+            assert isinstance(response, _Error) and "too large" in response.message
+        # A stale identity must never certify a live writer as stopped.
+        with patch.object(guard_protocol.uuid, "uuid4", return_value=uuid.UUID(int=1)):
+            with pytest.raises(KVCRGuardProtocolError, match="active claimant"):
+                harness.client.claim(
+                    0, _TEST_POOL_LAYOUTS, _TEST_DIGEST, _control_bind(0)
+                )
+        hold = harness.client.claim(
+            0, _TEST_POOL_LAYOUTS, _TEST_DIGEST, _control_bind(0)
+        )
+        try:
+            assert hold._dead_incarnations == retired
+        finally:
+            hold.release()
 
 
 def test_client_claims_with_worker_pidfd_when_peer_option_is_unavailable(
@@ -1025,6 +1057,31 @@ def test_startup_rollback_gives_back_every_pool_but_a_wedged_one(
     assert [path.name.split("-")[1] for path in tmp_path.iterdir()] == ["pool_0"]
 
 
+@pytest.mark.parametrize("nodes", ["0", "1,-1", "0,1024", "1,"])
+def test_invalid_guard_numa_nodes_rejected_before_purge(tmp_path, monkeypatch, nodes):
+    monkeypatch.setenv("KVCR_GUARD_NUMA_NODES", nodes)
+    with patch.object(_PoolRegistry, "_purge_orphaned_pools") as purge:
+        with pytest.raises(ValueError, match="KVCR_GUARD_NUMA_NODES"):
+            _new_registry(tmp_path, guard_count=2)
+        purge.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("failure", "error"), [(KeyboardInterrupt(), KeyboardInterrupt), (-1, OSError)]
+)
+def test_failed_numa_allocation_rolls_back_all_groups(
+    tmp_path, monkeypatch, failure, error
+):
+    monkeypatch.setenv("KVCR_GUARD_NUMA_NODES", "1,0")
+    with patch("ctypes.CDLL") as lib:
+        policy = lib.return_value.set_mempolicy
+        policy.side_effect = [0, failure]
+        with pytest.raises(error):
+            _new_registry(tmp_path, guard_count=2)
+    assert [call.args[1][0] for call in policy.call_args_list] == [2, 1]
+    assert not list(tmp_path.iterdir())
+
+
 def test_startup_allocation_failure_rolls_back_before_listener(
     tmp_path: Path,
 ) -> None:
@@ -1254,7 +1311,9 @@ def test_promotion_failure_fails_the_pool_and_stops_the_whole_service(
     try:
         _claim(registry, 0, liveness)
 
-        _kill_and_wait(registry, 0, liveness)
+        liveness.kill()
+        # The actor marks the pool failed before notifying the service.
+        _wait_until(lambda: server.shutdown.call_args_list, timeout=5)
 
         assert server._fatal_error is failure
         server.shutdown.assert_called_once_with()

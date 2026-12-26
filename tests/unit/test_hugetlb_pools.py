@@ -2,10 +2,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """HugeTLB-first pool placement; a plain directory stands in for a hugetlbfs mount."""
 
+import ctypes
 import errno
 import os
 import sys
+import threading
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from _kvcr_test_utils import _recovered_record
@@ -109,6 +112,41 @@ def test_unavailable_hugetlb_uses_pool_dir(dirs, monkeypatch, case):
     owner = _allocate(base)
     assert Path(owner.spec.path).parent == base.resolve() and not _files(mount)
     owner.close()
+
+
+def test_numa_preference_survives_hugepage_fallback(dirs, monkeypatch):
+    base, mount = dirs
+    workers = []
+    reserve = memory._populate_pages
+
+    def prefer(mode, mask, size):
+        bits = ctypes.sizeof(ctypes.c_ulong) * 8
+        assert mode == 1 and size == 1024
+        assert sum(word << (i * bits) for i, word in enumerate(mask)) == 1 << 65
+        workers.append(threading.current_thread())
+        return 0
+
+    def populate(fd, offset, size):
+        assert threading.current_thread() is workers[-1]
+        if size == 2 * _PAGE:
+            raise OSError(errno.ENOSPC, "no huge pages")
+        reserve(fd, offset, size)
+
+    lib = Mock(set_mempolicy=Mock(side_effect=prefer))
+    monkeypatch.setattr(ctypes, "CDLL", Mock(return_value=lib))
+    monkeypatch.setattr(memory, "_populate_pages", populate)
+    owner = _KVCRPoolOwner.allocate(
+        pool_id="local",
+        pool_size_bytes=_SIZE,
+        journal_bytes=8192,
+        pool_dir=base,
+        preferred_node=65,
+    )
+    try:
+        assert len(workers) == 2 and all(not t.is_alive() for t in workers)
+        assert Path(owner.spec.path).parent == base and not _files(mount)
+    finally:
+        owner.close()
 
 
 def test_purge_skips_an_unopenable_or_symlinked_hugetlb_dir(dirs, monkeypatch):

@@ -943,8 +943,12 @@ class _RemoteFWDram:
         if includes_metadata:
             payload.target_agent_metadata = progress.nixl_agent_metadata
             payload.target_regions = progress._memory_regions
+        observation = isinstance(payload, (_LayoutProbe, _LayoutProbeAck))
         try:
-            sent = self._control.send(endpoint, msgspec.msgpack.encode(payload))
+            send = self._control.send
+            if observation:
+                send = getattr(self._control, "send_observation", send)
+            sent = send(endpoint, msgspec.msgpack.encode(payload))
         except Exception:
             logger.warning("KVCR control send failed to %s", endpoint, exc_info=True)
             sent = False
@@ -952,7 +956,7 @@ class _RemoteFWDram:
             "control_enqueue", started_at, "success" if sent else "failed"
         )
         if not sent:
-            if not isinstance(payload, (_LayoutProbe, _LayoutProbeAck)):
+            if not observation:
                 self._invalidate_control_peer(endpoint)
                 # A source we could not reach must answer again before a start_write.
                 self._source_answered_at.pop(endpoint, None)

@@ -28,6 +28,7 @@ from ..config import (
 )
 from ..runtime.control_channels import KVCRServiceError, ZmqPeerControlChannel
 from ..runtime.core import _BlockRecord, _KVCRCore
+from ..runtime.instance import InstanceEndpoint, ShardChannel
 from ..types import BlockKey, PoolBlockLayouts
 from .memory import (
     KVCRPoolAttachment,
@@ -372,6 +373,7 @@ class _Guard:
         *,
         compatibility_digest: str,
         guard_index: int = 0,
+        instance: InstanceEndpoint | None = None,
         pool_sizes_bytes: tuple[int, ...],
         owner: _KVCRPoolOwner | None = None,
         refusing: Callable[[], bool] = lambda: False,
@@ -382,6 +384,7 @@ class _Guard:
             _MIN_HEARTBEAT_TIMEOUT_SECONDS <= heartbeat_timeout_seconds < float("inf")
         ):
             raise ValueError("KVCR Guard heartbeat timeout must be at least 1 s")
+        self._instance = instance
         self._spec = spec
         self._guard_index = guard_index
         # Owned here, not by the registry: one thread owns one pool group, so a
@@ -436,7 +439,7 @@ class _Guard:
 
     @property
     def dead_incarnations(self) -> tuple[str, ...]:
-        """Snapshot confirmed deaths for a replacement primary's claim."""
+        """Snapshot sources fenced by process death or quiescent shutdown."""
         with self._phase_lock:
             return tuple(sorted(self._dead_incarnations))
 
@@ -448,6 +451,10 @@ class _Guard:
         # Attaching is not thread-affine; done here so a failure surfaces
         # directly, with nothing to tear down.
         self._recovery.prepare()
+        # Reserve all private ports before the public listener appears.
+        # _PoolLease.bind rejects a claim that requests any other address.
+        if self._instance is not None:
+            self._pool_lease.bind(self._instance.private_address(self._guard_index))
         self._thread.start()
 
     def claim(
@@ -773,10 +780,15 @@ class _Guard:
         granted_fd = -1
         try:
             granted_fd = os.dup(listener.fileno())
-            # from_shared_listener detaches its argument; give it a duplicate.
+            # The standby takes ownership of a duplicate listener.
             duplicate = socket.socket(fileno=os.dup(listener.fileno()))
             try:
-                control = ZmqPeerControlChannel.from_shared_listener(duplicate)
+                if self._instance is None:
+                    control = ZmqPeerControlChannel.from_shared_listener(duplicate)
+                else:
+                    control = ShardChannel.standby(
+                        self._instance, self._guard_index, duplicate
+                    )
             except BaseException:
                 duplicate.close()
                 raise
@@ -814,7 +826,7 @@ class _Guard:
                 raise KVCRServiceError(str(error)) from error
             raise
 
-    def _stand_down(self, lease: "_Lease") -> None:
+    def _stand_down(self, lease: "_Lease", *, activated: bool = True) -> None:
         """End this lease, keeping what it left for the next primary.
         Staleness was decided at actor dispatch; here the lease is current.
         """
@@ -829,6 +841,10 @@ class _Guard:
             with self._phase_lock:
                 self._pool_lease.clear_if_current(lease)
         with self._phase_lock:
+            # The primary releases an active lease only after native access
+            # stops. A peer may still be probing a write lost during handoff.
+            if activated and self._instance is not None and lease.incarnation:
+                self._dead_incarnations.add(lease.incarnation)
             self._phase = _Phase.IDLE
 
     def _abort(self, lease: "_Lease") -> None:
@@ -843,7 +859,7 @@ class _Guard:
                 self._fail(error)
                 raise
             return
-        self._stand_down(lease)
+        self._stand_down(lease, activated=False)
 
     def _promote_for(self, lease: "_Lease") -> None:
         """Take the pool over from the primary that just died."""
@@ -1095,6 +1111,12 @@ class _Guard:
             raise RecoveryMirrorError("a serving Guard has no state to hand back")
         self._log_promotion_stage("handback_start")
         core.close()
+        if self._instance is not None:
+            # A target may still be probing this Guard's writes through the
+            # shared endpoint. Only a successful close proves quiescence.
+            incarnation = core._remote_fw_dram._dangling_ops.incarnation
+            with self._phase_lock:
+                self._dead_incarnations.add(incarnation)
         self._log_promotion_stage("core_closed")
         self._recovery.hand_back(core._block_record_map)
         self._log_promotion_stage("handback_done")
