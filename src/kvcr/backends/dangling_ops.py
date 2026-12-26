@@ -47,7 +47,19 @@ class _DanglingOps:
         self.incarnation = uuid.uuid4().hex
         self.dead_incarnations: set[str] = set()
         self.sources: dict[str, str] = {}
+        self.source_epochs: dict[str, object] = {}
         self.source_writes: dict[tuple[str, OpHandle], _SourceWriteStatus] = {}
+
+    def remember_source(self, endpoint: str, incarnation: str | None) -> None:
+        # A delayed metadata ack can restore a previous name after a restart.
+        # Rotate the token on replacement or refusal, never on a refresh.
+        previous = self.sources.get(endpoint)
+        if previous is not None and previous != incarnation:
+            self.source_epochs[endpoint] = object()
+        if incarnation is None:
+            self.sources.pop(endpoint, None)
+        else:
+            self.sources[endpoint] = incarnation
 
     def poll_source(
         self, progress: "_KVCRProgress", op: "_SourceWriteOp", *, cancelling: bool
@@ -228,7 +240,7 @@ class _DanglingOps:
         expected = op.source_incarnation
         if expected and payload.dead_incarnation == expected:
             # Guard verified process death or quiescent shutdown of its own core.
-            self.sources[endpoint] = incarnation
+            self.remember_source(endpoint, incarnation)
             self._backend._refused_writes[("target", handle)] = {
                 "success": False,
                 "reason": Reason.SOURCE_RESTARTED.value,

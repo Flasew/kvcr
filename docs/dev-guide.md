@@ -163,6 +163,8 @@ Same-process DRAM and GPU copies with the UCX backend use CUDA 13 batching by de
 
 KVCR also tries to register local DRAM pools with CUDA at startup. This can speed up copies but may pin the full pools until shutdown. Set `KVCR_LOCAL_CUDA_REGISTER=0` to skip registration while keeping CUDA batching.
 
+Set `KVCR_CUDA_COPY_STREAMS=2` or `4` on the worker to split eligible CUDA batches of at least 96 MiB across that many streams. A batch needs at least one copy per stream. Other settings and smaller batches use one stream. KVCR polls larger batches more frequently for up to 10 ms, which can consume more progress-thread CPU.
+
 To verify the fast path, enable `INFO` logging for `kvcr.runtime.progress` before starting the worker. Each agent logs `KVCR local cudaMemcpyBatchAsync completed agent=… device=…` once, after its first successful same-process batch.
 
 For `on_resilience_event` and optional framework-memory quarantine, see the [resilience contract](design_overview.md#failed-peers-and-dangling-operations).

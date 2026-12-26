@@ -5,6 +5,7 @@
 import logging
 from collections import deque
 from collections.abc import Callable, Collection, Mapping
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from itertools import islice
 from typing import TYPE_CHECKING, Literal, cast
@@ -169,20 +170,23 @@ class _LocalCopyOp(_ProgressOp):
                     return True, True
                 self.transfer_id, submitted = transfer
                 self.failure_latched = not submitted
-                if not submitted:
-                    logger.debug(
-                        "KVCR_EVENT local_copy_submit_failed op=%s", self.op_id
-                    )
                 observed_work = True
             except Exception:
                 logger.warning("KVCR local transfer submission failed", exc_info=True)
                 return True, True
 
+            if not submitted:
+                with suppress(Exception):
+                    logger.debug(
+                        "KVCR_EVENT local_copy_submit_failed op=%s", self.op_id
+                    )
+
         transfer_id = self.transfer_id
         if transfer_id is None:
             raise RuntimeError(f"KVCR local copy {self.op_id!r} lost transfer")
         if not self.failure_latched and self.clock() >= self.deadline:
-            logger.debug("KVCR_EVENT local_copy_deadline_expired op=%s", self.op_id)
+            with suppress(Exception):
+                logger.debug("KVCR_EVENT local_copy_deadline_expired op=%s", self.op_id)
             self.failure_latched = True
             observed_work = True
         if self.failure_latched and observed_work and self.deliver_op_id is None:

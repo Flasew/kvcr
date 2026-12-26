@@ -170,9 +170,15 @@ class KVCR:
         self,
         keys: Collection[BlockKey],
         request_id: str | None = None,
+        *,
+        expected_layout: list[str] | None = None,
     ) -> list[tuple[QueryStatus, CacheTier | None]]:
-        """Return the best currently known status and tier for each key."""
-        return self._core.query(keys, request_id)
+        """Return the best currently known status and tier for each key.
+
+        With expected_layout, local hits must match the entire declared block.
+        A remote candidate still needs a probe to confirm its availability.
+        """
+        return self._core.query(keys, request_id, expected_layout=expected_layout)
 
     def align_sequence(
         self, ordered_keys: list[BlockKey], use_current_time: bool = False
@@ -216,9 +222,19 @@ class KVCR:
         keys: Collection[BlockKey],
         request_id: str | None = None,
         expected_layout: list[str] | None = None,
+        *,
+        confirm: bool = False,
     ) -> OpHandle:
-        """Asynchronously check block availability without reserving data."""
-        return self._core.probe(keys, request_id, expected_layout)
+        """Asynchronously check block availability without reserving data.
+
+        With confirm=True, supply up to 256 keys of 1–4096 bytes each and
+        an explicit whole-block layout of up to 1024 pieces. A remote hit
+        requires a fresh reply from the hinted source. Its confirmation
+        expires at the operation deadline, capped at five seconds.
+        If the peer changes, submit a new hint before retrying.
+        A subsequent delivery still has to claim the bytes.
+        """
+        return self._core.probe(keys, request_id, expected_layout, confirm=confirm)
 
     def release(
         self,
