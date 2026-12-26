@@ -98,6 +98,7 @@ class _LocalDramResidency(msgspec.Struct, gc=False, eq=False):
     _layout: tuple[str, ...] | None = None
     _pool_counts: tuple[tuple[str, int], ...] | None = None
     _cached_size: int | None = None
+    publication: int = 0
     source_readers: int = 0  # Includes completed reads awaiting access accounting.
 
     def __post_init__(self) -> None:
@@ -142,6 +143,15 @@ class _LocalDramResidency(msgspec.Struct, gc=False, eq=False):
         if self._layout is None:
             self._layout = tuple(name for name, _ in self.slots)
         return self._layout
+
+    def matches_layout(self, expected: tuple[str, ...]) -> bool:
+        """Check all pieces of an exact-layout read, including pending fills."""
+        return (
+            not self.retire_on_release
+            and not self.pending_labels
+            and self.key_layout == expected
+            and self.layout == expected
+        )
 
     @property
     def pool_counts(self) -> tuple[tuple[str, int], ...]:
@@ -192,6 +202,7 @@ class _SourceState:
         self.lock = threading.Lock()
         # None keeps allocated, unpublished keys on the caller's preparation path.
         self.index: dict[BlockKey, _LocalDramResidency | None] = {}
+        self.sequence = 0
         self.active: dict[BlockKey, _LocalDramResidency] = {}
         # Active partial reads protect MOVE admission. Successful completions
         # share one idle deadline per key, independent of the number of peers.
@@ -321,7 +332,29 @@ class _LocalDramPools:
         with state.lock:
             if refs is not None:
                 residency.refs = refs
+            state.sequence += 1
+            residency.publication = state.sequence
             state.index[key] = residency
+
+    def publications(
+        self, keys: tuple[BlockKey, ...], layout: tuple[str, ...]
+    ) -> tuple[tuple[BlockKey, int | None], ...]:
+        """Inspect published whole keys only. Delivery still acquires a reader."""
+        # Like check_layouts, observe each key independently. A busy reader
+        # lock must not turn the entire batch into a malformed empty reply.
+        index = self._source_state.index
+        return tuple(
+            (
+                key,
+                entry.publication
+                if (entry := index.get(key)) is not None
+                and entry.state is _LocalDramState.READY
+                and entry.matches_layout(layout)
+                and index.get(key) is entry
+                else None,
+            )
+            for key in keys
+        )
 
     def check_layouts(
         self,

@@ -169,6 +169,8 @@ class OpEntryResult(msgspec.Struct, frozen=True):
     release_handle: ReleaseHandle | None = None
     # Why the block was not delivered: a lower-cased ``Reason`` name, or None.
     reason: str | None = None
+    # Only confirmed remote probes carry a source observation.
+    confirmation: dict[str, str | float | int | None] | None = None
 
     @property
     def success(self) -> bool:
