@@ -8,6 +8,7 @@ from itertools import chain
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from ..runtime.core import logger
+from ..runtime.instance import ShardChannel
 from ..types import BlockKey, MemoryRef, OpHandle, Reason, TransferError
 from .remote_ops import _SourceWriteState, _WriteProbe, _WriteProbeAck
 
@@ -15,6 +16,8 @@ if TYPE_CHECKING:
     from ..runtime.progress import _KVCRProgress
     from .remote_fw_dram import _RemoteFWDram
     from .remote_ops import _SourceWriteOp, _TargetPullOp
+
+_QUARANTINE_PROBE_INTERVAL_SECONDS = 1.0
 
 
 def _log_resilience_event(error: Exception) -> None:
@@ -127,15 +130,25 @@ class _DanglingOps:
             )
         )
 
-    def poll_target(self, progress: "_KVCRProgress", op: "_TargetPullOp") -> bool:
-        first_poll = not op.uncertain
-        if first_poll:
+    @property
+    def sharded(self) -> bool:
+        return isinstance(self._backend._control, ShardChannel)
+
+    def poll_target(
+        self, progress: "_KVCRProgress", op: "_TargetPullOp", now: float
+    ) -> bool:
+        if not op.uncertain:
             op.uncertain = True
             self.report_target(op, "uncertain")
             self._backend._progress_outbound.append(replace(op))
             self._backend._invalidate_control_peer(op.remote_ctrl_ep)
-            return self.probe(progress, op)
-        return False
+        elif now < op.retry_probe_at:
+            return False
+        # A full private queue can discard both probes during promotion.
+        # Only a reply about the original source can establish quiescence.
+        if op.source_incarnation and self.sharded:
+            op.retry_probe_at = now + _QUARANTINE_PROBE_INTERVAL_SECONDS
+        return self.probe(progress, op)
 
     def report_target(
         self, op: "_TargetPullOp", state: Literal["uncertain", "quiesced"]
@@ -214,7 +227,7 @@ class _DanglingOps:
             return
         expected = op.source_incarnation
         if expected and payload.dead_incarnation == expected:
-            # Guard verifies death of this process, not just an expired heartbeat.
+            # Guard verified process death or quiescent shutdown of its own core.
             self.sources[endpoint] = incarnation
             self._backend._refused_writes[("target", handle)] = {
                 "success": False,

@@ -239,6 +239,8 @@ uv run kvcr-service \
 
 The five flags above are required. Logging, heartbeat fencing, Guard startup timeout, and HTTP health options are optional.
 
+For GPU-local pools, set `KVCR_GUARD_NUMA_NODES` on the service to one preferred NUMA node per Guard in index order, for example `0,0,1,1` for four Guards. By default the service uses the host memory policy. Explicit placement requires `libnuma.so.1` and permission to call `set_mempolicy`. Invalid settings or failure to set the requested policy prevent startup. Linux can still allocate pages on another node.
+
 When loading a wheel through `PYTHONPATH` without installing it, use `python3 -m kvcr.service.server` with the same flags.
 
 Add `--health-port 9092` to enable read-only `GET /live` and `GET /ready` probes. The listener binds before pool allocation, to `127.0.0.1` by default; use `--health-host 0.0.0.0` for a Kubernetes probe and restrict network access to the probe port. During allocation and mapping, `/live` returns 200 and `/ready` returns 503. Both return 503 on a known failure, a dead Guard thread, a stalled Unix accept loop, or shutdown.
@@ -279,6 +281,8 @@ Pool mappings and the `KVCRPoolHold` must not be used by forked children; create
 A `KVCRGuardConfig` opts into a service pool group and its Guard together; the framework control must support a shared listener or startup is refused. Without this configuration, KVCR neither contacts the service nor builds a Guard. Make the configured NIXL backends available in each process that uses them; availability is not checked across processes.
 
 The service binds the control endpoint and gives the claimant a duplicate. After a worker dies, its Guard serves recovered G2 data from the whole pool group at that same endpoint. A replacement primary takes back the group and its recovered records; a claimant that cannot inherit the endpoint is refused. A clean release returns the Guard to standby and the group to claimable. Takeover and handback cost time linear in the number of recovered blocks.
+
+To share one public control endpoint across ranks, set `--instance-host` to a reachable IPv4 address. The service owns the public listener (`--instance-port`, default `17771`) and hands each worker its private loopback listener (`--private-base`, default `27771`, plus the Guard index). Use `ShardChannel(instance, rank)` with a matching `InstanceEndpoint` on every worker. All communicating replicas must use shared endpoints and agree on the Guard count, rank assignment and layout. Enable `--rank-local` on both sides when each rank holds a slice of every block. Otherwise each block belongs to the rank selected by `shard_for_hash`.
 
 Registering a large host pool can take tens of seconds, so a Guard prepares its core in the background and a claim does not wait for it. A promotion waits for the preparation to finish, up to `--startup-timeout-seconds`; while it waits, the Guard processes no release, abort or close.
 

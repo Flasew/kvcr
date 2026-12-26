@@ -87,7 +87,7 @@ class _TierConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
                 )
 
 
-class _Claim(msgspec.Struct, frozen=True, tag="claim"):
+class _Claim(msgspec.Struct, frozen=True, tag="claim", omit_defaults=True):
     guard_index: Annotated[int, msgspec.Meta(ge=0)]
     compatibility_digest: str
     tier_config: _TierConfig
@@ -95,6 +95,8 @@ class _Claim(msgspec.Struct, frozen=True, tag="claim"):
     control_port: Annotated[int, msgspec.Meta(ge=1, le=65535)]
     version: ProtocolVersion
     incarnation: Annotated[str, msgspec.Meta(min_length=1)] | None = None
+    shard_layout: tuple[str, int, int, bool] | None = None
+    accept_retired_batches: bool = False
 
     def __post_init__(self) -> None:
         # A literal address, because the service binds this holding the lock
@@ -120,6 +122,12 @@ class _Heartbeat(msgspec.Struct, frozen=True, tag="heartbeat"):
     version: ProtocolVersion
 
 
+class _Retired(msgspec.Struct, frozen=True, tag="retired"):
+    """A page of source identities, never a grant of pool access."""
+
+    identities: tuple[str, ...]
+
+
 class _Granted(msgspec.Struct, frozen=True, tag="granted"):
     guard_index: int
     spec: KVCRPoolSpec
@@ -128,6 +136,7 @@ class _Granted(msgspec.Struct, frozen=True, tag="granted"):
     version: ProtocolVersion
     dead_incarnations: tuple[str, ...] = ()
     heartbeat_enabled: bool = False
+    shard_layout: tuple[str, int, int, bool] | None = None
 
 
 class _Released(msgspec.Struct, frozen=True, tag="released"):
@@ -143,14 +152,14 @@ def _claim_fd_counts(_claim: _Claim) -> tuple[int, ...]:
     return (0, 1)  # the worker's pidfd, when it has one
 
 
-def _response_fd_counts(response: "_Granted | _Error") -> tuple[int, ...]:
-    """An error carries none; a grant the pool, then the control listener."""
-    return (0,) if isinstance(response, _Error) else (2,)
+def _response_fd_counts(response: "_Granted | _Error | _Retired") -> tuple[int, ...]:
+    """Only the final grant carries descriptors for the pool and listener."""
+    return (2,) if isinstance(response, _Granted) else (0,)
 
 
 _CLAIM_DECODER = msgspec.msgpack.Decoder(_Claim)
 _HOLD_DECODER = msgspec.msgpack.Decoder(_Heartbeat | _Release)
-_CLAIM_RESPONSE_DECODER = msgspec.msgpack.Decoder(_Granted | _Error)
+_CLAIM_RESPONSE_DECODER = msgspec.msgpack.Decoder(_Granted | _Error | _Retired)
 _RELEASE_RESPONSE_DECODER = msgspec.msgpack.Decoder(_Released | _Error)
 
 
@@ -272,8 +281,11 @@ class KVCRPoolHold:
         self._control_listener_fd = None
 
     def release(self, *, activated: bool = True) -> None:
-        """Stop local access before releasing the connection-scoped lease.
+        """Unmap the pool and release the connection-scoped lease.
 
+        Before calling, stop all access under this lease, including native
+        transfers. A replacement may use a clean release to tell peers that
+        the former primary can no longer write to their destinations.
         ``activated=False`` tells the service this lease never served: the
         Guard it stood down may resume instead of leaving the pool group idle.
         """
@@ -314,6 +326,8 @@ class KVCRClient:
         control_bind: tuple[str, int],
         g3: G3Options | None = None,
         remote_fw_dram_backend: str = "UCX",
+        *,
+        shard_layout: tuple[str, int, int, bool] | None = None,
     ) -> KVCRPoolHold:
         """Claim and map one Guard-owned pool group."""
         g3_config = g3 and {
@@ -335,8 +349,10 @@ class KVCRClient:
                 },
                 "control_host": control_bind[0],
                 "control_port": control_bind[1],
+                "shard_layout": shard_layout,
                 "version": _PROTOCOL_VERSION,
                 "incarnation": uuid.uuid4().hex,
+                "accept_retired_batches": True,
             },
             type=_Claim,
         )
@@ -355,13 +371,23 @@ class KVCRClient:
                     connection.send_with_fd(request, worker_pidfd)
                 finally:
                     os.close(worker_pidfd)
-            response, received_fds = connection.receive_with_fd(
-                _CLAIM_RESPONSE_DECODER, _response_fd_counts
-            )
+            retired = []
+            while True:
+                response, received_fds = connection.receive_with_fd(
+                    _CLAIM_RESPONSE_DECODER, _response_fd_counts
+                )
+                if not isinstance(response, _Retired):
+                    break
+                retired.extend(response.identities)
             if isinstance(response, _Error):
                 raise KVCRServiceError(response.message)
             pool_fd, listener_fd = received_fds
             grant_received = True
+            history = tuple(retired) + response.dead_incarnations
+            if request.incarnation in history:
+                raise KVCRGuardProtocolError("Guard retired the active claimant")
+            if response.shard_layout != request.shard_layout:
+                raise KVCRServiceError("Guard did not confirm this rank layout")
             spec, granted_pools = _grant_layout(
                 response, guard_index, request.tier_config
             )
@@ -384,7 +410,7 @@ class KVCRClient:
                 _connection=connection,
                 _control_listener_fd=listener_fd,
                 _incarnation=request.incarnation,
-                _dead_incarnations=response.dead_incarnations,
+                _dead_incarnations=history,
                 _heartbeat_enabled=response.heartbeat_enabled,
             )
         except BaseException as error:

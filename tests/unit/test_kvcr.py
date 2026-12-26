@@ -469,7 +469,7 @@ def test_service_journal_is_attached_before_primary_start(
         "clear_recovery_snapshot",
         lambda _pool: events.append("clear"),
     )
-    primary_control = Mock()
+    primary_control = Mock(shard_layout=("tcp://127.0.0.1:4567", 5552, 4, True))
     primary_control.control_bind_address.return_value = ("127.0.0.1", 5555)
     primary_control.adopt_listener.side_effect = lambda fd: events.append(f"adopt:{fd}")
     g3_config = G3Options(
@@ -498,6 +498,7 @@ def test_service_journal_is_attached_before_primary_start(
         ("127.0.0.1", 5555),
         g3_config,
         "REMOTE",
+        shard_layout=("tcp://127.0.0.1:4567", 5552, 4, True),
     )
     assert constructor.call_args.args[1].framework_control is primary_control
     assert constructor.call_args.args[2].g3 is g3_config
@@ -947,6 +948,8 @@ def test_close_preserves_backends_when_progress_is_not_quiescent(
         core._remote_fw_dram, "close_main", lambda: cleaned.append("remote")
     )
     monkeypatch.setattr(core, "_progress", _StubProgress(error, quiescent=False))
+    hold = Mock()
+    kvcr._pool_hold = hold
     removal = InventoryEvent((BlockKey(b"last"),), CacheTier.LOCAL_G2, True)
     delivered = []
     monkeypatch.setattr(core, "_inventory_sink_callback", delivered.append)
@@ -958,9 +961,11 @@ def test_close_preserves_backends_when_progress_is_not_quiescent(
             kvcr.close()
     assert cleaned == []
     assert delivered == []
+    hold.release.assert_not_called()
 
     monkeypatch.setattr(core, "_progress", _StubProgress(None, quiescent=True))
     kvcr.close()
+    hold.release.assert_called_once_with()
     assert delivered == [removal]
 
 

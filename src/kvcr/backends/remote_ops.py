@@ -302,6 +302,7 @@ class _TargetPullOp(_RemoteOp):
     success: bool = False
     completed_keys: set[BlockKey] = field(default_factory=set)
     probe_sent: bool = False
+    retry_probe_at: float = float("inf")
     source_incarnation: str | None = None
     uncertain: bool = False
     retried: bool = False
@@ -395,7 +396,11 @@ class _TargetPullOp(_RemoteOp):
             sent = False
             # start_write lets the source write into the destinations, so a source
             # that may be gone must answer first.
-            if backend._source_quiet(self.remote_ctrl_ep, now):
+            # A fresh refusal can leave a shared endpoint without an owner
+            # identity. A later Guard needs that identity to prove quiescence.
+            if backend._source_quiet(self.remote_ctrl_ep, now) or (
+                self.source_incarnation is None and backend._dangling_ops.sharded
+            ):
                 awaiting = self._await_source(progress, now)
                 if awaiting is not None:
                     return awaiting
@@ -566,7 +571,7 @@ class _TargetPullOp(_RemoteOp):
         if self.state is _TargetPullState.QUARANTINED:
             # Retain this tombstone indefinitely until quiescence is proven;
             # elapsed time alone cannot make its destination safe to reuse.
-            return False, backend._dangling_ops.poll_target(progress, self)
+            return False, backend._dangling_ops.poll_target(progress, self, now)
 
         if self.state is _TargetPullState.WAITING_TERMINAL:
             if now >= self.deadline:
@@ -579,7 +584,7 @@ class _TargetPullOp(_RemoteOp):
                         reason=Reason.DEADLINE,
                         retain_cause=True,
                     )
-                backend._dangling_ops.poll_target(progress, self)
+                backend._dangling_ops.poll_target(progress, self, now)
                 backend._record_progress_duration(scope, self.started_at, "timeout")
                 # Quarantine only ever ends in quiescence, so count here.
                 self._record_unserved(scope)
