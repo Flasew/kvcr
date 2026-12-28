@@ -163,7 +163,7 @@ kvcr = KVCR(
 )
 
 kvcr.deposit(blocks, no_evict=False, hints=None, *, expected_layout=None)  # completion includes per-key status and, with no_evict, a release handle
-kvcr.query(block_key_list, request_id=None) -> list[tuple[Status, CacheTier | None]] # HIT/MISS/FETCHING/FETCHABLE with known location
+kvcr.query(block_key_list, request_id=None, *, expected_layout=None) -> list[tuple[Status, CacheTier | None]] # HIT/MISS/FETCHING/FETCHABLE with known location
 kvcr.probe(block_key_list, request_id=None, expected_layout=None) -> OperationHandle # async availability check with optional layout specification
 kvcr.fetch(block_key_list, request_id=None, expected_layout=None, hints=None) -> OperationHandle # completion includes per-key status, locations, and a release handle
 kvcr.deliver(blocks, request_id=None) -> OperationHandle
@@ -215,6 +215,8 @@ When the framework asks the KVCR whether a block is available, the KVCR responds
 - `FETCHING(destination_tier)` - a fetch into the reported tier is in progress
 - `FETCHABLE(source_tier)` - not started, but the KVCR knows a source tier
 - `MISS(None)` - not found in any tier the KVCR currently knows about
+
+Pass `expected_layout` to `query` when the caller needs a complete local block before skipping computation. A local DRAM hit then requires all declared pieces to be ready and match that layout. A remote candidate still requires a separate check.
 
 These statuses describe current KVCR knowledge, not a reservation or guarantee. A local DRAM `HIT` may be evicted before a later operation claims it, and a `FETCHABLE` result for peer DRAM means a request-scoped router hint identifies a peer KVCR that may source the block. The peer may ultimately serve it from KVCR-owned or pinned framework-owned DRAM; actual readability is confirmed only when the transfer and any required `request_pin` succeed. Framework-owned HBM can follow the same path if a deployment exposes GPU KV through the pin API. The framework may use the query result to decide whether to issue either call. To obtain the data, the framework calls `fetch` or `deliver` and waits for completion; either operation may return an error. A remote `FETCHABLE` result also records a source preference for later deliveries of that key within the request.
 

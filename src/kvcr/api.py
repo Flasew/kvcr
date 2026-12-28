@@ -170,9 +170,15 @@ class KVCR:
         self,
         keys: Collection[BlockKey],
         request_id: str | None = None,
+        *,
+        expected_layout: list[str] | None = None,
     ) -> list[tuple[QueryStatus, CacheTier | None]]:
-        """Return the best currently known status and tier for each key."""
-        return self._core.query(keys, request_id)
+        """Return the best currently known status and tier for each key.
+
+        With expected_layout, local hits must match the entire declared block.
+        A remote candidate still needs a probe to confirm its availability.
+        """
+        return self._core.query(keys, request_id, expected_layout=expected_layout)
 
     def align_sequence(
         self, ordered_keys: list[BlockKey], use_current_time: bool = False

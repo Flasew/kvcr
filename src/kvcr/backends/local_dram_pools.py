@@ -143,6 +143,15 @@ class _LocalDramResidency(msgspec.Struct, gc=False, eq=False):
             self._layout = tuple(name for name, _ in self.slots)
         return self._layout
 
+    def matches_layout(self, expected: tuple[str, ...]) -> bool:
+        """Check all pieces of an exact-layout read, including pending fills."""
+        return (
+            not self.retire_on_release
+            and not self.pending_labels
+            and self.key_layout == expected
+            and self.layout == expected
+        )
+
     @property
     def pool_counts(self) -> tuple[tuple[str, int], ...]:
         """(pool, slot count) pairs; a tuple so it stays out of the GC."""
