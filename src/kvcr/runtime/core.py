@@ -921,10 +921,18 @@ class _KVCRCore:
         keys: Collection[BlockKey],
         request_id: str | None = None,
         expected_layout: list[str] | None = None,
+        *,
+        confirm: bool = False,
     ) -> OpHandle:
         """Check readiness on the current delivery route without reserving data."""
         deadline = self._operation_deadline()
         declaration = self._validate_expected_layout(expected_layout)
+        if confirm:
+            if not declaration or len(declaration) > 1024:
+                raise ValueError("Confirmed probes require an explicit piece layout")
+            if len(keys) > 256 or any(not 0 < len(key) <= 4096 for key in keys):
+                raise ValueError("Confirmed probe exceeds the batch limit")
+            deadline = min(deadline, self._clock() + 5)
         op_handle = next(self._op_handles)
         immediate_results: dict[BlockKey, OpEntryResult] | None = None
         with self._state_lock:
@@ -939,7 +947,7 @@ class _KVCRCore:
                 elif tier is CacheTier.LOCAL_G2:
                     assert record is not None and record.local_dram is not None
                     initial_results[key] = self._classify_local_probe_key(
-                        record.local_dram, declaration
+                        record.local_dram, declaration, confirm
                     )
                 elif tier is CacheTier.G3:
                     assert record is not None and record.g3 is not None
@@ -948,7 +956,10 @@ class _KVCRCore:
                         _SUCCESS_RESULT
                         if declaration is None
                         or declaration == layout
-                        or _layout_indices(layout, declaration) is not None
+                        or (
+                            not confirm
+                            and _layout_indices(layout, declaration) is not None
+                        )
                         else _LAYOUT_MISMATCH_RESULT
                     )
                 elif request_id is not None:
@@ -965,6 +976,7 @@ class _KVCRCore:
                     initial_results,
                     request_id,
                     deadline=deadline,
+                    confirm=confirm,
                 )
         if immediate_results is not None:
             self._complete(op_handle, immediate_results)
@@ -974,7 +986,10 @@ class _KVCRCore:
         self,
         residency: _LocalDramResidency,
         declaration: tuple[str, ...] | None,
+        confirm: bool,
     ) -> OpEntryResult:
+        if confirm and (not declaration or not residency.matches_layout(declaration)):
+            return _NOT_RESIDENT_RESULT
         if declaration is None or declaration == residency.layout:
             return (
                 _SUCCESS_RESULT
