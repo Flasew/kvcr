@@ -20,10 +20,6 @@ logger = logging.getLogger(__name__)
 _ResolveRegion = Callable[["_TransferRef"], RegionDescriptor]
 
 
-class _CudaContextUnavailable(RuntimeError):
-    """The stream's context could not be activated before the runtime call."""
-
-
 class _CudaContextLost(BaseException):
     """Bypass per-operation error handlers. Even NIXL cleanup is unsafe."""
 
@@ -34,6 +30,7 @@ class _CudaStream:
     handle: Any
     context: Any
     fast_poll_until: float = 0.0
+    pending: bool = False
 
 
 class _CudaCopier:
@@ -125,38 +122,48 @@ class _CudaCopier:
         deliver = dst[0].framework
         gpu, host = (dst, src) if deliver else (src, dst)
         device = None
-        resolved: dict[str, tuple[RegionDescriptor, RegionDescriptor]] = {}
+        resolved = []
+        geometry = {}
+        previous = None
         gpu_addrs, host_addrs, sizes = [], [], []
-        for gpu_ref, host_ref in zip(gpu, host):
+        for gpu_ref, host_ref in zip(gpu, host, strict=True):
             label = gpu_ref.label
             if label != host_ref.label or not gpu_ref.framework or host_ref.framework:
                 return None
-            # Local refs are validated at ingress or allocated by the pool.
-            # Resolve each label once, but check every index before copying.
-            pair = resolved.get(label)
-            gpu_index, host_index = gpu_ref.element_index, host_ref.element_index
-            if pair is None:
-                pair = self._region_pair(gpu_ref, host_ref, device)
-                if pair is None:
-                    return None
-                vram, dram = resolved[label] = pair
-                device = vram.device_Id
-            else:
-                vram, dram = pair
-                if (
-                    type(gpu_index) is not int
-                    or not 0 <= gpu_index < vram.count
-                    or type(host_index) is not int
-                    or not 0 <= host_index < dram.count
-                ):
-                    raise ValueError(
-                        "memory reference element_index is outside its region"
+            # Packed copies repeat one label. Resolve each layout once but
+            # always validate the two element indices before using its addresses.
+            if previous is None or previous != label:
+                previous = label
+                layout = geometry.get(label)
+                if layout is None:
+                    pair = self._region_pair(gpu_ref, host_ref, device)
+                    if pair is None:
+                        return None
+                    resolved.append(pair)
+                    vram, dram = pair
+                    device = vram.device_Id
+                    geometry[label] = layout = (
+                        vram.addr,
+                        dram.addr,
+                        vram.stride or vram.size,
+                        vram.size,
+                        vram.count,
+                        dram.count,
                     )
-            gpu_addrs.append(vram.addr + gpu_index * (vram.stride or vram.size))
-            host_addrs.append(dram.addr + host_index * dram.size)
-            sizes.append(vram.size)
+                gpu_base, host_base, stride, size, gpu_count, host_count = layout
+            gpu_index, host_index = gpu_ref.element_index, host_ref.element_index
+            if (
+                type(gpu_index) is not int
+                or not 0 <= gpu_index < gpu_count
+                or type(host_index) is not int
+                or not 0 <= host_index < host_count
+            ):
+                raise ValueError("memory reference element_index is outside its region")
+            gpu_addrs.append(gpu_base + gpu_index * stride)
+            host_addrs.append(host_base + host_index * size)
+            sizes.append(size)
         return self._finish_batch(
-            device, gpu_addrs, host_addrs, sizes, deliver, resolved.values()
+            device, gpu_addrs, host_addrs, sizes, deliver, resolved
         )
 
     def prepare_delivery_batch(
@@ -169,9 +176,13 @@ class _CudaCopier:
             return None
         first = rows[0]
         device = None
-        geometry = []
         resolved = []
-        for label, ref in zip(first.labels, host):
+        width = len(first.labels)
+        gpu_addrs = [0] * len(host)
+        host_addrs = [0] * len(host)
+        # Resolve each column once, preserving row-major order for CUDA.
+        for column, label in enumerate(first.labels):
+            ref = host[column]
             if label != ref.label or ref.framework:
                 return None
             pair = self._region_pair(first.ref(label), ref, device)
@@ -180,31 +191,30 @@ class _CudaCopier:
             vram, dram = pair
             resolved.append(pair)
             device = vram.device_Id
-            geometry.append(
-                (
-                    label,
-                    vram.addr,
-                    vram.stride or vram.size,
-                    dram.addr,
-                    dram.size,
-                    dram.count,
-                )
+            gpu_base, stride, gpu_count = (
+                vram.addr,
+                vram.stride or vram.size,
+                vram.count,
             )
-        gpu_addrs, host_addrs = [], []
-        host_refs = iter(host)
-        for row in rows:
-            index = row.index
-            for label, gpu_base, stride, host_base, size, count in geometry:
-                ref = next(host_refs)
+            host_base, size, count = dram.addr, dram.size, dram.count
+            pos = column
+            for row in rows:
+                ref = host[pos]
                 if label != ref.label or ref.framework:
                     return None
-                host_index = ref.element_index
-                if type(host_index) is not int or not 0 <= host_index < count:
+                index, slot = row.index, ref.element_index
+                if (
+                    type(index) is not int
+                    or not 0 <= index < gpu_count
+                    or type(slot) is not int
+                    or not 0 <= slot < count
+                ):
                     raise ValueError(
                         "memory reference element_index is outside its region"
                     )
-                gpu_addrs.append(gpu_base + index * stride)
-                host_addrs.append(host_base + host_index * size)
+                gpu_addrs[pos] = gpu_base + index * stride
+                host_addrs[pos] = host_base + slot * size
+                pos += width
         sizes = [vram.size for vram, _ in resolved] * len(rows)
         return self._finish_batch(device, gpu_addrs, host_addrs, sizes, True, resolved)
 
@@ -228,14 +238,15 @@ class _CudaCopier:
         deliver: bool,
         resolved: Collection[tuple[RegionDescriptor, RegionDescriptor]],
     ) -> tuple[_CudaStream, list[int], list[int], list[int]] | None:
-        # CUDA can reorder copies within a batch. Pool slots are disjoint,
-        # but two framework labels can alias the same destination.
-        if deliver and len(resolved) == 1:
-            # Registered strides are at least the element size.
-            if len(set(gpu_addrs)) != len(gpu_addrs):
+        # CUDA can reorder rows within a batch. Reject overlapping destinations.
+        # Pool registration rejects overlapping regions. Framework labels,
+        # however, can be different views of overlapping GPU addresses.
+        dest = gpu_addrs if deliver else host_addrs
+        if not deliver or len(resolved) == 1:
+            if len(set(dest)) != len(dest):
                 return None
-        elif deliver:
-            spans = sorted(zip(gpu_addrs, sizes))
+        else:
+            spans = sorted(zip(dest, sizes))
             if any(a + size > b for (a, size), (b, _) in pairwise(spans)):
                 return None
         if device is None or not 0 <= device < len(self._idle):
@@ -332,12 +343,9 @@ class _CudaCopier:
     def _activate(self, context: Any) -> Iterator[None]:
         # Even with an explicit stream, the runtime can initialize GPU 0
         # when the progress thread has no current context.
-        try:
-            (error,) = self._driver.cuCtxPushCurrent(context)
-        except Exception as exc:
-            raise _CudaContextUnavailable("cuCtxPushCurrent failed") from exc
+        (error,) = self._driver.cuCtxPushCurrent(context)
         if error:
-            raise _CudaContextUnavailable(f"cuCtxPushCurrent failed: {error}")
+            raise RuntimeError(f"cuCtxPushCurrent failed: {error}")
         try:
             yield
         finally:
@@ -363,6 +371,8 @@ class _CudaCopier:
         with self._activate(stream.context):
             if clock() >= deadline:
                 return False
+            # A binding error can follow an enqueue. Retain both buffers.
+            stream.pending = True
             (error,) = self._rt.cudaMemcpyBatchAsync(
                 dst, src, sizes, len(sizes), [self._attrs], [0], 1, stream.handle
             )
@@ -377,6 +387,7 @@ class _CudaCopier:
             return False
         if error:
             raise RuntimeError(f"cudaStreamQuery failed: {error}")
+        stream.pending = False
         self.release(stream)
         return True
 

@@ -24,6 +24,7 @@ from _kvcr_test_utils import (
 )
 
 from kvcr import KVCR, KVCRBindings
+from kvcr.backends import local_dram
 from kvcr.config import KVCRBackendConfigs, KVCRConfig, LocalDramOptions
 from kvcr.runtime import progress as progress_module
 from kvcr.types import BlockKey, MemoryRefBatch, RegionDescriptor
@@ -225,7 +226,35 @@ def test_cuda_batch_delivery_preserves_order_and_snapshots_pending_rows(runtime,
     assert runtime.cudaMemcpyBatchAsync.call_count == 3
 
 
-def test_cuda_polling_returns_to_interruptible_waits(runtime, gpu, monkeypatch):
+def test_invalid_last_row_cannot_escape_registered_memory(runtime, gpu):
+    host = ctypes.create_string_buffer(8)
+    region = _region(ctypes.addressof(gpu), 1, label="")
+    kvcr = _new_local_kvcr(FakeNixlAgent(), host, 2, framework_regions=[region])
+    cuda = kvcr._core._progress.cuda_copier_for("UCX")
+    ref = progress_module._TransferRef
+    row = progress_module._DeliveryRow
+    for index, slot in (
+        (-1, 1),
+        (True, 1),
+        (4, 1),
+        (2**64, 1),
+        (0, -1),
+        (0, 2),
+        (0, True),
+    ):
+        refs = (ref("target", 0, "", False), ref("target", slot, "", False))
+        rows = (row("target", 1, ("",)), row("target", index, ("",)))
+        with pytest.raises(ValueError, match="element_index"):
+            cuda.prepare_delivery_batch(rows, refs)
+        with pytest.raises(ValueError, match="element_index"):
+            cuda.prepare_batch(tuple(row.ref("") for row in rows), refs)
+    runtime.cudaStreamCreateWithFlags.assert_not_called()
+
+
+@pytest.mark.parametrize("large", [False, True])
+def test_cuda_polling_returns_to_interruptible_waits(runtime, gpu, monkeypatch, large):
+    if large:
+        monkeypatch.setattr(progress_module, "_LARGE_COPY_BYTES", 4)
     host = ctypes.create_string_buffer(4)
     region = _region(ctypes.addressof(gpu), 1, label="")
     kvcr = _new_local_kvcr(FakeNixlAgent(), host, 1, framework_regions=[region])
@@ -248,7 +277,7 @@ def test_cuda_polling_returns_to_interruptible_waits(runtime, gpu, monkeypatch):
     monkeypatch.setattr(progress, "_wait_for_work", wait)
     runtime.first_stream_status = runtime.cudaError_t.cudaErrorNotReady
     _expect(kvcr, kvcr.deposit({A: [_mem_descriptor()]}), {A: True})
-    assert len(sleeps) == 2
+    assert len(sleeps) == (20 if large else 2)
     assert all(0 < seconds < interval for seconds in sleeps)
 
 
@@ -441,7 +470,16 @@ def test_cuda_concurrent_deliveries_and_alias_fallback(runtime, gpu):
 
 
 @pytest.mark.parametrize("failure", ["launch", "query"])
-def test_cuda_error_drains_independently_of_other_copies(runtime, gpu, failure):
+def test_cuda_error_drains_independently_of_other_copies(
+    runtime, gpu, failure, monkeypatch
+):
+    # Logging failures must not turn an ambiguous launch into a free slot.
+    for log, method in [
+        (progress_module.logger, "warning"),
+        (progress_module.logger, "info"),
+        (local_dram.logger, "debug"),
+    ]:
+        monkeypatch.setattr(log, method, Mock(side_effect=OSError("log full")))
     host = ctypes.create_string_buffer(8)
     agent = FakeNixlAgent()
     region = _region(ctypes.addressof(gpu), 1, label="")
