@@ -55,6 +55,7 @@ from kvcr.backends.remote_ops import (
     _WriteProbeAck,
 )
 from kvcr.config import KVCRConfig, LocalDramOptions, RemoteFWDramOptions
+from kvcr.hints.readiness import RequestReadiness, merge_evidence, probe_blocks
 from kvcr.types import (
     BlockKey,
     CacheTier,
@@ -168,6 +169,9 @@ def test_kvcr_opportunistic_query_accepts_key_outside_hint(monkeypatch, caplog):
     assert target.query((requested_key,), "req") == [
         (QueryStatus.FETCHABLE, CacheTier.REMOTE_G2)
     ]
+    h, proofs = probe_blocks(target, [requested_key], "req", [""])
+    miss = dict(target.poll_completed())[h][requested_key]
+    assert miss.reason == "hint_unavailable" and not proofs
     for _ in range(5):
         target.query((requested_key,), "req")
 
@@ -3002,6 +3006,190 @@ def _learn_peer(peer, endpoint, incarnation):
     _wait_until(lambda: backend._dangling_ops.sources.get(endpoint) == incarnation)
 
 
+@pytest.mark.parametrize("action", ["kv.fetch", "kv.evict_on_fetch"])
+def test_confirmed_probe_needs_all_pieces_and_current_owner(pair, action):
+    source, target = pair.source, pair.target
+    source.agent.state = target.agent.state = "DONE"
+    client, endpoint = target.kvcr, source.control.endpoint
+    adapter = client._core._key_adapter = Mock(wraps=_ConstantHashAdapter())
+    backend = client._core._remote_fw_dram
+    backend._options = RemoteFWDramOptions(eager_ctrl_connect=False)
+    key, layout = b"piece", [":first", ":second"]
+    hint = _router_hint(endpoint, action_type=action)
+    client.submit_hint(_router_hint(endpoint, [999], action_type=action), "r")
+
+    def check(labels, scope="r"):
+        h, proofs = probe_blocks(client, [key], scope, labels)
+        pair.until(lambda: h in target.results)
+        return target.results[h][key], proofs.get(key)
+
+    with pytest.raises(ValueError, match="explicit"):
+        check(None)
+    with pytest.raises(ValueError, match="limit"):
+        probe_blocks(client, [key] * 257, "r", layout)
+    for i, name in enumerate(layout):
+        h = source.kvcr.deposit({key: [source.ref(i, name)]}, expected_layout=layout)
+        pair.until(lambda: h in source.results)
+        assert source.results[h][key].success
+        if i == 0:
+            assert check(layout)[0].reason == "hint_unavailable"
+            client.submit_hint(hint, "r")
+            assert check(layout)[0].reason == "not_resident"
+    assert not check(layout[:1])[0].success
+
+    # Even without eager connect the failed probe must refresh peer metadata.
+    _learn_peer(target, endpoint, "previous")
+    client.submit_hint(hint, "r")
+    assert check(layout)[0].reason == "source_restarted"
+    sources = backend._dangling_ops.sources
+    current = source.kvcr._core._remote_fw_dram._dangling_ops.incarnation
+    pair.until(lambda: sources.get(endpoint) == current)
+    client.submit_hint(hint, "next")
+    adapter.reset_mock()
+    hit, proof = check(layout, "next")
+    adapter.encode_to_router.assert_called_once_with(key)
+    assert hit.success and hit.release_handle is None
+    assert proof["status"] == "FETCHABLE" and proof["source_endpoint"] == endpoint
+    assert proof["residency_generation"] > 0
+    assert client.query([key], "next")[0][0] == QueryStatus.FETCHABLE
+    assert all(
+        _decode_control_message(buf)["type"] != "start_write"
+        for _, buf in target.control.sent
+    )
+    target.primary.raw = b"0" * 32
+    refs = [target.ref(i, name) for i, name in enumerate(layout)]
+    h = client.deliver({key: refs}, "next")
+    pair.until(lambda: h in target.results)
+    assert target.results[h][key].success and target.primary.raw == source.primary.raw
+
+
+def _confirmation(peer, key, source="old", scope="r1"):
+    h, proofs = probe_blocks(peer.kvcr, [key], scope, [""])
+
+    def sent():
+        for _, buf in peer.control.sent:
+            frame = _decode_control_message(buf)
+            if frame.get("op_handle") == h and frame["type"] == "layout_probe":
+                return frame
+
+    _wait_until(sent)
+    return _LayoutProbeAck(
+        h,
+        sender_control_endpoint=_SOURCE_ENDPOINT,
+        sender_incarnation=source,
+        nonce=sent()["nonce"],
+        publications=((key, 1),),
+    ), proofs
+
+
+def test_readiness_rejects_partial_expired_and_replaced_shards():
+    peer, source, key = _probe_target()
+    ack, proofs = _confirmation(peer, key)
+    peer.control.incoming.append(msgspec.msgpack.encode(ack))
+    assert dict(_poll_until(peer.kvcr, bool))[ack.op_handle][key].success
+    hint = _router_hint(source, [1])
+    hint.actions.extend(_router_hint(source, [k]).actions[0] for k in (123, 3))
+    hint.actions[-1].payload["no_retain"] = "bad"
+    scope = RequestReadiness.from_hint(msgspec.to_builtins(hint), 32)
+    assert scope and [scope.allows(k) for k in (1, 123, 3)] == [False, True, False]
+    first = proofs[key]
+    second = dict(first, source_incarnation="b", valid_until_monotonic=0.75)
+
+    def check(part, now=0.5):
+        evidence = merge_evidence("FETCHABLE", [first, part], sharded=True)
+        return scope.deadline(
+            "FETCHABLE", evidence, owner=None, width=2, now=now, max_age=5
+        )
+
+    assert check(None) is None
+    assert check(second) == 0.75
+    assert check(second, now=0.75) is None
+    assert scope.revision == 0
+    newer = dict(second, source_incarnation="c", observed_at_monotonic=0.25)
+    assert check(newer) == 0.75 and scope.revision == 1
+    assert check(second) is None
+    with pytest.raises(ValueError, match="source differs"):
+        check(dict(second, source_endpoint="tcp://other:2"))
+    with pytest.raises(ValueError, match="clock"):
+        check(dict(second, observed_at_monotonic=float("nan")))
+
+
+@pytest.mark.parametrize(
+    "change", ["nonce", "keys", "legacy", "source", "hint", "restart", "expire"]
+)
+def test_confirmation_rejects_stale_or_unbound_replies(change):
+    peer, endpoint, key = _probe_target()
+    _learn_peer(peer, endpoint, "old")
+    ack, proofs = _confirmation(peer, key)
+    if change == "nonce":
+        ack.nonce = "other"
+    elif change == "keys":
+        ack.publications = ((b"other", 1),)
+    elif change == "source":
+        _learn_peer(peer, endpoint, "new")
+    elif change == "legacy":
+        ack.nonce, ack.publications, ack.present_keys = None, (), (key,)
+    peer.control.incoming.append(msgspec.msgpack.encode(ack))
+    client = peer.kvcr
+    # Progress accepted or rejected the reply. The caller has not polled yet.
+    _wait_until(lambda: not client._core._progress._completed.empty())
+    if change == "restart":
+        _learn_peer(peer, endpoint, "new")
+        _learn_peer(peer, endpoint, "old")
+    elif change == "hint":
+        client.discard_hint("r1")
+        client.submit_hint(_router_hint(endpoint), "r1")
+    elif change == "expire":
+        peer.now += client._core.config.operation_timeout_ms / 1000
+    assert not proofs
+    assert not dict(client.poll_completed())[ack.op_handle][key].success
+    assert not proofs
+
+
+@pytest.mark.parametrize("known", [False, True])
+@pytest.mark.parametrize("scope", ["r1", "r2"])
+def test_restart_revokes_proofs_across_requests(known, scope):
+    peer = _Peer("target", key_adapter=_ConstantHashAdapter())
+    client, hint = peer.kvcr, _router_hint(_SOURCE_ENDPOINT)
+    backend = client._core._remote_fw_dram
+    backend._options = RemoteFWDramOptions(eager_ctrl_connect=False)
+    client.submit_hint(hint, "r1")
+    client.submit_hint(hint, "r2")
+    if known:
+        _learn_peer(peer, _SOURCE_ENDPOINT, "old")
+
+    def finish(submission):
+        ack, proofs = submission
+        peer.control.incoming.append(msgspec.msgpack.encode(ack))
+        result = dict(_poll_until(client, bool))[ack.op_handle][ack.publications[0][0]]
+        assert bool(proofs) == result.success
+        return result
+
+    assert finish(_confirmation(peer, b"prefix")).success
+    early = _confirmation(peer, b"early")
+    late = _confirmation(peer, b"late")
+    changed = finish(_confirmation(peer, b"new", "new", scope))
+    assert changed.reason == "source_restarted"
+    assert client.query([b"prefix"], "r1") == [(QueryStatus.MISS, None)]
+    h = client.deliver({b"prefix": [peer.ref()]}, "r1")
+    assert dict(client.poll_completed())[h][b"prefix"].reason == "hint_invalidated"
+    assert not finish(early).success
+    _wait_until(
+        lambda: any(
+            _decode_control_message(b)["type"] == "target_metadata"
+            for _, b in peer.control.sent
+        )
+    )
+    _learn_peer(peer, _SOURCE_ENDPOINT, "new")
+    client.submit_hint(hint, "r2")
+    assert finish(_confirmation(peer, b"new", "new", "r2")).success
+    assert not finish(late).success
+    assert client.query([b"new"], "r2")[0][0] == QueryStatus.FETCHABLE
+    _learn_peer(peer, _SOURCE_ENDPOINT, "another")
+    _learn_peer(peer, _SOURCE_ENDPOINT, "new")
+    assert client.query([b"new"], "r2")[0][0] == QueryStatus.MISS
+
+
 def test_old_probe_reply_is_advisory_after_peer_replacement():
     peer, endpoint, key = _probe_target()
     _learn_peer(peer, endpoint, "old")
@@ -3038,18 +3226,25 @@ def test_probe_reply_does_not_refresh_write_metadata():
         assert address not in backend._dangling_ops.sources
 
 
-def test_probe_replies_while_reader_lock_is_held():
+@pytest.mark.parametrize("guard", [False, True])
+@pytest.mark.parametrize("confirm", [False, True])
+def test_probe_replies_while_reader_lock_is_held(guard, confirm):
     peer = _Peer("source")
     endpoint, key = "tcp://target:1", BlockKey(b"ready")
     peer.deposit(key)
+    if guard:
+        peer.control.endpoint = None  # A Guard inherits its listener.
     with peer.kvcr._core._local_dram._pools._source_state.lock:
         peer.control.incoming.append(
             msgspec.msgpack.encode(
                 _LayoutProbe(
                     op_handle=1,
                     sender_control_endpoint=endpoint,
+                    source_control_endpoint=_SOURCE_ENDPOINT if guard else None,
                     keys=(key,),
                     key_layout=("",),
+                    nonce="check" if confirm else None,
+                    piece_sizes=(16,) if confirm else (),
                 )
             )
         )
@@ -3057,11 +3252,13 @@ def test_probe_replies_while_reader_lock_is_held():
     receiver, raw = peer.control.sent[0]
     ack = _decode_control_message(raw)
     assert receiver == endpoint
-    assert (ack["type"], ack["op_handle"], ack["present_keys"]) == (
-        "layout_probe_ack",
-        1,
-        [key],
-    )
+    assert ack["sender_control_endpoint"] == _SOURCE_ENDPOINT
+    assert (ack["type"], ack["op_handle"]) == ("layout_probe_ack", 1)
+    if confirm:
+        assert ack["nonce"] == "check"
+        assert ack["publications"] == [[key, 1]]
+    else:
+        assert ack["present_keys"] == [key]
 
 
 def test_control_telemetry_exception_does_not_lose_probe_completions(monkeypatch):

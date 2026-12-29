@@ -224,6 +224,10 @@ For a complete local block, adapters can call `kvcr.hints.readiness.query_blocks
 
 `probe` asynchronously checks availability at the source `deliver` would select for each key at submission. It checks for a complete block by default or for the pieces specified by `expected_layout`. The operation returns a handle, and `poll_completed` reports a result per key.
 
+For a remote decision, the adapter calls `kvcr.hints.readiness.probe_blocks(client, keys, request_id, layout)`. The call returns the operation handle and a dictionary of observations. Read the dictionary after the handle completes. The original probe remains advisory.
+
+Both peers must support confirmation. The source checks piece names and byte sizes together for up to 256 hinted keys of 1–4096 bytes each and a layout of up to 1024 pieces. A confirmed remote hit identifies the request, source process and publication. It expires at the operation deadline or after five seconds, whichever comes first. It does not pin the data. A peer change requires a fresh hint.
+
 Results are advisory. Each key may be checked at a different time, and availability or source identity may change before delivery. Probing does not reserve memory, acquire pins, transfer block data, update transfer metadata, or change subsequent routing. A remote probe still waiting for a reply at its deadline reports `TIMEOUT / deadline`.
 
 **Data movement and framework pins**
