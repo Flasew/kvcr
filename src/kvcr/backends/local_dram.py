@@ -3,7 +3,7 @@
 """Local DRAM requests, copy operations, and completion handling."""
 
 import logging
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field, replace
 from functools import cached_property
@@ -36,7 +36,6 @@ from ..types import (
     TransferError,
 )
 from .local_dram_pools import (
-    _layout_indices,
     _LocalDramPools,
     _LocalDramResidency,
     _LocalDramState,
@@ -337,6 +336,7 @@ class _LocalDram:
         src_descriptors: list[_TransferRef] = []
         dst_descriptors: list[_TransferRef] = []
         evicted: list[BlockKey] = []
+        prepared = None
         no_retain = self._kvcr._no_retain
         adapter = self._kvcr._key_adapter
         lookup_failed = False
@@ -379,26 +379,21 @@ class _LocalDram:
                             "KVCR no_retain lookup failed: %r", key, exc_info=True
                         )
             if marked:
-                if residency is not None:
-                    if (
-                        _layout_indices(
-                            residency.layout,
-                            layout,
-                            indices_by_label=residency.indices_by_label,
-                        )
-                        is None
-                    ):
-                        op.results[key] = _FAILED_RESULT
-                        continue
+                if residency is not None and not residency.can_wait_for_pieces(layout):
+                    op.results[key] = _FAILED_RESULT
+                    continue
                 op.results[key] = _DROPPED_RESULT
                 continue
             if residency is None:
                 supplied = tuple(layout)
                 local_layout = op.requested_layout or supplied
-                size_bytes = sum(
-                    self._pools._regions[label.partition(":")[0]][2]
-                    for label in local_layout
-                )
+                # Consecutive blocks often have identical pieces, even across pools.
+                if local_layout != prepared:
+                    prepared = local_layout
+                    required = Counter(name.partition(":")[0] for name in local_layout)
+                    counts = tuple(required.items())
+                    all_indices = tuple(range(len(local_layout)))
+                    size_bytes = sum(self._pools._regions[p][2] * n for p, n in counts)
                 decision = self._kvcr._policy.decide_ingest(
                     self._kvcr._block_meta(key, record, size_bytes),
                     CacheTier.FW_G2,
@@ -409,7 +404,7 @@ class _LocalDram:
                     op.results[key] = _DROPPED_RESULT
                     continue
                 locations, evicted_keys, eviction_pending = self._pools._allocate_slots(
-                    local_layout, op.keys, op.deadline
+                    local_layout, op.keys, op.deadline, required=required
                 )
                 evicted.extend(evicted_keys)
                 if locations is None:
@@ -423,27 +418,28 @@ class _LocalDram:
                     locations,
                     _LocalDramState.FILLING,
                     key_layout=op.key_layout or supplied,
+                    _layout=local_layout,
+                    _pool_counts=counts,
+                    all_indices=all_indices,
                     writers=[1 if full_deposit else 0] * len(locations),
                 )
                 self._pools._mark_source_pending(key)
                 record.local_dram = residency
             if full_deposit:
                 selected_slots = residency.slots
-                selected_indices = tuple(range(len(selected_slots)))
+                selected_indices = residency.all_indices
                 src_descriptors.extend(sources)
             else:
                 residency.prepare_label_index()
-                indices = _layout_indices(
-                    residency.layout,
-                    layout,
-                    indices_by_label=residency.indices_by_label,
-                )
+                indices = residency.piece_indices(layout)
                 if indices is None:
                     op.results[key] = _FAILED_RESULT
                     continue
-                pending = residency.pending_labels or ()
-                selected_indices = tuple(
-                    index for index in indices if residency.slots[index][0] in pending
+                pending = residency.pending_labels
+                selected_indices = (
+                    tuple(i for i in indices if residency.slots[i][0] in pending)
+                    if pending
+                    else ()
                 )
                 if not selected_indices:
                     if pending:
@@ -591,9 +587,7 @@ class _LocalDram:
                 return None
             op.matched_layout = residency.key_layout
         residency.prepare_label_index()
-        indices = _layout_indices(
-            residency.layout, layout, indices_by_label=residency.indices_by_label
-        )
+        indices = residency.piece_indices(layout)
         if indices is None:
             op.results[key] = _FAILED_RESULT
         elif not residency.pending_labels or residency.pending_labels.isdisjoint(
@@ -899,11 +893,7 @@ class _LocalDram:
                         record.block_hash = self._get_router_hash(key, record)
                         self._kvcr._update_block_hash_index(key, record)
                         refs = None
-                        if (
-                            dst_descriptors
-                            and len(indices) == len(residency.slots)
-                            and indices == tuple(range(len(indices)))
-                        ):
+                        if dst_descriptors and indices == residency.all_indices:
                             refs = dst_descriptors[start:offset]
                         self._pools._publish_source(key, residency, refs)
                     record.last_access = now

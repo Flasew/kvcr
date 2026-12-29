@@ -606,6 +606,8 @@ class _KVCRCore:
         self,
         keys: Collection[BlockKey],
         request_id: str | None = None,
+        *,
+        expected_layout: list[str] | None = None,
     ) -> list[tuple[QueryStatus, CacheTier | None]]:
         """Return the best available local or remote path for each key.
 
@@ -614,18 +616,26 @@ class _KVCRCore:
         A remote selection persists until a fetch leaves the full key locally
         ready or the caller discards the hint.
         """
+        layout, requested = self._validate_expected_layout(expected_layout)
+        if layout != requested:
+            raise ValueError("A whole-block query cannot exclude pieces")
+        # All entries with the same local status can share an immutable pair.
+        hit = QueryStatus.HIT, CacheTier.LOCAL_G2
+        miss = QueryStatus.MISS, None
+        fetching = QueryStatus.FETCHING, CacheTier.LOCAL_G2
+        ready, filling = _LocalDramState.READY, _LocalDramState.FILLING
         statuses = []
         remote_keys = self._remote_delivery_keys.get(request_id, ())
         for key in keys:
             record = self._block_record_map.get(key)
             if record is not None and record.pending_invalidation:
-                statuses.append((QueryStatus.MISS, None))
+                statuses.append(miss)
                 continue
             residency = record.local_dram if record is not None else None
             if key in remote_keys:
                 fetching_locally = (
                     residency is not None
-                    and residency.state is _LocalDramState.FILLING
+                    and residency.state is filling
                     and any(
                         op_id[0] == "fetch"
                         and (op := self._local_dram._pending_residency_ops.get(op_id))
@@ -640,12 +650,14 @@ class _KVCRCore:
                         statuses.append((QueryStatus.FETCHABLE, CacheTier.REMOTE_G2))
                         continue
                     if not self._is_complete_local_residency(residency):
-                        statuses.append((QueryStatus.MISS, None))
+                        statuses.append(miss)
                         continue
-            if residency is not None and residency.state is _LocalDramState.READY:
-                statuses.append((QueryStatus.HIT, CacheTier.LOCAL_G2))
-            elif residency is not None and residency.state is _LocalDramState.FILLING:
-                statuses.append((QueryStatus.FETCHING, CacheTier.LOCAL_G2))
+            if residency is not None and residency.state is ready:
+                statuses.append(
+                    hit if layout is None or residency.matches_layout(layout) else miss
+                )
+            elif residency is not None and residency.state is filling:
+                statuses.append(fetching)
             elif record is not None and record.g3 is not None:
                 statuses.append((QueryStatus.FETCHABLE, CacheTier.G3))
             # Remote hints are request-scoped and advisory, not block residency.
@@ -657,7 +669,7 @@ class _KVCRCore:
                     )
                 remote_keys.add(key)
             else:
-                statuses.append((QueryStatus.MISS, None))
+                statuses.append(miss)
         if self._query_diagnostics is not None:
             self._log_query_diagnostics(statuses, request_id)
         return statuses
