@@ -399,21 +399,22 @@ class _KVCRProgress:
 
         assert cuda is not None
         stream, sources, destinations, sizes = batch
+        large = sum(sizes) >= _LARGE_COPY_BYTES
         self._next_transfer_id += 1
         transfer_id = self._next_transfer_id
         state = _TransferState(stream, self.nixl_agent_name)
         self._active_transfers[transfer_id] = state
         try:
             if cuda.submit(
-                stream, sources, destinations, sizes, clock=clock, deadline=deadline
+                stream,
+                sources,
+                destinations,
+                sizes,
+                large=large,
+                clock=clock,
+                deadline=deadline,
             ):
-                # Large copies can outlive the initial 1 ms. Keep polling at
-                # 50 us briefly to avoid sleeping through their completion.
-                window = (
-                    _LARGE_COPY_POLL_SECONDS
-                    if sum(sizes) >= _LARGE_COPY_BYTES
-                    else _IDLE_WAIT_SECONDS
-                )
+                window = _LARGE_COPY_POLL_SECONDS if large else _IDLE_WAIT_SECONDS
                 stream.fast_poll_until = time.monotonic() + window
                 return transfer_id, True
         except Exception:

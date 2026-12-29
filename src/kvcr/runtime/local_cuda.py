@@ -27,22 +27,25 @@ class _CudaContextLost(BaseException):
 @dataclass(slots=True)
 class _CudaStream:
     device: int
-    handle: Any
+    handles: list[Any]
     context: Any
+    pending: int = 0
     fast_poll_until: float = 0.0
-    pending: bool = False
 
 
 class _CudaCopier:
-    """Lend a nonblocking stream exclusively to each outstanding batch.
+    """Lend a group of nonblocking streams exclusively to each batch.
 
-    A successful stream query fences just that batch, even if submission
-    raised after enqueueing work. Only idle streams can be reused.
+    Every attempted launch must be fenced, including a call that raised
+    after enqueueing work. Only idle groups can be reused.
     """
 
     def __init__(
         self, runtime: Any, driver: Any, devices: int, resolve_region: _ResolveRegion
     ) -> None:
+        self._copy_streams = {"2": 2, "4": 4}.get(
+            os.getenv("KVCR_CUDA_COPY_STREAMS", ""), 1
+        )
         self._rt = runtime
         self._driver = driver
         self._resolve_region = resolve_region
@@ -251,6 +254,10 @@ class _CudaCopier:
         deliver: bool,
         resolved: Collection[tuple[RegionDescriptor, RegionDescriptor]],
     ) -> tuple[_CudaStream, list[int], list[int], list[int]] | None:
+        # Delivery destinations were checked at admission. A deposit may
+        # reuse GPU sources, but two streams must never write the same slot.
+        if not deliver and len(set(host_addrs)) != len(host_addrs):
+            return None
         if device is None or not 0 <= device < len(self._idle):
             return None
         idle = self._idle[device]
@@ -328,17 +335,22 @@ class _CudaCopier:
                     raise _CudaContextLost("cannot restore CUDA context") from exc
                 raise
 
+    def _new_handle(self) -> Any:
+        error, handle = self._rt.cudaStreamCreateWithFlags(
+            self._rt.cudaStreamNonBlocking
+        )
+        if error:
+            raise RuntimeError(f"cudaStreamCreateWithFlags failed: {error}")
+        return handle
+
     def _create_stream(self, device: int) -> bool:
         if not self._primary_active(device):
             return False
         with self._device(device) as context:
-            error, stream = self._rt.cudaStreamCreateWithFlags(
-                self._rt.cudaStreamNonBlocking
-            )
-            if error:
-                raise RuntimeError(f"cudaStreamCreateWithFlags failed: {error}")
             # Keep ownership even if restoring the previous context fails.
-            self._idle[device].append(_CudaStream(device, stream, context))
+            self._idle[device].append(
+                _CudaStream(device, [self._new_handle()], context)
+            )
         return True
 
     @contextmanager
@@ -366,30 +378,51 @@ class _CudaCopier:
         dst: list[int],
         sizes: list[int],
         *,
+        large: bool,
         clock: Callable[[], float],
         deadline: float,
     ) -> bool:
-        """Return False if the deadline passed before launch."""
+        """Return False only if no copy was attempted before the deadline."""
+        count = len(sizes)
+        width = self._copy_streams if large and count >= self._copy_streams else 1
         with self._activate(stream.context):
-            if clock() >= deadline:
-                return False
-            # A binding can raise after enqueueing. Only a query can clear this.
-            stream.pending = True
-            (error,) = self._rt.cudaMemcpyBatchAsync(
-                dst, src, sizes, len(sizes), [self._attrs], [0], 1, stream.handle
-            )
-        if error:
-            raise RuntimeError(f"cudaMemcpyBatchAsync failed: {error}")
+            while len(stream.handles) < width:
+                stream.handles.append(self._new_handle())
+            for i in range(width):
+                if width == 1:
+                    d, s, lengths = dst, src, sizes
+                else:
+                    part = slice(i * count // width, (i + 1) * count // width)
+                    d, s, lengths = dst[part], src[part], sizes[part]
+                if clock() >= deadline:
+                    if stream.pending:
+                        raise TimeoutError("CUDA deadline between launches")
+                    return False
+                # Even an exception from the binding may follow an enqueue.
+                stream.pending = i + 1
+                (error,) = self._rt.cudaMemcpyBatchAsync(
+                    d,
+                    s,
+                    lengths,
+                    len(lengths),
+                    [self._attrs],
+                    [0],
+                    1,
+                    stream.handles[i],
+                )
+                if error:
+                    raise RuntimeError(f"cudaMemcpyBatchAsync failed: {error}")
         return True
 
     def poll(self, stream: _CudaStream) -> bool:
         with self._activate(stream.context):
-            (error,) = self._rt.cudaStreamQuery(stream.handle)
-        if error == self._rt.cudaError_t.cudaErrorNotReady:
-            return False
-        if error:
-            raise RuntimeError(f"cudaStreamQuery failed: {error}")
-        stream.pending = False
+            while stream.pending:
+                (error,) = self._rt.cudaStreamQuery(stream.handles[stream.pending - 1])
+                if error == self._rt.cudaError_t.cudaErrorNotReady:
+                    return False
+                if error:
+                    raise RuntimeError(f"cudaStreamQuery failed: {error}")
+                stream.pending -= 1
         self.release(stream)
         return True
 
@@ -400,13 +433,14 @@ class _CudaCopier:
         for streams in self._idle:
             while streams:
                 stream = streams.pop()
-                try:
-                    with self._activate(stream.context):
-                        (error,) = self._rt.cudaStreamDestroy(stream.handle)
-                    if error:
-                        logger.warning("cudaStreamDestroy failed: %s", error)
-                except Exception:
-                    logger.warning("cudaStreamDestroy failed", exc_info=True)
+                for handle in stream.handles:
+                    try:
+                        with self._activate(stream.context):
+                            (error,) = self._rt.cudaStreamDestroy(handle)
+                        if error:
+                            logger.warning("cudaStreamDestroy failed: %s", error)
+                    except Exception:
+                        logger.warning("cudaStreamDestroy failed", exc_info=True)
 
         if not self._registered_pools:
             return
