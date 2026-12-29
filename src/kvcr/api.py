@@ -82,6 +82,12 @@ class KVCRBindings(msgspec.Struct, frozen=True):
     schedule_poll: Callable[[], None] | None = None
 
 
+class GuardBindings(KVCRBindings, frozen=True):
+    """Opt in to rebuilding the local index before Guard starts progress."""
+
+    recovered_local_keys: Callable[[list[BlockKey]], None] | None = None
+
+
 class KVCR:
     """Framework-facing KV Cache Runner. Call its methods from a single thread."""
 
@@ -111,7 +117,10 @@ class KVCR:
                 core = _recovery.claimed_core(
                     config, bindings, backend_configs, claimed
                 )
-                _recovery.adopt_claimed_pool(core, claimed)
+                seed = None
+                if isinstance(bindings, GuardBindings):
+                    seed = bindings.recovered_local_keys
+                _recovery.adopt_claimed_pool(core, claimed, seed)
             core.start()
             _recovery.commit_claimed_pool(claimed)
         except BaseException as exc:

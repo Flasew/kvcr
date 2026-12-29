@@ -84,6 +84,8 @@ class _TierConfig(
     remote_fw_dram_backend_options: dict[
         Annotated[str, msgspec.Meta(min_length=1)], str
     ] = msgspec.field(default_factory=dict)
+    # Old services refuse unknown tier fields. Omit it on every legacy claim.
+    rank_layout: tuple[str, int, int, bool] | None = None
 
     def __post_init__(self) -> None:
         _validate_pool_layouts(self.pool_layouts)
@@ -315,6 +317,7 @@ class KVCRClient:
 
     def __init__(self, socket_path: str | os.PathLike[str]) -> None:
         self._socket_path = os.fspath(socket_path)
+        self._rank_layout: tuple[str, int, int, bool] | None = None
 
     def claim(
         self,
@@ -349,6 +352,7 @@ class KVCRClient:
                     "g3": g3_config,
                     "remote_fw_dram_backend": remote_fw_dram_backend,
                     "remote_fw_dram_backend_options": dram_backend_options,
+                    "rank_layout": self._rank_layout,
                 },
                 "control_host": control_bind[0],
                 "control_port": control_bind[1],

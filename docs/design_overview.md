@@ -106,6 +106,8 @@ A KVCR-owned DRAM pool may be allocated by the framework and passed to KVCR, or 
 
 If the engine or GPU fails, KVCR-Guard verifies that the owning process has died before activating its backup KVCR; a timeout alone is not sufficient. A replacement in-process KVCR can attach to the preserved pool, recover the committed state, resynchronize inventory if needed, and assume ownership through a fenced handoff. Partial writes, in-flight operations, and framework-owned GPU or host memory are not recovered. Recovery and handoff must preserve committed-data integrity and prevent concurrent ownership.
 
+A framework that keeps a private presence filter can pass `kvcr.api.GuardBindings.recovered_local_keys`. During handback KVCR calls it with any recovered local DRAM keys before starting progress. Disk-only records stay out of the filter. The callback seeds local lookup state without publishing new stores to the router. The framework must discard that state if initialization fails.
+
 ### State Model
 
 The memory, routing, and policy flows share a node-local state and operation model. Its central lookup structure is the `block_index`, which maps each `BlockKey` to a `BlockRecord`. The `BlockRecord` is the authority for that block's known locations and residency state. A block may be present in several locations at once, for example KVCR-owned DRAM and SSD, or KVCR-owned and framework-owned memory while a transfer is in flight. Because this map contains only local state, it does not grow with the cluster; the router owns the global inventory.
@@ -298,7 +300,7 @@ During submission, the source resolves hashes into full keys and sends one contr
 KVCR records a block’s router-advertised `block_hash` with its `BlockKey` when a DRAM fill completes. When resolving `block_hashes` for `kv.prefetch` or `kv.move`, KVCR looks up each hash independently. If no local `BlockKey` matches, KVCR reports `not_found` for that hash. If two or more distinct `BlockKey` values map to the same hash, KVCR reports `ambiguous_hash` and skips that hash.
 
 
-`kv.no_retain` acts on the receiving KVCR immediately: `no_retain: true` marks the supplied `block_hashes`, and `false` clears them, without starting a transfer. It also accepts hashes not stored locally. Keys sharing a hash share the rule.
+`submit_hint()` applies `kv.no_retain` locally on the calling thread. With `ShardChannel`, the owner applies a forwarded hint when it polls. `no_retain: true` marks the supplied `block_hashes`, and `false` clears them, without starting a transfer. It also accepts hashes not stored locally. Keys sharing a hash share the rule.
 
 `kv.invalidate` removes complete local DRAM copies identified by `block_hashes`, without transferring data. It honors `no_evict` and the grace period for partial peer deliveries, and waits for existing readers to drain.
 
