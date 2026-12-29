@@ -89,6 +89,12 @@ class KVCRBindings(msgspec.Struct, frozen=True):
     schedule_poll: Callable[[], None] | None = None
 
 
+class GuardBindings(KVCRBindings, frozen=True):
+    """Opt in to rebuilding the local index before Guard starts progress."""
+
+    recovered_local_keys: Callable[[list[BlockKey]], None] | None = None
+
+
 class KVCR:
     """Framework-facing KV Cache Runner. Call its methods from a single thread."""
 

@@ -36,6 +36,7 @@ from ..runtime.core import (
     _validate_memory_regions,
     logger,
 )
+from ..runtime.instance import ShardChannel
 from ..runtime.progress import (
     _LAYOUT_MISMATCH_RESULT,
     _NOT_RESIDENT_RESULT,
@@ -182,6 +183,7 @@ class _RemoteFWDram:
         self._dangling_ops = _DanglingOps(self)
         self._next_source_op_id = 1
         self._control = kvcr.framework_control
+        self._sharded = isinstance(self._control, ShardChannel)
 
     # -------------------------------------------------------------------------
     # Backend interface used by KVCR.
@@ -951,7 +953,10 @@ class _RemoteFWDram:
         try:
             send = self._control.send
             # A framework subclass can add its own framing in send().
-            if observation and type(self._control) is ZmqPeerControlChannel:
+            if observation and type(self._control) in (
+                ZmqPeerControlChannel,
+                ShardChannel,
+            ):
                 send = self._control._send_observation
             sent = send(endpoint, msgspec.msgpack.encode(payload))
         except Exception:

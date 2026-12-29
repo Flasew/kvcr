@@ -78,21 +78,22 @@ def listening_socket(port: int = 0) -> Iterator[socket.socket]:
         yield listener
 
 
-def free_port() -> int:
-    """A port this suite can bind now and still find free in a moment."""
+def free_port(count: int = 1) -> int:
+    """Find the start of a free range for a test to bind shortly."""
     ceiling = _ephemeral_floor() - 1
     floor = max(1024, ceiling // 2)
     for _ in range(50):
-        port = random.randint(floor, ceiling)
-        # Picking a port can repeat; a test that asks twice must not get one twice.
-        if port in _HANDED_OUT:
+        port = random.randint(floor, ceiling - count + 1)
+        ports = range(port, port + count)
+        if not _HANDED_OUT.isdisjoint(ports):
             continue
-        with socket.socket() as probe:
-            try:
-                probe.bind(("127.0.0.1", port))
-            except OSError:
-                continue
-        _HANDED_OUT.add(port)
+        try:
+            for candidate in ports:
+                with socket.socket() as probe:
+                    probe.bind(("127.0.0.1", candidate))
+        except OSError:
+            continue
+        _HANDED_OUT.update(ports)
         return port
     raise RuntimeError(f"no free port in [{floor}, {ceiling}]")
 

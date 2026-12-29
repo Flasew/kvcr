@@ -151,6 +151,7 @@ def _running_server(
     pool_sizes_bytes: tuple[int, ...] = _TEST_POOL_SIZES_BYTES,
     journal_bytes: int = _TEST_JOURNAL_BYTES,
     heartbeat_timeout_seconds: float | None = None,
+    instance=None,
 ) -> Iterator[_ServerHarness]:
     socket_path = _test_socket_path()
     pool_dir = tmp_path / "pools"
@@ -163,6 +164,7 @@ def _running_server(
         compatibility_digest=_TEST_DIGEST,
         journal_bytes=journal_bytes,
         heartbeat_timeout_seconds=heartbeat_timeout_seconds,
+        instance=instance,
     )
     thread = threading.Thread(target=server.serve_forever)
     thread.start()
@@ -1427,6 +1429,8 @@ def test_a_failed_release_reports_promptly_and_fences_the_pool_first(
     liveness = _FakeLiveness()
     try:
         _spec, lease = _claim(registry, 0, liveness)
+        guard._instance = Mock()
+        lease.incarnation = "primary"
 
         started = time.monotonic()
         with pytest.raises(type(failure), match="hand-back") as raised:
@@ -1437,6 +1441,7 @@ def test_a_failed_release_reports_promptly_and_fences_the_pool_first(
         assert time.monotonic() - started < 2
         # Reported while the pool was already fenced, so nothing could claim it.
         assert claimable_when_reported == [False]
+        assert guard.dead_incarnations == ()
         assert guard._phase is _Phase.FAILED
         with pytest.raises(type(failure), match="hand-back"):
             _claim(registry, 0, _FakeLiveness())
@@ -1553,6 +1558,41 @@ def test_pool_size_list_preserves_order_and_floors_each_item_to_pages() -> None:
 
     expected = (2 * _PAGE_BLOCK_SIZE_BYTES, 3 * _PAGE_BLOCK_SIZE_BYTES)
     assert parsed.pool_sizes_bytes == expected
+
+
+def test_rank_listeners_require_an_explicit_opt_in(tmp_path, monkeypatch) -> None:
+    base = _service_args("1")
+    host = ["--instance-host", "127.0.0.1"]
+    assert _parse_args(base).instance is None
+    for flags in (host, ["--rank-ports"], ["--rank-local"], ["--private-base", "2"]):
+        with pytest.raises(SystemExit):
+            _parse_args(base + flags)
+    port = free_port(2)
+    args = base + host + ["--rank-ports", "--rank-local", "--instance-port", str(port)]
+    with pytest.raises(SystemExit):
+        _parse_args(args + ["--private-base", str(port + 1)])
+    ep = _parse_args(args + ["--private-base", "9000"]).instance
+    monkeypatch.setenv("KVCR_GUARD_RANK_PORTS", "1")
+    assert _parse_args(base + host).instance.host == ep.host
+    assert ep.rank_local and ep.private_address(1) == ("127.0.0.1", port + 1)
+    with _running_server(tmp_path, instance=ep) as harness:
+        claim = (1, _TEST_POOL_LAYOUTS, _TEST_DIGEST, ep.private_address(1))
+        uri = ep.uri
+        for layout in (
+            None,
+            ("wrong", 0, 2, True),
+            (uri, 27771, 2, True),
+            (uri, 0, 1, True),
+            (uri, 0, 2, False),
+        ):
+            harness.client._rank_layout = layout
+            with pytest.raises(KVCRServiceError, match="rank layout"):
+                harness.client.claim(*claim)
+        harness.client._rank_layout = ep.shard_layout
+        hold = harness.client.claim(*claim)
+        hold.release()
+        guard = harness.server._registry._guards[1]
+        assert guard.dead_incarnations == (hold._incarnation,)
 
 
 def test_service_log_level_accepts_cli_and_environment(monkeypatch) -> None:

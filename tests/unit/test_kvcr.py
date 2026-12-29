@@ -947,6 +947,8 @@ def test_close_preserves_backends_when_progress_is_not_quiescent(
         core._remote_fw_dram, "close_main", lambda: cleaned.append("remote")
     )
     monkeypatch.setattr(core, "_progress", _StubProgress(error, quiescent=False))
+    hold = Mock()
+    kvcr._pool_hold = hold
     removal = InventoryEvent((BlockKey(b"last"),), CacheTier.LOCAL_G2, True)
     delivered = []
     monkeypatch.setattr(core, "_inventory_sink_callback", delivered.append)
@@ -958,9 +960,11 @@ def test_close_preserves_backends_when_progress_is_not_quiescent(
             kvcr.close()
     assert cleaned == []
     assert delivered == []
+    hold.release.assert_not_called()
 
     monkeypatch.setattr(core, "_progress", _StubProgress(None, quiescent=True))
     kvcr.close()
+    hold.release.assert_called_once_with()
     assert delivered == [removal]
 
 
