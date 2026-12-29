@@ -26,7 +26,7 @@ from ..types import BlockKey, OpEntryResult, OpEntryStatus, OpHandle, Reason
 
 if TYPE_CHECKING:
     from .local_dram_pools import _LocalDramResidency
-    from .remote_fw_dram import _RemoteFWDram, _RequestHint
+    from .remote_fw_dram import _HintState, _RemoteFWDram
 
 
 class _PeerMessage(msgspec.Struct, kw_only=True, omit_defaults=True):
@@ -111,6 +111,8 @@ class _LayoutProbe(_PeerMessage, tag="layout_probe"):
     op_handle: OpHandle
     keys: tuple[BlockKey, ...]
     key_layout: tuple[str, ...] = ()
+    nonce: str | None = None
+    piece_sizes: tuple[int, ...] = ()
 
 
 class _LayoutProbeAck(_PeerMessage, tag="layout_probe_ack"):
@@ -119,6 +121,9 @@ class _LayoutProbeAck(_PeerMessage, tag="layout_probe_ack"):
     op_handle: OpHandle
     present_keys: tuple[BlockKey, ...] = ()
     mismatched_keys: tuple[BlockKey, ...] = ()
+    nonce: str | None = None
+    epoch: int = 0
+    publications: tuple[tuple[BlockKey, int | None], ...] = ()
 
 
 _ControlMessage = (
@@ -232,6 +237,13 @@ class _TargetLayoutProbeOp(_ProgressOp):
     ordered_keys: tuple[BlockKey, ...] = ()
     key_layout: tuple[str, ...] = ()
     initial_results: dict[BlockKey, OpEntryResult] = field(default_factory=dict)
+    nonce: str | None = None
+    request_id: str | None = None
+    hint_state: "_HintState | None" = None
+    confirmed_incarnation: str | None = None
+    proofs: dict[BlockKey, dict] | None = None
+    staged: dict[BlockKey, dict] | None = None
+    issued_at: float = 0
     present_keys: frozenset[BlockKey] = frozenset()
     mismatched_keys: frozenset[BlockKey] = frozenset()
     sent: bool = False
@@ -249,6 +261,13 @@ class _TargetLayoutProbeOp(_ProgressOp):
             return True, True
         if self.sent:
             return False, False
+        sizes = ()
+        if self.nonce:
+            self.issued_at = backend._kvcr._clock()
+            sizes = tuple(
+                backend._kvcr._block_sizes[label.partition(":")[0]]
+                for label in self.key_layout
+            )
         if not backend._send_control(
             progress,
             self.remote_ctrl_ep,
@@ -256,6 +275,8 @@ class _TargetLayoutProbeOp(_ProgressOp):
                 op_handle=self.op_id[1],
                 keys=self.ordered_keys,
                 key_layout=self.key_layout,
+                nonce=self.nonce,
+                piece_sizes=sizes,
             ),
         ):
             self.failure_reason = Reason.CONTROL_ERROR
@@ -276,7 +297,7 @@ class _TargetPullOp(_RemoteOp):
     ordered_keys: tuple[BlockKey, ...] = ()
     dst_descriptors: tuple[tuple[_TransferRef, ...], ...] = ()
     request_id: str | None = None
-    fetch_hint: "_RequestHint | None" = field(default=None, repr=False, compare=False)
+    hint_state: "_HintState | None" = field(default=None, repr=False, compare=False)
     key_layout: tuple[str, ...] = ()
     move: bool = False
     g2_only: bool = False
@@ -582,7 +603,6 @@ class _TargetPullOp(_RemoteOp):
                 else Reason.DEADLINE.value
             )
             self.state = _TargetPullState.WAITING_TERMINAL
-            self.fetch_hint = None
             if trace is not None:
                 trace.cancel_requested("target.cancel_requested", cancelled)
             config = backend._kvcr.config
