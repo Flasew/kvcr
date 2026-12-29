@@ -208,6 +208,8 @@ class HintDispatcher:
                 self._poll_socket(budget)
 
     def _poll_socket(self, budget: int) -> int:
+        from ..runtime.instance import ShardChannel
+
         start_budget = budget
         parse_budget = _POLL_PARSE_BYTES
         # Also bound the number of small envelopes processed per turn.
@@ -220,6 +222,11 @@ class HintDispatcher:
                 parse_budget -= len(message)
                 try:
                     envelope = decode_hint_envelope(message)
+                    control = self._core.framework_control
+                    if isinstance(control, ShardChannel):
+                        envelope = control.route_hint(envelope)
+                        if envelope is None:
+                            continue
                 except Exception:  # Any undecodable input, not only failed validation.
                     logger.debug("KV hint envelope dropped: malformed", exc_info=True)
                     continue
