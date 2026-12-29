@@ -16,6 +16,8 @@ if TYPE_CHECKING:
     from .remote_fw_dram import _RemoteFWDram
     from .remote_ops import _SourceWriteOp, _TargetPullOp
 
+_QUARANTINE_PROBE_INTERVAL_SECONDS = 1.0
+
 
 def _log_resilience_event(error: Exception) -> None:
     log = (
@@ -134,8 +136,15 @@ class _DanglingOps:
             self.report_target(op, "uncertain")
             self._backend._progress_outbound.append(replace(op))
             self._backend._invalidate_control_peer(op.remote_ctrl_ep)
+        # Probes may be lost during takeover. Only the original writer or
+        # proof of its retirement can release the destination.
+        if op.source_incarnation and self._backend._sharded:
+            now = self._backend._kvcr._clock()
+            if now < op.retry_probe_at:
+                return False
+            op.retry_probe_at = now + _QUARANTINE_PROBE_INTERVAL_SECONDS
             return self.probe(progress, op)
-        return False
+        return first_poll and self.probe(progress, op)
 
     def report_target(
         self, op: "_TargetPullOp", state: Literal["uncertain", "quiesced"]
@@ -214,7 +223,7 @@ class _DanglingOps:
             return
         expected = op.source_incarnation
         if expected and payload.dead_incarnation == expected:
-            # Guard verifies death of this process, not just an expired heartbeat.
+            # Guard verified process death or quiescent shutdown of its own core.
             self.sources[endpoint] = incarnation
             self._backend._refused_writes[("target", handle)] = {
                 "success": False,

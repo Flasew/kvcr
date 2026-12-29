@@ -78,7 +78,7 @@ def listening_socket(port: int = 0) -> Iterator[socket.socket]:
         yield listener
 
 
-def free_port() -> int:
+def free_port(*, pair: bool = False) -> int:
     """A port this suite can bind now and still find free in a moment."""
     ceiling = _ephemeral_floor() - 1
     floor = max(1024, ceiling // 2)
@@ -87,9 +87,15 @@ def free_port() -> int:
         # Picking a port can repeat; a test that asks twice must not get one twice.
         if port in _HANDED_OUT:
             continue
+        if pair and (port == ceiling or port + 1 in _HANDED_OUT):
+            continue
         with socket.socket() as probe:
             try:
                 probe.bind(("127.0.0.1", port))
+                if pair:
+                    with socket.socket() as sibling:
+                        sibling.bind(("127.0.0.1", port + 1))
+                    _HANDED_OUT.add(port + 1)
             except OSError:
                 continue
         _HANDED_OUT.add(port)

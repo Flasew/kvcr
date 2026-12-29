@@ -10,9 +10,12 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
+from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import DEFAULT, Mock
 
 import msgspec
 import pytest
@@ -30,8 +33,11 @@ from _kvcr_test_utils import (
     _wait_until,
     free_port,
 )
+from msgspec.msgpack import encode
+from test_control_channels import _push_socket, _recv_until
 
 from kvcr import KVCR, KVCRBindings, KVCRClient
+from kvcr.api import GuardBindings
 from kvcr.backends.local_dram_pools import _LocalDramResidency, _LocalDramState
 from kvcr.config import (
     G3Options,
@@ -40,8 +46,10 @@ from kvcr.config import (
     KVCRGuardConfig,
     RemoteFWDramOptions,
 )
+from kvcr.hints.dispatcher import HintDispatcher
 from kvcr.runtime import progress as kvcr_progress
 from kvcr.runtime.control_channels import ZmqPeerControlChannel
+from kvcr.runtime.instance import InstanceEndpoint, ShardChannel
 from kvcr.service.guard import _Guard
 from kvcr.service.recovery_journal import (
     RecoveryJournal,
@@ -129,6 +137,8 @@ def _make_kvcr(
     agent: FakeNixlAgent | None = None,
     framework: "ctypes.Array | None" = None,
     pool_layouts: list[tuple[str, int]] | None = None,
+    recovered_local_keys: Callable[[list[BlockKey]], None] | None = None,
+    control: ZmqPeerControlChannel | None = None,
 ) -> KVCR:
     """A claiming KVCR: a fake agent gets a MOCK G3, a real one POSIX plus
     NIXL-registered framework memory every descriptor it hands KVCR points into."""
@@ -152,14 +162,14 @@ def _make_kvcr(
                 ),
                 nixl_listen_port=0,
             ),
-            KVCRBindings(
+            GuardBindings(
                 pinning.request_pin,
                 pinning.poll_pin_results,
                 pinning.release_pin,
+                recovered_local_keys=recovered_local_keys,
                 key_adapter=_KEY_ADAPTER,
-                framework_control=ZmqPeerControlChannel(
-                    "127.0.0.1", int(control_port), "127.0.0.1"
-                ),
+                framework_control=control
+                or ZmqPeerControlChannel("127.0.0.1", int(control_port), "127.0.0.1"),
             ),
             KVCRBackendConfigs(
                 framework_regions=framework_regions,
@@ -202,7 +212,7 @@ def _deposit_two_blocks(
 
 
 def _primary_child(
-    socket_path: str, g3_path: str, control_port: str, mode: str
+    socket_path: str, g3_path: str, control_port: str, mode: str, endpoint: str = "null"
 ) -> None:
     """Claim the pool, deposit unless idle, then hold it -- stalled mid-write
     when asked -- until killed."""
@@ -210,9 +220,10 @@ def _primary_child(
     agent = _FileBackedNixlAgent()
     agent.state = "DONE"
     source = ctypes.create_string_buffer(slot_bytes)
-    kvcr = _make_kvcr(
-        socket_path, g3_path, control_port, mode, agent=agent, framework=source
-    )
+    instance = msgspec.json.decode(endpoint, type=InstanceEndpoint | None)
+    control = ShardChannel(instance, 0) if instance else None
+    args = (socket_path, g3_path, control_port, mode)
+    kvcr = _make_kvcr(*args, agent=agent, framework=source, control=control)
     if mode != "idle":
         spilled_key = BlockKey(b"spilled-b" if mode == "collision" else b"resident-a")
         _deposit_two_blocks(kvcr, ctypes.addressof(source), slot_bytes, spilled_key)
@@ -301,6 +312,12 @@ def live_service(
         if getattr(request, "param", 1) == 2
         else (page_size,)
     )
+    mode = getattr(request, "param", None)
+    instance = (
+        InstanceEndpoint("127.0.0.1", free_port(), 9000, 1, rank_local=mode == "local")
+        if mode in ("shared", "local")
+        else None
+    )
     service = _KVCRService(
         tmp_path / "service.sock",
         pool_dir,
@@ -308,6 +325,7 @@ def live_service(
         pool_sizes_bytes=pool_sizes,
         journal_bytes=2 * page_size,
         compatibility_digest=_DIGEST,
+        instance=instance,
     )
     server_thread = threading.Thread(target=service.serve_forever)
     server_thread.start()
@@ -453,15 +471,19 @@ def test_promoted_guard_serves_real_nixl_transfers(
     allocation = ctypes.create_string_buffer(framework_size + page_size - 1)
     offset = -ctypes.addressof(allocation) % page_size
     framework = (ctypes.c_char * framework_size).from_buffer(allocation, offset)
+    inventory: list[BlockKey] = []
     replacement = _make_kvcr(
         str(service.socket_path),
         None if multi_pool else str(g3_path),
         control_port,
         "real-replacement",
+        recovered_local_keys=inventory.extend,
         framework=framework,
         pool_layouts=layout,
     )
     try:
+        # The spilled block remains recoverable but does not belong in the DRAM filter.
+        assert inventory == [BlockKey(b"resident-b")]
         destination = ctypes.addressof(framework) + len(second_payload)
         recovered = [(BlockKey(b"resident-b"), second_payload)]
         if not multi_pool:
@@ -552,6 +574,46 @@ def test_two_pool_group_survives_guard_failover_and_reclaim(
         replacement.release()
 
 
+@pytest.mark.parametrize("sliced", [False, True])
+def test_fetch_and_socket_clear_reach_the_same_owners(sliced, _zmq_context):
+    ep = InstanceEndpoint("127.0.0.1", free_port(pair=True), 9000, 2, rank_local=sliced)
+    fetch = _router_hint("tcp://peer:1234", [0, 1])
+    clear = _router_hint(None, [0, 1], action_type="kv.no_retain")
+    clear.actions[0].payload["no_retain"] = False
+    root, peer = ShardChannel(ep, 0), ShardChannel(ep, 1)
+    with closing(root), closing(peer), _push_socket() as wire:
+        root.initialize()
+        peer.initialize()
+        native = encode({"type": "write_probe"})
+        assert peer.send(ep.uri, native)
+        assert _recv_until(peer, 1) == [native]
+
+        wire.connect(ep.uri)
+        wire.send_multipart([native, ep.header(0) + native])
+        wire.send(ep.header(1) + native)
+        wire.send(native)
+        wire.send(ep.header(0) + encode(clear))
+        wire.send(encode(clear))
+        for rank, control in enumerate((root, peer)):
+            owned = {0, 1} if sliced else {rank}
+            core = Mock(framework_control=control, _no_retain=set())
+            receiver = HintDispatcher(core)
+            fetch.actions[0].payload["no_retain"] = True
+            receiver.submit(fetch, "req")
+            assert core._no_retain == owned
+            # Both clears must spare the other rank's hashes.
+            core._no_retain.update((0, 1))
+            (raw,) = _recv_until(control, 1)
+            receiver.submit_raw(raw)
+            receiver.poll()
+            assert core._no_retain == {0, 1} - owned
+            core._no_retain.update((0, 1))
+            fetch.actions[0].payload["no_retain"] = False
+            receiver.submit(fetch, "clear")
+            assert core._no_retain == {0, 1} - owned
+
+
+@pytest.mark.parametrize("live_service", [1, "shared", "local"], indirect=True)
 @pytest.mark.parametrize(
     ("recovery", "late_promotion"),
     [("kept", False), ("kept", True), ("given-up", True)],
@@ -567,7 +629,8 @@ def test_request_timeout_during_promotion_then_retry_uses_guard(
     page_size = os.sysconf("SC_PAGE_SIZE")
     second_payload = b"B" * page_size
     g3_path = tmp_path / "g3.data"
-    primary_port = free_port()
+    source = live_service[0]._registry._guards[0]._instance
+    primary_port = source.port if source else free_port()
     source_endpoint = f"tcp://127.0.0.1:{primary_port}"
     guard_agent = _FileBackedNixlAgent()
     promotion_started = threading.Event()
@@ -595,12 +658,16 @@ def test_request_timeout_during_promotion_then_retry_uses_guard(
     try:
         # The stalled write must die with its process: only a SIGKILL mid-flight
         # leaves the journal the way a crashed primary would.
-        child = spawn(
-            "_primary_child", service.socket_path, g3_path, primary_port, "stall"
-        )
+        args = (service.socket_path, g3_path, primary_port, "stall")
+        child = spawn("_primary_child", *args, msgspec.json.encode(source).decode())
         _await_marker(child, "stable")
 
-        target_control = ZmqPeerControlChannel("127.0.0.1", free_port(), "127.0.0.1")
+        target_control = (
+            ShardChannel(replace(source, port=free_port()), 0)
+            if source
+            else ZmqPeerControlChannel("127.0.0.1", free_port(), "127.0.0.1")
+        )
+        events = []
         target_agent = FakeNixlAgent(b"target-md")
         target_memory = ctypes.create_string_buffer(3 * page_size)
         target = _new_kvcr(
@@ -613,6 +680,7 @@ def test_request_timeout_during_promotion_then_retry_uses_guard(
                 operation_timeout_ms=5000,
                 abandon_timeout_ms=10_000,
             ),
+            on_resilience_event=lambda event: events.append(event.state),
             key_adapter=_KEY_ADAPTER,
             remote_options=RemoteFWDramOptions(eager_ctrl_connect=False),
             framework_regions=[
@@ -621,6 +689,11 @@ def test_request_timeout_during_promotion_then_retry_uses_guard(
                 )
             ],
         )
+        if source and late_promotion:
+            # Lose both probes during handoff. Only a later retry can clear quarantine.
+            dangling = target._core._remote_fw_dram._dangling_ops
+            probe = Mock(wraps=dangling.probe, side_effect=[True, True, DEFAULT])
+            monkeypatch.setattr(dangling, "probe", probe)
         now = [0.0]
         target._core._clock = lambda: now[0]
         # The G2 block: a Guard serves what the pool holds and opens no G3.
@@ -660,9 +733,14 @@ def test_request_timeout_during_promotion_then_retry_uses_guard(
             completed = _poll_until(target, bool, timeout=2)
             assert completed[0][0] == stalled_operation
             assert not completed[0][1][key].success
+            now[0] = 10.5
         continue_promotion.set()
         _wait_until(lambda: guard._serving, timeout=2)
         assert guard._core is not None
+        if source and late_promotion:
+            assert probe.call_count == 2
+            assert events == ["uncertain"]
+            now[0] = 11.0
         _wait_until(
             lambda: (
                 target._core._remote_fw_dram._dangling_ops.sources.get(source_endpoint)
@@ -674,6 +752,12 @@ def test_request_timeout_during_promotion_then_retry_uses_guard(
             completed = _poll_until(target, bool, timeout=2)
             assert completed[0][0] == stalled_operation
             assert not completed[0][1][key].success
+        else:
+            assert _poll_until(target, lambda _: len(events) == 2) == []
+            assert events == ["uncertain", "quiesced"]
+            if source:
+                handles = [call.args[1].op_id[1] for call in probe.call_args_list]
+                assert handles == [stalled_operation] * 3
 
         # A real core either way, answering on the endpoint it inherited.
         destination = (ctypes.c_char * page_size).from_buffer(target_memory, page_size)
@@ -765,14 +849,24 @@ def test_replacement_primary_takes_the_cache_back_from_a_guard(
     replacement_agent = _FileBackedNixlAgent()
     replacement_agent.state = "DONE"
     destination = ctypes.create_string_buffer(page_size)
-    replacement = _make_kvcr(
+    reclaim = partial(
+        _make_kvcr,
         str(service.socket_path),
         str(g3_path),
         control_port,
         "replacement",
         agent=replacement_agent,
         framework=destination,
+        control=ZmqPeerControlChannel("127.0.0.1", control_port, "127.0.0.1"),
     )
+
+    fail_seed = Mock(side_effect=ValueError("seed failed"))
+    with pytest.raises(ValueError, match="seed failed"):
+        reclaim(recovered_local_keys=fail_seed)
+    fail_seed.assert_called_once_with([BlockKey(b"resident-b")])
+    _wait_until(lambda: first_guard._serving, timeout=_TIMEOUT_SECONDS)
+    # A failed seed must leave the same channel free to reclaim the listener.
+    replacement = reclaim()
     try:
         assert replacement._core.resolve_hashes((ord("b"),)) == collision
         assert replacement._core._remote_fw_dram._dangling_ops.dead_incarnations == {
@@ -916,3 +1010,15 @@ def _real_nixl_primary_child(
         _deposit_two_blocks(kvcr, ctypes.addressof(framework), page_size)
     print("ready", flush=True)
     time.sleep(60)
+
+
+def test_broadcast_survives_more_siblings_than_the_probe_cache():
+    ep = InstanceEndpoint("127.0.0.1", 17001, 27001, 128, rank_local=True)
+    with closing(ShardChannel(ep, 0)) as root:
+        root._ctx, root._socket = Mock(), Mock()
+        root._ctx.socket.side_effect = lambda _: Mock()
+        root.route_hint(_router_hint(None, [0], action_type="kv.invalidate"))
+        assert len(root._siblings) == 127
+        for sibling in root._siblings.values():
+            sibling.send.assert_called_once()
+            sibling.close.assert_not_called()

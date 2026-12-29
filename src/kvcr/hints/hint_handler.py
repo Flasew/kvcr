@@ -118,10 +118,17 @@ class _NoRetainHintHandler(_HintHandler):
         """Record standalone or piggybacked advice; a rule is just a hash."""
         if hint.no_retain is None:
             return
+        from ..runtime.instance import ShardChannel
+
+        # A broadcast fetch must set and clear the same owners as a standalone hint.
+        hashes = hint.block_hashes
+        control = core.framework_control
+        if isinstance(hint, _KVFetchHint) and isinstance(control, ShardChannel):
+            hashes = control.owned_hashes(hashes)
         if hint.no_retain:
-            core._no_retain.update(hint.block_hashes)
+            core._no_retain.update(hashes)
         else:
-            core._no_retain.difference_update(hint.block_hashes)
+            core._no_retain.difference_update(hashes)
 
 
 @dataclass
