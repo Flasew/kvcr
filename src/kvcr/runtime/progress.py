@@ -44,6 +44,8 @@ _LAYOUT_MISMATCH_RESULT = OpEntryResult(
 )
 _IDLE_WAIT_SECONDS = 0.001
 _CUDA_POLL_SECONDS = 0.00005
+_LARGE_COPY_BYTES = 96 << 20
+_LARGE_COPY_POLL_SECONDS = 0.010
 # Bound latency for work without wakeup notifications.
 _IDLE_WAIT_MAX_SECONDS = 0.02
 _OP_CLEANUP_TIMEOUT_SECONDS = 5.0
@@ -405,7 +407,14 @@ class _KVCRProgress:
             if cuda.submit(
                 stream, sources, destinations, sizes, clock=clock, deadline=deadline
             ):
-                stream.fast_poll_until = time.monotonic() + _IDLE_WAIT_SECONDS
+                # Large copies can outlive the initial 1 ms. Keep polling at
+                # 50 us briefly to avoid sleeping through their completion.
+                window = (
+                    _LARGE_COPY_POLL_SECONDS
+                    if sum(sizes) >= _LARGE_COPY_BYTES
+                    else _IDLE_WAIT_SECONDS
+                )
+                stream.fast_poll_until = time.monotonic() + window
                 return transfer_id, True
         except Exception:
             # A copy may have launched. Drain the stream before releasing buffers.
