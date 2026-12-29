@@ -11,8 +11,10 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import nullcontext
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock, call
 
 import msgspec
 import pytest
@@ -32,6 +34,7 @@ from _kvcr_test_utils import (
 )
 
 from kvcr import KVCR, KVCRBindings, KVCRClient
+from kvcr.api import GuardBindings
 from kvcr.backends.local_dram_pools import _LocalDramResidency, _LocalDramState
 from kvcr.config import (
     G3Options,
@@ -129,6 +132,8 @@ def _make_kvcr(
     agent: FakeNixlAgent | None = None,
     framework: "ctypes.Array | None" = None,
     pool_layouts: list[tuple[str, int]] | None = None,
+    make_bindings=KVCRBindings,
+    control: ZmqPeerControlChannel | None = None,
 ) -> KVCR:
     """A claiming KVCR: a fake agent gets a MOCK G3, a real one POSIX plus
     NIXL-registered framework memory every descriptor it hands KVCR points into."""
@@ -152,14 +157,13 @@ def _make_kvcr(
                 ),
                 nixl_listen_port=0,
             ),
-            KVCRBindings(
+            make_bindings(
                 pinning.request_pin,
                 pinning.poll_pin_results,
                 pinning.release_pin,
                 key_adapter=_KEY_ADAPTER,
-                framework_control=ZmqPeerControlChannel(
-                    "127.0.0.1", int(control_port), "127.0.0.1"
-                ),
+                framework_control=control
+                or ZmqPeerControlChannel("127.0.0.1", int(control_port), "127.0.0.1"),
             ),
             KVCRBackendConfigs(
                 framework_regions=framework_regions,
@@ -765,15 +769,25 @@ def test_replacement_primary_takes_the_cache_back_from_a_guard(
     replacement_agent = _FileBackedNixlAgent()
     replacement_agent.state = "DONE"
     destination = ctypes.create_string_buffer(page_size)
-    replacement = _make_kvcr(
+    seed = Mock(side_effect=[ValueError("seed failed"), None])
+    reclaim = partial(
+        _make_kvcr,
         str(service.socket_path),
         str(g3_path),
         control_port,
         "replacement",
         agent=replacement_agent,
         framework=destination,
+        make_bindings=partial(GuardBindings, recovered_local_keys=seed),
+        control=ZmqPeerControlChannel("127.0.0.1", control_port, "127.0.0.1"),
     )
+    with pytest.raises(ValueError, match="seed failed"):
+        reclaim()
+    _wait_until(lambda: first_guard._serving, timeout=_TIMEOUT_SECONDS)
+    replacement = reclaim()
     try:
+        # Retry on the same listener and seed only the resident page, never the spill.
+        assert seed.call_args_list == [call([BlockKey(b"resident-b")])] * 2
         assert replacement._core.resolve_hashes((ord("b"),)) == collision
         assert replacement._core._remote_fw_dram._dangling_ops.dead_incarnations == {
             idle_incarnation,

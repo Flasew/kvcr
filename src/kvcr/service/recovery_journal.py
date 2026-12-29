@@ -26,6 +26,7 @@ from ..backends.local_dram_pools import (
 )
 from ..config import KVCRBackendConfigs, KVCRConfig, KVCRGuardConfig
 from ..runtime.core import _BlockRecord, _KVCRCore
+from ..runtime.instance import ShardChannel
 from ..types import BlockKey, RecoveryMirrorError
 from .memory import _JOURNAL_HEADER_BYTES, KVCRPoolAttachment, KVCRPoolSpec
 from .protocol import KVCRClient, KVCRPoolHold, _PoolDescriptor
@@ -533,7 +534,10 @@ def claim_guarded_pool(
             "guard_config needs a framework control that can share its control "
             "endpoint, so that a Guard can answer on it after this worker dies"
         )
-    hold = KVCRClient(guard_config.kvcr_service_socket_path).claim(
+    client = KVCRClient(guard_config.kvcr_service_socket_path)
+    if isinstance(framework_control, ShardChannel):
+        client._rank_layout = framework_control.instance.shard_layout
+    hold = client.claim(
         guard_config.guard_index,
         config.pool_layouts,
         guard_config.compatibility_digest,
@@ -578,7 +582,7 @@ def claimed_core(
     )
 
 
-def adopt_claimed_pool(core: _KVCRCore, claimed: ClaimedPool) -> None:
+def adopt_claimed_pool(core: _KVCRCore, claimed: ClaimedPool, seed=None) -> None:
     """Wire a core the caller already owns to the pool it was granted.
 
     The listener is adopted last, and disowned only once the channel has taken
@@ -595,7 +599,12 @@ def adopt_claimed_pool(core: _KVCRCore, claimed: ClaimedPool) -> None:
     _attach_journal(
         core._local_dram._pools, RecoveryJournal(hold._attachment), core._g3
     )
-    install_recovery_records(core, claimed.recovered.take_records())
+    records = claimed.recovered.take_records()
+    install_recovery_records(core, records)
+    if seed is not None:
+        keys = [k for k, r in records.items() if r.local_dram is not None]
+        if keys:
+            seed(keys)
     hold.hand_listener_to(claimed.adopt_listener)
 
 

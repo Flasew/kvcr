@@ -13,9 +13,11 @@ from unittest.mock import Mock
 import msgspec
 import pytest
 import zmq
-from _kvcr_test_utils import free_port, listening_socket
+from _kvcr_test_utils import _router_hint, free_port, listening_socket
+from msgspec.msgpack import encode
 
 from kvcr import ZmqPeerControlChannel
+from kvcr.hints.dispatcher import HintDispatcher, decode_hint_envelope
 from kvcr.runtime.control_channels import (
     _FRAME_HEADER,
     _MAX_FRAME_BYTES,
@@ -23,6 +25,7 @@ from kvcr.runtime.control_channels import (
     KVCRGuardProtocolError,
     KVCRMsgFramingError,
 )
+from kvcr.runtime.instance import InstanceEndpoint, ShardChannel
 
 Pair = tuple[socket.socket, socket.socket]
 
@@ -347,3 +350,64 @@ def test_an_adopted_listener_serves_conflicts_primary_and_guard() -> None:
                 time.sleep(0.01)
                 received.extend(message for message, _ in guard.recv())
             assert b"guard" in received
+
+
+@pytest.mark.parametrize("sliced", [False, True])
+def test_fetch_and_socket_clear_reach_the_same_owners(sliced, monkeypatch):
+    ep = InstanceEndpoint("127.0.0.1", free_port(pair=True), 9000, 2, rank_local=sliced)
+    fetch = _router_hint("tcp://peer:1234", [0, 1])
+    clear = _router_hint(None, [0, 1], action_type="kv.no_retain")
+    clear.actions[0].payload["no_retain"] = False
+    data = encode(clear)
+    root, peer = ShardChannel(ep, 0), ShardChannel(ep, 1)
+    with closing(root), closing(peer), _push_socket() as wire:
+        root.initialize()
+        peer.initialize()
+        probe = encode({"type": "write_probe"})
+        assert peer.send(ep.uri, probe)
+        assert _recv_until(peer, 1) == [probe]
+        wire.connect(ep.uri)
+        wire.send_multipart([probe, ep.header(0) + probe])
+        for frame in (probe, ep.header(1) + probe, ep.header(0) + encode(fetch), data):
+            wire.send(frame)
+        frames = [_recv_until(r, 1) for r in (root, peer)]
+        for rank, control in enumerate((root, peer)):
+            core = Mock(framework_control=control, _no_retain=set())
+            dispatch = HintDispatcher(core)
+            fetch.actions[0].payload["no_retain"] = True
+            dispatch.submit(fetch, "req")
+            owned = {0, 1} if sliced else {rank}
+            assert core._no_retain == owned
+            fetch.actions[0].payload["no_retain"] = False
+            (raw,) = frames[rank]
+            for action, req in ((decode_hint_envelope(raw), None), (fetch, "clear")):
+                core._no_retain.update((0, 1))
+                dispatch.submit(action, req)
+                assert core._no_retain == {0, 1} - owned
+            monkeypatch.setattr("kvcr.runtime.instance._BACKLOG_BYTES", len(raw))
+            assert control.route_hint(clear) is None
+            control.release_hint(raw)
+            assert control.route_hint(clear) is not None
+
+
+def test_forwarded_slices_filter_requests_and_validate_each_action(monkeypatch):
+    ep = InstanceEndpoint("127.0.0.1", 17771, 27771, 3, rank_local=True)
+    peer = ShardChannel(ep, 2)
+    fetch = _router_hint("tcp://peer:1234")
+    unknown = _router_hint(None, action_type="other")
+    hint = _router_hint(None, action_type="kv.no_retain")
+    bad = encode(hint)  # Missing the required boolean.
+    hint.actions[0].payload["no_retain"] = True
+    mixed = msgspec.structs.replace(hint, actions=fetch.actions + hint.actions)
+    raw = [b"not-msgpack", encode(fetch), encode(unknown), bad, encode(mixed)]
+    batch = [(peer._hint_header + data, 0) for data in raw]
+    monkeypatch.setattr(ZmqPeerControlChannel, "recv", lambda self: batch)
+    core = Mock(framework_control=peer, _no_retain=set())
+    dispatcher = HintDispatcher(core)
+    dispatcher.report = Mock()
+    for data, _ in peer.recv():
+        dispatcher.submit(decode_hint_envelope(data), None)
+        peer.release_hint(data)
+    assert core._no_retain == {123}
+    assert dispatcher.report.call_count == 2
+    assert peer._pending_hints == peer._pending_bytes == 0
