@@ -135,38 +135,48 @@ class _CudaCopier:
         deliver = dst[0].framework
         gpu, host = (dst, src) if deliver else (src, dst)
         device = None
-        resolved: dict[str, tuple[RegionDescriptor, RegionDescriptor]] = {}
+        resolved = []
+        geometry = {}
+        previous = None
         gpu_addrs, host_addrs, sizes = [], [], []
-        for gpu_ref, host_ref in zip(gpu, host):
+        for gpu_ref, host_ref in zip(gpu, host, strict=True):
             label = gpu_ref.label
             if label != host_ref.label or not gpu_ref.framework or host_ref.framework:
                 return None
-            # Local refs are validated at ingress or allocated by the pool.
-            # Resolve each label once, but check every index before copying.
-            pair = resolved.get(label)
-            gpu_index, host_index = gpu_ref.element_index, host_ref.element_index
-            if pair is None:
-                pair = self._region_pair(gpu_ref, host_ref, device)
-                if pair is None:
-                    return None
-                vram, dram = resolved[label] = pair
-                device = vram.device_Id
-            else:
-                vram, dram = pair
-                if (
-                    type(gpu_index) is not int
-                    or not 0 <= gpu_index < vram.count
-                    or type(host_index) is not int
-                    or not 0 <= host_index < dram.count
-                ):
-                    raise ValueError(
-                        "memory reference element_index is outside its region"
+            # Packed copies repeat one label. Resolve each layout once but
+            # always validate the two element indices before using its addresses.
+            if previous is None or previous != label:
+                previous = label
+                layout = geometry.get(label)
+                if layout is None:
+                    pair = self._region_pair(gpu_ref, host_ref, device)
+                    if pair is None:
+                        return None
+                    resolved.append(pair)
+                    vram, dram = pair
+                    device = vram.device_Id
+                    geometry[label] = layout = (
+                        vram.addr,
+                        dram.addr,
+                        vram.stride or vram.size,
+                        vram.size,
+                        vram.count,
+                        dram.count,
                     )
-            gpu_addrs.append(vram.addr + gpu_index * (vram.stride or vram.size))
-            host_addrs.append(dram.addr + host_index * dram.size)
-            sizes.append(vram.size)
+                gpu_base, host_base, stride, size, gpu_count, host_count = layout
+            gpu_index, host_index = gpu_ref.element_index, host_ref.element_index
+            if (
+                type(gpu_index) is not int
+                or not 0 <= gpu_index < gpu_count
+                or type(host_index) is not int
+                or not 0 <= host_index < host_count
+            ):
+                raise ValueError("memory reference element_index is outside its region")
+            gpu_addrs.append(gpu_base + gpu_index * stride)
+            host_addrs.append(host_base + host_index * size)
+            sizes.append(size)
         return self._finish_batch(
-            device, gpu_addrs, host_addrs, sizes, deliver, resolved.values()
+            device, gpu_addrs, host_addrs, sizes, deliver, resolved
         )
 
     def prepare_delivery_batch(
@@ -179,9 +189,13 @@ class _CudaCopier:
             return None
         first = rows[0]
         device = None
-        geometry = []
         resolved = []
-        for label, ref in zip(first.labels, host):
+        width = len(first.labels)
+        gpu_addrs = [0] * len(host)
+        host_addrs = [0] * len(host)
+        # Resolve each column once, preserving row-major order for CUDA.
+        for column, label in enumerate(first.labels):
+            ref = host[column]
             if label != ref.label or ref.framework:
                 return None
             pair = self._region_pair(first.ref(label), ref, device)
@@ -190,31 +204,30 @@ class _CudaCopier:
             vram, dram = pair
             resolved.append(pair)
             device = vram.device_Id
-            geometry.append(
-                (
-                    label,
-                    vram.addr,
-                    vram.stride or vram.size,
-                    dram.addr,
-                    dram.size,
-                    dram.count,
-                )
+            gpu_base, stride, gpu_count = (
+                vram.addr,
+                vram.stride or vram.size,
+                vram.count,
             )
-        gpu_addrs, host_addrs = [], []
-        host_refs = iter(host)
-        for row in rows:
-            index = row.index
-            for label, gpu_base, stride, host_base, size, count in geometry:
-                ref = next(host_refs)
+            host_base, size, count = dram.addr, dram.size, dram.count
+            pos = column
+            for row in rows:
+                ref = host[pos]
                 if label != ref.label or ref.framework:
                     return None
-                host_index = ref.element_index
-                if type(host_index) is not int or not 0 <= host_index < count:
+                index, slot = row.index, ref.element_index
+                if (
+                    type(index) is not int
+                    or not 0 <= index < gpu_count
+                    or type(slot) is not int
+                    or not 0 <= slot < count
+                ):
                     raise ValueError(
                         "memory reference element_index is outside its region"
                     )
-                gpu_addrs.append(gpu_base + index * stride)
-                host_addrs.append(host_base + host_index * size)
+                gpu_addrs[pos] = gpu_base + index * stride
+                host_addrs[pos] = host_base + slot * size
+                pos += width
         sizes = [vram.size for vram, _ in resolved] * len(rows)
         return self._finish_batch(device, gpu_addrs, host_addrs, sizes, True, resolved)
 
