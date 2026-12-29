@@ -30,7 +30,7 @@ from ..runtime.core import (
     _validate_memory_regions,
     logger,
 )
-from ..runtime.instance import _HintFrame
+from ..runtime.instance import ShardChannel, _HintFrame
 from ..runtime.progress import (
     _LAYOUT_MISMATCH_RESULT,
     _NOT_RESIDENT_RESULT,
@@ -193,6 +193,7 @@ class _RemoteFWDram:
         self._dangling_ops = _DanglingOps(self)
         self._next_source_op_id = 1
         self._control = kvcr.framework_control
+        self._sharded = isinstance(self._control, ShardChannel)
 
     # -------------------------------------------------------------------------
     # Backend interface used by KVCR.
@@ -914,24 +915,11 @@ class _RemoteFWDram:
             payload.sender_control_endpoint = sender_endpoint
         if not isinstance(payload, (_TargetMetadataAck, _LayoutProbeAck)):
             payload.source_control_endpoint = endpoint
+        # Only these messages can acknowledge metadata. Cleanup probes must
+        # never postpone a new read by resetting its metadata retry timer.
         includes_metadata = (
-            not isinstance(
-                payload,
-                (
-                    _TargetMetadataAck,
-                    _WriteRefused,
-                    _Invalidate,
-                    _KeysToFetch,
-                    _WriteAccepted,
-                    _LayoutProbe,
-                    _LayoutProbeAck,
-                ),
-            )
+            isinstance(payload, (_TargetMetadata, _StartWrite))
             and endpoint not in self._metadata_acked_sources
-            and (
-                isinstance(payload, (_TargetMetadata, _StartWrite))
-                or kvcr._clock() >= self._metadata_retry_after.get(endpoint, 0)
-            )
         )
         if includes_metadata:
             payload.target_agent_metadata = progress.nixl_agent_metadata

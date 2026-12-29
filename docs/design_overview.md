@@ -135,11 +135,11 @@ When a framework instance goes down, its peers can be left waiting on dangling o
 - **Operation deadline:** KVCR stops unsubmitted work and begins cancellation. The target probes the source once while transfer cleanup continues.
 - **Abandonment deadline:** if cleanup is still unresolved at this later deadline, the target sends a second probe to the source. KVCR notifies the local framework that affected memory may remain in use before returning a failed completion or handing that memory back.
 
-Cleanup may continue after failure is reported. Intermediate replies do not extend either deadline, and late transfer completion cannot turn a failed operation into a success.
+Cleanup may continue after failure is reported. A target that knows the original writer retries its safety probe after a rank handoff. Intermediate replies do not extend either deadline, and late transfer completion cannot turn a failed operation into a success.
 
 Until safety is established, KVCR prevents affected allocations in its own pool from being evicted or reused, and the framework controls quarantine of its own memory. KVCR reports uncertain regions and notifies the framework if it later confirms that a transfer can no longer access them. A region is safe to reuse only after every transfer that could access it has stopped.
 
-A transport error, a missed heartbeat, or a replacement peer at the same address does not prove that access has stopped. Confirmed death of the original source, for example through its KVCR Guard, permits reclamation only when the transport guarantees that its accesses have ended.
+A transport error, a missed heartbeat, or a replacement peer at the same address does not prove that access has stopped. Confirmed death of the original source, for example through its KVCR Guard, permits reclamation only when the transport guarantees that its accesses have ended. A rank also retires a writer after its core drains and closes. A failed or aborted handoff cannot certify that a writer has stopped.
 
 Some underlying failures may require restarting the affected process. KVCR makes a best effort to complete cleanup without a restart, but unresolved memory may remain unavailable indefinitely. After progress resumes, expired operations fail while fresh requests remain eligible. If a Guard takes over, it serves new requests and fails old operations without replaying them.
 

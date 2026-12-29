@@ -1525,7 +1525,8 @@ def test_refusal_resends_only_with_reason(case, retries):
 
 
 @pytest.mark.parametrize("source_responsive", [False, True])
-def test_kvcr_deliver_timeout_probes_source_before_finishing(source_responsive):
+@pytest.mark.parametrize("shard", [False, True])
+def test_kvcr_deliver_timeout_probes_source_before_finishing(source_responsive, shard):
     errors = []
     now = 0.0
     agent = FakeNixlAgent(metadata=b"target-md")
@@ -1543,6 +1544,7 @@ def test_kvcr_deliver_timeout_probes_source_before_finishing(source_responsive):
         on_resilience_event=errors.append,
     )
     kvcr._core._clock = lambda: now
+    kvcr._core._remote_fw_dram._sharded = shard
     key, source = BlockKey(b"k0"), "tcp://source:1"
     destination = _mem_descriptor(3, label="framework")
     handle, _ = _acked_deliver(control, kvcr, source, key, destination)
@@ -1571,9 +1573,7 @@ def test_kvcr_deliver_timeout_probes_source_before_finishing(source_responsive):
     assert [error.state for error in errors] == ["uncertain"]
     assert errors[0].op_handle == handle
 
-    # An abandoned operation must not blacklist the endpoint for fresh work. Let the
-    # metadata retry interval that the last probe started run out first.
-    now += 0.2
+    # A cleanup probe must leave the next transfer free to start immediately.
     kvcr.submit_hint(_router_hint(source), request_id="retry")
     retry = kvcr.deliver(
         {key: [_mem_descriptor(label="framework")]}, request_id="retry"
@@ -1616,12 +1616,15 @@ def test_kvcr_deliver_timeout_probes_source_before_finishing(source_responsive):
         message["op_handle"]
         for _, raw in control.sent
         if (message := _decode_control_message(raw))["type"] == "write_probe"
-    ] == [handle, handle]
+    ] == [handle] * (3 if shard else 2)
 
 
 @pytest.mark.parametrize("source", ["answers", "answers_late", "silent", "unreachable"])
 @pytest.mark.parametrize("acked_long_ago", [False, True])
-def test_quiet_source_must_answer_before_start_write(source, acked_long_ago, caplog):
+@pytest.mark.parametrize("shard", [False, True])
+def test_quiet_source_must_answer_before_start_write(
+    source, acked_long_ago, caplog, shard
+):
     """A dead source costs a miss by the deadline, not uncertain destinations."""
     caplog.set_level(logging.WARNING, logger="kvcr.runtime.core")
     errors = []
@@ -1642,6 +1645,10 @@ def test_quiet_source_must_answer_before_start_write(source, acked_long_ago, cap
     )
     kvcr._core._clock = lambda: now[0]
     endpoint, key = "tcp://source:1", BlockKey(b"k1")
+    if shard:
+        # A recent reply without a writer identity must not bypass the handshake.
+        kvcr._core._remote_fw_dram._sharded = True
+        kvcr._core._remote_fw_dram._source_answered(endpoint)
     if acked_long_ago:
         # A source that just answered gets its start_write without a round trip.
         primed, wire = _acked_deliver(control, kvcr, endpoint, BlockKey(b"k0"))
@@ -1871,8 +1878,7 @@ def test_remote_write_cancellation_and_late_completion(
     assert _poll_until(kvcr, bool) == [
         (handle, _op_entries({key: (OpEntryStatus.TIMEOUT, "deadline")}))
     ]
-    # Let the metadata retry interval that the last probe started run out.
-    now += 0.2
+    # A cleanup probe must leave the next transfer free to start immediately.
     kvcr.submit_hint(_router_hint(source), request_id="retry")
     other_handle = kvcr.deliver({key: [_mem_descriptor()]}, request_id="retry")
     _wait_until(

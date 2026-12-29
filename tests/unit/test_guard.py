@@ -313,6 +313,7 @@ def test_delayed_lease_end_cannot_touch_a_replacement(operation) -> None:
     guard._pool_lease.poll_pidfd.return_value = select.POLLIN
     guard._observe_holder()
     guard._reserve_claim()
+    guard._serving = False  # Handback completed before the new lease.
     guard._pool_lease.current = replacement
     guard._phase = _Phase.PRIMARY
     # The replacement's own release has reserved, but not queued, work.
@@ -1101,6 +1102,7 @@ def test_a_dropped_handback_still_leaves_the_new_lease_mirrored(
 def test_a_grant_that_never_arrived_resumes_the_guard_it_stood_down() -> None:
     """An aborted grant re-promotes after a hand-back; otherwise it releases."""
     guard = _configurable_guard()
+    guard._instance = Mock()
     guard._resumable = True
     guard._recovery.mirror = _RecoveryMirror(("",))
     outcomes: list[str] = []
@@ -1120,6 +1122,7 @@ def test_a_grant_that_never_arrived_resumes_the_guard_it_stood_down() -> None:
     guard._pool_lease.current = stale
     guard._abort(stale)
     assert outcomes == ["promote", "release"]
+    assert guard.dead_incarnations == ()
     assert guard._phase is _Phase.IDLE
 
 
@@ -1134,7 +1137,13 @@ def test_a_release_drops_its_mirror_after_handing_back_what_it_can(
     guard._configured = _tier(16)
     guard._recovery.mirror = _RecoveryMirror(("",))
     if mode == "serving":
-        _give_serving_core(guard)
+        guard._instance = Mock()
+        core = _give_serving_core(guard)
+        core._remote_fw_dram._dangling_ops.incarnation = "serving"
+        core.close.side_effect = [RuntimeError("not quiescent"), None]
+        with pytest.raises(RuntimeError, match="not quiescent"):
+            guard._hand_back()
+        assert guard.dead_incarnations == ()
     else:
         guard._recovery.mirror.apply(
             *_frame(BlockKey(b"published"), _recovered_record(g2=[("", 0)]))
@@ -1155,5 +1164,6 @@ def test_a_release_drops_its_mirror_after_handing_back_what_it_can(
         (records,) = guard._recovery._write_handback.call_args.args
         assert set(records) == {BlockKey(b"published"), BlockKey(b"tail")}
     elif mode == "serving":
+        assert guard.dead_incarnations == ("serving",)
         assert guard._serving is False
         assert guard._core is None

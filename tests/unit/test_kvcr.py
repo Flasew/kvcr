@@ -421,8 +421,9 @@ def test_startup_timeout_retains_nonquiescent_resources(
     assert cores[0].is_quiescent()
 
 
+@pytest.mark.parametrize("clear_fails", [False, True])
 def test_service_journal_is_attached_before_primary_start(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, clear_fails
 ) -> None:
     """Journal, records, and listener are wired in before the core may start."""
     events: list[str] = []
@@ -431,7 +432,7 @@ def test_service_journal_is_attached_before_primary_start(
         local_dram=LocalDramOptions([("", 1234, 8192)]),
         _attachment=attachment,
         _control_listener_fd=7,
-        release=lambda **_kwargs: events.append("hold.release"),
+        release=Mock(side_effect=lambda **_kwargs: events.append("hold.release")),
     )
     claim = Mock(return_value=hold)
     local_dram = SimpleNamespace(_pools=object())
@@ -480,7 +481,7 @@ def test_service_journal_is_attached_before_primary_start(
             backend="REMOTE", backend_options={"num_threads": "8"}
         ),
     )
-    controller = KVCR(
+    args = (
         KVCRConfig(nixl_agent_name="target", pool_layouts=[("", mmap.PAGESIZE)]),
         KVCRBindings(key_adapter=_PrefixAdapter(), framework_control=primary_control),
         backend_configs,
@@ -491,6 +492,16 @@ def test_service_journal_is_attached_before_primary_start(
         ),
     )
 
+    if clear_fails:
+        monkeypatch.setattr(
+            kvcr_recovery, "clear_recovery_snapshot", Mock(side_effect=OSError)
+        )
+        with pytest.raises(OSError):
+            KVCR(*args)
+        assert events[-3:] == ["core.start", "core.close", "hold.release"]
+        hold.release.assert_called_once_with(activated=True)
+        return
+    controller = KVCR(*args)
     claim.assert_called_once_with(
         3,
         [("", mmap.PAGESIZE)],
@@ -1037,11 +1048,17 @@ def test_close_preserves_backends_when_progress_is_not_quiescent(
     )
     monkeypatch.setattr(core, "_progress", _StubProgress(error, quiescent=False))
 
+    kvcr._pool_hold = hold = Mock()
     expected = str(error) if error is not None else "not quiescent"
     for _ in range(2):
         with pytest.raises(RuntimeError, match=expected):
             kvcr.close()
     assert cleaned == []
+    hold.release.assert_not_called()
+
+    monkeypatch.setattr(core, "_progress", _StubProgress(None, quiescent=True))
+    kvcr.close()
+    hold.release.assert_called_once_with()
 
 
 def test_block_record_holds_no_set_while_no_operation_is_in_flight() -> None:
