@@ -106,6 +106,7 @@ class KVCR:
         claimed: _recovery.ClaimedPool | None = None
         pool_hold: KVCRPoolHold | None = None
         core: _KVCRCore | None = None
+        started = False
         try:
             if guard_config is None:
                 core = _KVCRCore(config, bindings, backend_configs)
@@ -122,6 +123,7 @@ class KVCR:
                     seed = bindings.recovered_local_keys
                 _recovery.adopt_claimed_pool(core, claimed, seed)
             core.start()
+            started = True  # Progress may serve peers before snapshot cleanup.
             _recovery.commit_claimed_pool(claimed)
         except BaseException as exc:
             close_failed = False
@@ -140,7 +142,7 @@ class KVCR:
                     raise KVCRStartupError(str(exc)) from exc
             elif pool_hold is not None:
                 with contextlib.suppress(BaseException):
-                    pool_hold.release(activated=False)
+                    pool_hold.release(activated=started)
             raise
         self._core = core
         self._pool_hold = pool_hold

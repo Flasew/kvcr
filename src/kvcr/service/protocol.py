@@ -291,6 +291,8 @@ class KVCRPoolHold:
     def release(self, *, activated: bool = True) -> None:
         """Stop local access before releasing the connection-scoped lease.
 
+        Stop native transfers first. A replacement can use the release to
+        certify to peers that the old primary can no longer write.
         ``activated=False`` tells the service this lease never served: the
         Guard it stood down may resume instead of leaving the pool group idle.
         """

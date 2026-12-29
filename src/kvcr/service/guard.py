@@ -439,7 +439,7 @@ class _Guard:
 
     @property
     def dead_incarnations(self) -> tuple[str, ...]:
-        """Snapshot confirmed deaths for a replacement primary's claim."""
+        """Snapshot sources fenced by process death or quiescent shutdown."""
         with self._phase_lock:
             return tuple(sorted(self._dead_incarnations))
 
@@ -825,7 +825,7 @@ class _Guard:
                 raise KVCRServiceError(str(error)) from error
             raise
 
-    def _stand_down(self, lease: "_Lease") -> None:
+    def _stand_down(self, lease: "_Lease", *, activated: bool = True) -> None:
         """End this lease, keeping what it left for the next primary.
         Staleness was decided at actor dispatch; here the lease is current.
         """
@@ -840,6 +840,9 @@ class _Guard:
             with self._phase_lock:
                 self._pool_lease.clear_if_current(lease)
         with self._phase_lock:
+            # A successful release also fences the primary's outstanding writes.
+            if activated and self._instance is not None and lease.incarnation:
+                self._dead_incarnations.add(lease.incarnation)
             self._phase = _Phase.IDLE
 
     def _abort(self, lease: "_Lease") -> None:
@@ -854,7 +857,7 @@ class _Guard:
                 self._fail(error)
                 raise
             return
-        self._stand_down(lease)
+        self._stand_down(lease, activated=False)
 
     def _promote_for(self, lease: "_Lease") -> None:
         """Take the pool over from the primary that just died."""
@@ -1112,6 +1115,11 @@ class _Guard:
             raise RecoveryMirrorError("a serving Guard has no state to hand back")
         self._log_promotion_stage("handback_start")
         core.close()
+        if self._instance is not None:
+            # A peer can still probe this Guard's writes after handback.
+            incarnation = core._remote_fw_dram._dangling_ops.incarnation
+            with self._phase_lock:
+                self._dead_incarnations.add(incarnation)
         self._log_promotion_stage("core_closed")
         self._recovery.hand_back(core._block_record_map)
         self._log_promotion_stage("handback_done")
