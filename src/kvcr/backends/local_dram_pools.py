@@ -95,13 +95,17 @@ class _LocalDramResidency(msgspec.Struct, gc=False, eq=False):
     # these guarantees but waits for the other, temporary claims to drain.
     retention_claims: int = 0
     indices_by_label: dict[str, int | None] | None = None
+    all_indices: tuple[int, ...] = ()
     _layout: tuple[str, ...] | None = None
     _pool_counts: tuple[tuple[str, int], ...] | None = None
     _cached_size: int | None = None
+    publication: int = 0
     source_readers: int = 0  # Includes completed reads awaiting access accounting.
 
     def __post_init__(self) -> None:
         self.slots = tuple(self.slots)
+        if not self.all_indices:
+            self.all_indices = tuple(range(len(self.slots)))
         if self.key_layout is None:
             self.key_layout = tuple(label for label, _ in self.slots)
         if self.state is _LocalDramState.FILLING:
@@ -143,6 +147,15 @@ class _LocalDramResidency(msgspec.Struct, gc=False, eq=False):
             self._layout = tuple(name for name, _ in self.slots)
         return self._layout
 
+    def matches_layout(self, expected: tuple[str, ...]) -> bool:
+        """Check all pieces of an exact-layout read, including pending fills."""
+        return (
+            not self.retire_on_release
+            and not self.pending_labels
+            and self.key_layout == expected
+            and self.layout == expected
+        )
+
     @property
     def pool_counts(self) -> tuple[tuple[str, int], ...]:
         """(pool, slot count) pairs; a tuple so it stays out of the GC."""
@@ -164,9 +177,14 @@ class _LocalDramResidency(msgspec.Struct, gc=False, eq=False):
                 indices[label] = None if label in indices else index
             self.indices_by_label = indices
 
-    def ready_indices(self, requested: Sequence[str]) -> list[int] | None:
+    def ready_indices(self, requested: Sequence[str]) -> Sequence[int] | None:
         if self.pending_labels and not self.pending_labels.isdisjoint(requested):
             return None
+        return self.piece_indices(requested)
+
+    def piece_indices(self, requested: Sequence[str]) -> Sequence[int] | None:
+        if self.layout == tuple(requested):
+            return self.all_indices
         return _layout_indices(
             self.layout, requested, indices_by_label=self.indices_by_label
         )
@@ -176,12 +194,7 @@ class _LocalDramResidency(msgspec.Struct, gc=False, eq=False):
         return not key_layout and pieces < len(self.key_layout)
 
     def can_wait_for_pieces(self, requested: Sequence[str]) -> bool:
-        return (
-            _layout_indices(
-                self.layout, requested, indices_by_label=self.indices_by_label
-            )
-            is not None
-        )
+        return self.piece_indices(requested) is not None
 
 
 class _SourceState:
@@ -192,6 +205,7 @@ class _SourceState:
         self.lock = threading.Lock()
         # None keeps allocated, unpublished keys on the caller's preparation path.
         self.index: dict[BlockKey, _LocalDramResidency | None] = {}
+        self.sequence = 0
         self.active: dict[BlockKey, _LocalDramResidency] = {}
         # Active partial reads protect MOVE admission. Successful completions
         # share one idle deadline per key, independent of the number of peers.
@@ -262,7 +276,7 @@ class _LocalDramPools:
         ):
             raise ValueError("local DRAM pools must not overlap")
         self._evictable = _EvictionQueue()
-        self._evictable_slots: Counter[str] = Counter()
+        self._evictable_slots = dict.fromkeys(self._free_slots, 0)
         self._capacity_may_have_recovered = False
         self._unscored: set[BlockKey] = set()
         self._capacity_eviction_key: BlockKey | None = None
@@ -321,7 +335,29 @@ class _LocalDramPools:
         with state.lock:
             if refs is not None:
                 residency.refs = refs
+            state.sequence += 1
+            residency.publication = state.sequence
             state.index[key] = residency
+
+    def publications(
+        self, keys: tuple[BlockKey, ...], layout: tuple[str, ...]
+    ) -> tuple[tuple[BlockKey, int | None], ...]:
+        """Inspect published whole keys only. Delivery still acquires a reader."""
+        # Like check_layouts, observe each key independently. A busy reader
+        # lock must not turn the entire batch into a malformed empty reply.
+        index = self._source_state.index
+        return tuple(
+            (
+                key,
+                entry.publication
+                if (entry := index.get(key)) is not None
+                and entry.state is _LocalDramState.READY
+                and entry.matches_layout(layout)
+                and index.get(key) is entry
+                else None,
+            )
+            for key in keys
+        )
 
     def check_layouts(
         self,
@@ -692,6 +728,8 @@ class _LocalDramPools:
     ) -> tuple[_TransferRef, ...]:
         cached = residency.refs
         if isinstance(cached, tuple):
+            if indices is residency.all_indices:
+                return cached
             return tuple(cached[index] for index in indices)
         refs = []
         for index in indices:
@@ -871,11 +909,17 @@ class _LocalDramPools:
             core._publish_inventory((key,), CacheTier.LOCAL_G2, removed=True)
 
     def _allocate_slots(
-        self, layout: list[str], protected: frozenset[BlockKey], deadline: float
+        self,
+        layout: Sequence[str],
+        protected: frozenset[BlockKey],
+        deadline: float,
+        *,
+        required: Counter[str] | None = None,
     ) -> tuple[list[tuple[str, int]] | None, list[BlockKey], bool]:
         # Expiry may call the scoring policy, which can change capacity.
         self._expire_read_grace()
-        required = Counter(label.partition(":")[0] for label in layout)
+        if required is None:
+            required = Counter(label.partition(":")[0] for label in layout)
         local = self._kvcr._local_dram
         waiters = local._capacity_waiters
         if (
@@ -916,25 +960,23 @@ class _LocalDramPools:
         # scan does not offer a key twice, so if a later callback takes that room
         # back, they are taken, oldest first, before any newer candidate.
         approved: list[tuple[BlockKey, "_BlockRecord", _LocalDramResidency, int]] = []
-        freed: Counter[str] = Counter()
+        freed: dict[str, int] = {}
         deficient: set[str] = set()
 
         def refresh_deficient() -> None:
             # In place: the scan below reads this set at every step, so a pool a
             # policy callback leaves short mid-scan joins the scan.
             deficient.clear()
-            deficient.update(
-                name
-                for name, count in required.items()
-                if len(self._free_slots[name]) + freed[name] < count
-            )
+            for name, count in required.items():
+                if len(self._free_slots[name]) + freed.get(name, 0) < count:
+                    deficient.add(name)
 
         def take(
             victim: tuple[BlockKey, "_BlockRecord", _LocalDramResidency, int],
         ) -> None:
             victims.append(victim)
             for pool, count in victim[2].pool_counts:
-                freed[pool] += count
+                freed[pool] = freed.get(pool, 0) + count
             refresh_deficient()
 
         def take_approved() -> None:

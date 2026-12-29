@@ -38,6 +38,7 @@ from kvcr.backends.local_dram_pools import (
     _LocalDramState,
 )
 from kvcr.config import KVCRConfig, LocalDramOptions
+from kvcr.hints.readiness import query_blocks
 from kvcr.policy import FIFOPolicy, LRUPolicy
 from kvcr.runtime import core as core_module
 from kvcr.runtime import progress as progress_module
@@ -453,6 +454,9 @@ def test_local_reads_wait_for_later_piece_and_release_claims(monkeypatch, case):
     dram_pools = kvcr._core._local_dram._pools
     assert dram_pools.telemetry_state()["local_g2_evictable_slots"] == 0
     assert kvcr.query([key]) == [(QueryStatus.HIT, CacheTier.LOCAL_G2)]
+    layout = ["swa:a", "swa:b"]
+    assert query_blocks(kvcr, [key], None, layout) == [(QueryStatus.MISS, None)]
+    assert query_blocks(kvcr, [key], None, layout[:1]) == [(QueryStatus.MISS, None)]
     other = BlockKey(b"other")
     blocked = kvcr.deposit({other: pieces})
     assert not dict(_poll_until(kvcr, bool))[blocked][other].success
@@ -490,6 +494,11 @@ def test_local_reads_wait_for_later_piece_and_release_claims(monkeypatch, case):
     assert completed[deposit][key].success and completed[delivery][key].success
     fetched = completed[fetch][key]
     assert fetched.success
+    assert (
+        query_blocks(kvcr, [key, key], None, layout)
+        == [(QueryStatus.HIT, CacheTier.LOCAL_G2)] * 2
+    )
+    assert query_blocks(kvcr, [key], None, layout[::-1]) == [(QueryStatus.MISS, None)]
     assert fetched.descriptors == [
         _mem_descriptor(0, "swa:a"),
         _mem_descriptor(1, "swa:b"),
@@ -909,7 +918,7 @@ def test_group_allocation_follows_pools_a_callback_changes(
     kvcr.release(claims)  # A claim on s1 is still valid.
     swa_held = sum(key not in evicted for key in (s1, s2, grouped))
     full_held = sum(key not in evicted for key in (f1, grouped))
-    assert dict(+dram._evictable_slots) == {"full": full_held, "swa": swa_held}
+    assert dram._evictable_slots == {"full": full_held, "swa": swa_held}
     assert dram._capacity_eviction_key is None
     assert [len(dram._free_slots[name]) for name in ("full", "swa")] == [0, 0]
 
