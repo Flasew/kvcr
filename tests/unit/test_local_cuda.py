@@ -75,6 +75,7 @@ def runtime(monkeypatch):
     )
     monkeypatch.delenv("KVCR_LOCAL_CUDA_BATCH", raising=False)
     monkeypatch.delenv("KVCR_LOCAL_CUDA_REGISTER", raising=False)
+    monkeypatch.delenv("KVCR_CUDA_COPY_STREAMS", raising=False)
     yield rt
     # Let close drain pending copies even if an assertion failed.
     rt.first_stream_status = 0
@@ -240,6 +241,78 @@ def test_invalid_last_row_cannot_escape_registered_memory(runtime, gpu):
         with pytest.raises(ValueError, match="element_index"):
             cuda.prepare_batch(tuple(row.ref("") for row in rows), refs)
     runtime.cudaStreamCreateWithFlags.assert_not_called()
+
+
+@pytest.mark.parametrize("width", [2, 4])
+def test_split_copy_reuse_and_close(runtime, gpu, monkeypatch, width):
+    monkeypatch.setenv("KVCR_CUDA_COPY_STREAMS", str(width))
+    monkeypatch.setattr(progress_module, "_LARGE_COPY_BYTES", 8)
+    runtime.cudaStreamCreateWithFlags.side_effect = [(0, i) for i in range(width)]
+    host = ctypes.create_string_buffer(16)
+    region = _region(ctypes.addressof(gpu), 1, label="")
+    kvcr = _new_local_kvcr(FakeNixlAgent(), host, 4, framework_regions=[region])
+    keys = [A, B, BlockKey(b"c"), BlockKey(b"d")]
+    data = {k: [_mem_descriptor(i)] for i, k in enumerate(keys)}
+    _expect(kvcr, kvcr.deposit(data), dict.fromkeys(keys, True))
+    assert [c.args[-1] for c in runtime.cudaMemcpyBatchAsync.call_args_list] == list(
+        range(width)
+    )
+    runtime.cudaStreamQuery.reset_mock()
+    _expect(kvcr, kvcr.deliver({A: [_mem_descriptor(3)]}), {A: True})
+    assert gpu.raw[-8:] == b"aaaa...."
+    runtime.cudaStreamQuery.assert_called_once_with(0)
+    kvcr.close()
+    assert sorted(c.args[0] for c in runtime.cudaStreamDestroy.call_args_list) == list(
+        range(width)
+    )
+
+
+@pytest.mark.parametrize("failure", ["create", "expire", "enqueue", "query"])
+def test_split_copy_retains_all_attempted_streams(runtime, gpu, monkeypatch, failure):
+    monkeypatch.setenv("KVCR_CUDA_COPY_STREAMS", "2")
+    monkeypatch.setattr(progress_module, "_LARGE_COPY_BYTES", 8)
+    host = ctypes.create_string_buffer(12)
+    region = _region(ctypes.addressof(gpu), 1, label="")
+    kvcr = _new_local_kvcr(FakeNixlAgent(), host, 3, framework_regions=[region])
+    progress = kvcr._core._progress
+    src = tuple(progress_module._TransferRef("target", i) for i in range(3))
+    dst = tuple(progress_module._TransferRef("target", i, "", False) for i in range(3))
+    if failure == "create":
+        runtime.cudaStreamCreateWithFlags.side_effect = [(0, "first"), (1, None)]
+    if failure == "enqueue":
+        runtime.cudaMemcpyBatchAsync.side_effect = [(0,), RuntimeError("late failure")]
+    result = progress.submit_local_copy(
+        src,
+        dst,
+        "UCX",
+        deadline=1,
+        clock=lambda: int(failure == "expire" and runtime.cudaMemcpyBatchAsync.called),
+    )
+    if failure == "create":
+        assert result is None and not progress._active_transfers
+        runtime.cudaMemcpyBatchAsync.assert_not_called()
+        kvcr.close()
+        runtime.cudaStreamDestroy.assert_called_once_with("first")
+        return
+    key, posted = result
+    assert posted == (failure == "query")
+    if failure == "query":
+        runtime.cudaStreamQuery.side_effect = [(0,), (1,)]
+        assert progress.poll_transfer(key) is None
+    pending = "second" if failure == "enqueue" else "first"
+    runtime.cudaStreamQuery.side_effect = lambda s: (600 if s == pending else 0,)
+    assert progress.poll_transfer(key) is None
+    assert not progress._cuda._idle[1]
+    runtime.cudaStreamQuery.side_effect = lambda s: (0,)
+    assert progress.poll_transfer(key) == (False, None)
+    assert not progress._active_transfers and len(progress._cuda._idle[1]) == 1
+    if failure == "expire":
+        runtime.cudaMemcpyBatchAsync.assert_called_once()
+    else:
+        assert [c.args[3] for c in runtime.cudaMemcpyBatchAsync.call_args_list] == [
+            1,
+            2,
+        ]
 
 
 @pytest.mark.parametrize("large", [False, True])
