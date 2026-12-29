@@ -581,13 +581,12 @@ class _KVCRCore:
             and len(residency.slots) == len(residency.key_layout)
         )
 
-    def _has_complete_local(self, key: BlockKey) -> bool:
+    def _complete_local(self, key: BlockKey) -> _LocalDramResidency | None:
         record = self._block_record_map.get(key)
-        return (
-            record is not None
-            and not record.pending_invalidation
-            and self._is_complete_local_residency(record.local_dram)
-        )
+        if record is None or record.pending_invalidation:
+            return None
+        local = record.local_dram
+        return local if self._is_complete_local_residency(local) else None
 
     # TODO(kvcr-g3): Prefer REMOTE_G2 over G3 in query/fetch/deliver once one
     # operation can fall back between both sources.
@@ -595,6 +594,8 @@ class _KVCRCore:
         self,
         keys: Collection[BlockKey],
         request_id: str | None = None,
+        *,
+        expected_layout: list[str] | None = None,
     ) -> list[tuple[QueryStatus, CacheTier | None]]:
         """Return the best available local or remote path for each key.
 
@@ -603,6 +604,7 @@ class _KVCRCore:
         Usable remote selections persist until successful fetch or discard_hint.
         Residency is advisory; fetch/deliver revalidate it before claiming storage.
         """
+        layout = self._validate_expected_layout(expected_layout)
         statuses = []
         remote_keys = self._remote_delivery_keys.get(request_id)
         for key in keys:
@@ -628,11 +630,16 @@ class _KVCRCore:
                     if self._remote_fw_dram.query(key, request_id):
                         statuses.append(_REMOTE_FETCHABLE)
                         continue
-                    if not self._has_complete_local(key):
+                    residency = self._complete_local(key)
+                    if residency is None:
                         statuses.append(_MISS)
                         continue
             if residency is not None and residency.state is _LocalDramState.READY:
-                statuses.append(_LOCAL_HIT)
+                statuses.append(
+                    _LOCAL_HIT
+                    if layout is None or residency.matches_layout(layout)
+                    else _MISS
+                )
             elif residency is not None and residency.state is _LocalDramState.FILLING:
                 statuses.append(_LOCAL_FETCHING)
             elif record is not None and record.g3 is not None:
@@ -647,9 +654,14 @@ class _KVCRCore:
                 # a fetch has published READY. Select, then look again, so a
                 # fetch that completed since the first look wins.
                 remote_keys.add(key)
-                if self._has_complete_local(key):
+                local = self._complete_local(key)
+                if local is not None:
                     remote_keys.discard(key)
-                    statuses.append(_LOCAL_HIT)
+                    statuses.append(
+                        _LOCAL_HIT
+                        if layout is None or local.matches_layout(layout)
+                        else _MISS
+                    )
                     continue
                 statuses.append(_REMOTE_FETCHABLE)
             else:
