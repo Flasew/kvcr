@@ -107,7 +107,7 @@ def test_fetch_hint_without_managed_dram(monkeypatch, no_retain, expected):
     assert kvcr._core._no_retain == expected
     assert kvcr.query((_key(1),), "req") == [_FETCHABLE]
     assert [(r.status, r.request_id) for r in results] == [(HintStatus.ACCEPTED, "req")]
-    kvcr._core._remote_fw_dram._fail_request_hint("req")
+    kvcr.submit_hint(_router_hint("tcp://b:1"), "req")
     kvcr.discard_hint("req")
     assert kvcr._core._no_retain == expected
 
