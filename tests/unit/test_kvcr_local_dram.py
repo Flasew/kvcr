@@ -308,6 +308,10 @@ def test_parallel_deposits_preserve_committed_pieces_and_claims(monkeypatch) -> 
     recovered = mirror.take_records()[key].local_dram
     assert recovered.slots == tuple(zip(layout, range(3)))
     assert recovered.key_layout == tuple(layout)
+    assert kvcr.query([key]) == [(QueryStatus.HIT, CacheTier.LOCAL_G2)]
+    assert kvcr.query([key], expected_layout=layout[:3]) == [(QueryStatus.MISS, None)]
+    with pytest.raises(ValueError, match="exclude pieces"):
+        kvcr.query([key], expected_layout=layout)
     assert not recovered.pending_labels
     published = journal.publish.call_count
     states[agent.transfers[0]] = "ERR"
@@ -400,6 +404,10 @@ def test_local_reads_wait_for_later_piece_and_release_claims(monkeypatch, case):
     dram_pools = kvcr._core._local_dram._pools
     assert dram_pools.telemetry_state()["local_g2_evictable_slots"] == 0
     assert kvcr.query([key]) == [(QueryStatus.HIT, CacheTier.LOCAL_G2)]
+    layout = ["swa:a", "swa:b"]
+    assert kvcr.query([key], expected_layout=None) == kvcr.query([key])
+    assert kvcr.query([key], expected_layout=layout) == [(QueryStatus.MISS, None)]
+    assert kvcr.query([key], expected_layout=layout[:1]) == [(QueryStatus.MISS, None)]
     other = BlockKey(b"other")
     blocked = kvcr.deposit({other: pieces})
     assert not dict(_poll_until(kvcr, bool))[blocked][other].success
@@ -436,6 +444,11 @@ def test_local_reads_wait_for_later_piece_and_release_claims(monkeypatch, case):
         agent.state = "DONE"
     completed = dict(_poll_until(kvcr, lambda done: len(done) == 4))
     assert completed[deposit][key].success and completed[delivery][key].success
+    assert (
+        kvcr.query([key, key], expected_layout=layout)
+        == [(QueryStatus.HIT, CacheTier.LOCAL_G2)] * 2
+    )
+    assert kvcr.query([key], expected_layout=layout[::-1]) == [(QueryStatus.MISS, None)]
     assert source.raw[8:16] == b"b" * 8
     for handle, expected in ((fetch, pieces), (subset, pieces[1:])):
         result = completed[handle][key]
@@ -831,7 +844,7 @@ def test_group_allocation_follows_pools_a_callback_changes(
     kvcr.release(claims)  # A claim on s1 is still valid.
     swa_held = sum(key not in evicted for key in (s1, s2, grouped))
     full_held = sum(key not in evicted for key in (f1, grouped))
-    assert dict(+dram._evictable_slots) == {"full": full_held, "swa": swa_held}
+    assert dram._evictable_slots == {"full": full_held, "swa": swa_held}
     assert dram._capacity_eviction_key is None
     assert [len(dram._free_slots[name]) for name in ("full", "swa")] == [0, 0]
 
