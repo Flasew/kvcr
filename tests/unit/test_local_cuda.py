@@ -226,6 +226,22 @@ def test_cuda_batch_delivery_preserves_order_and_snapshots_pending_rows(runtime,
     assert runtime.cudaMemcpyBatchAsync.call_count == 3
 
 
+def test_invalid_last_row_cannot_escape_registered_memory(runtime, gpu):
+    host = ctypes.create_string_buffer(8)
+    region = _region(ctypes.addressof(gpu), 1, label="")
+    kvcr = _new_local_kvcr(FakeNixlAgent(), host, 2, framework_regions=[region])
+    cuda = kvcr._core._progress.cuda_copier_for("UCX")
+    refs = tuple(progress_module._TransferRef("target", i, "", False) for i in range(2))
+    row = progress_module._DeliveryRow
+    for invalid in (-1, True, 4, 2**64):
+        rows = (row("target", 1, ("",)), row("target", invalid, ("",)))
+        with pytest.raises(ValueError, match="element_index"):
+            cuda.prepare_delivery_batch(rows, refs)
+        with pytest.raises(ValueError, match="element_index"):
+            cuda.prepare_batch(tuple(row.ref("") for row in rows), refs)
+    runtime.cudaStreamCreateWithFlags.assert_not_called()
+
+
 def test_cuda_polling_returns_to_interruptible_waits(runtime, gpu, monkeypatch):
     host = ctypes.create_string_buffer(4)
     region = _region(ctypes.addressof(gpu), 1, label="")
