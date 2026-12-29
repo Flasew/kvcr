@@ -20,10 +20,6 @@ logger = logging.getLogger(__name__)
 _ResolveRegion = Callable[["_TransferRef"], RegionDescriptor]
 
 
-class _CudaContextUnavailable(RuntimeError):
-    """The stream's context could not be activated before the runtime call."""
-
-
 class _CudaContextLost(BaseException):
     """Bypass per-operation error handlers. Even NIXL cleanup is unsafe."""
 
@@ -34,6 +30,7 @@ class _CudaStream:
     handle: Any
     context: Any
     fast_poll_until: float = 0.0
+    pending: bool = False
 
 
 class _CudaCopier:
@@ -205,8 +202,12 @@ class _CudaCopier:
             )
         gpu_addrs, host_addrs = [], []
         host_refs = iter(host)
+        # Each row uses the same GPU index for every label.
+        gpu_count = min((vram.count for vram, _ in resolved), default=0)
         for row in rows:
             index = row.index
+            if type(index) is not int or not 0 <= index < gpu_count:
+                raise ValueError("memory reference element_index is outside its region")
             for label, gpu_base, stride, host_base, size, count in geometry:
                 ref = next(host_refs)
                 if label != ref.label or ref.framework:
@@ -335,12 +336,9 @@ class _CudaCopier:
     def _activate(self, context: Any) -> Iterator[None]:
         # Even with an explicit stream, the runtime can initialize GPU 0
         # when the progress thread has no current context.
-        try:
-            (error,) = self._driver.cuCtxPushCurrent(context)
-        except Exception as exc:
-            raise _CudaContextUnavailable("cuCtxPushCurrent failed") from exc
+        (error,) = self._driver.cuCtxPushCurrent(context)
         if error:
-            raise _CudaContextUnavailable(f"cuCtxPushCurrent failed: {error}")
+            raise RuntimeError(f"cuCtxPushCurrent failed: {error}")
         try:
             yield
         finally:
@@ -366,6 +364,8 @@ class _CudaCopier:
         with self._activate(stream.context):
             if clock() >= deadline:
                 return False
+            # A binding can raise after enqueueing. Only a query can clear this.
+            stream.pending = True
             (error,) = self._rt.cudaMemcpyBatchAsync(
                 dst, src, sizes, len(sizes), [self._attrs], [0], 1, stream.handle
             )
@@ -380,6 +380,7 @@ class _CudaCopier:
             return False
         if error:
             raise RuntimeError(f"cudaStreamQuery failed: {error}")
+        stream.pending = False
         self.release(stream)
         return True
 
