@@ -31,6 +31,7 @@ from ..runtime.core import (
     _validate_memory_regions,
     logger,
 )
+from ..runtime.instance import ShardChannel, _HintFrame
 from ..runtime.progress import (
     _LAYOUT_MISMATCH_RESULT,
     _NOT_RESIDENT_RESULT,
@@ -169,6 +170,7 @@ class _RemoteFWDram:
         self._dangling_ops = _DanglingOps(self)
         self._next_source_op_id = 1
         self._control = kvcr.framework_control
+        self._sharded = isinstance(self._control, ShardChannel)
 
     # -------------------------------------------------------------------------
     # Backend interface used by KVCR.
@@ -560,8 +562,10 @@ class _RemoteFWDram:
                 self._kvcr._invalidation_handler.submit(
                     item.keys, key_layout=item.key_layout
                 )
-            elif isinstance(item, _KeysToFetch):
-                # A source resolved its hashes; fetch them once outside the lock.
+            elif isinstance(item, (_KeysToFetch, _HintFrame)):
+                # Resolve independent work outside the state lock.
+                if isinstance(item, _HintFrame):
+                    self._control.release_hint(item)
                 self._kvcr._independent_hint_handler.receive(item)
             elif isinstance(item, _TargetLayoutProbeOp):
                 self._finish_layout_probe(item)
@@ -805,6 +809,10 @@ class _RemoteFWDram:
             return False
         handled = False
         for message, received_at in messages:
+            if isinstance(message, _HintFrame):
+                self._progress_outbound.append(message)
+                handled = True
+                continue
             try:
                 payload = _CONTROL_DECODER.decode(message)
             except msgspec.ValidationError as error:
@@ -898,7 +906,10 @@ class _RemoteFWDram:
         try:
             send = self._control.send
             # A framework subclass can add its own framing in send().
-            if observation and type(self._control) is ZmqPeerControlChannel:
+            if observation and type(self._control) in (
+                ZmqPeerControlChannel,
+                ShardChannel,
+            ):
                 send = self._control._send_observation
             sent = send(endpoint, msgspec.msgpack.encode(payload))
         except Exception:

@@ -18,7 +18,9 @@ import msgspec
 from .hint_handler import _FetchHintHandler, _HintHandler, _NoRetainHintHandler
 from .hint_types import (
     HintType,
+    KvHintsEnvelope,
     _Hint,
+    _HintAction,
     _KVEvictOnFetchHint,
     _KVFetchHint,
     _KVInvalidateHint,
@@ -78,6 +80,35 @@ _HINT_TYPES: tuple[HintType, ...] = (
 logger = logging.getLogger(__name__)
 # Handlers run on hot paths; warn once per (phase, action type) about errors.
 _LOGGED_HANDLER_ERRORS: set[str] = set()
+
+
+_RAW_MESSAGE_BYTES = 16 << 20
+_ENVELOPE_DECODER = msgspec.msgpack.Decoder(KvHintsEnvelope)
+# Isolating malformed actions costs per action, however few bytes each takes.
+_MAX_ISOLATED_ACTIONS = 1 << 13
+
+
+def decode_hint_envelope(message: bytes) -> KvHintsEnvelope:
+    """Decode a MessagePack envelope; action validation is ``parse_hints``'s."""
+    try:
+        return _ENVELOPE_DECODER.decode(message)
+    except msgspec.ValidationError:
+        # Isolate malformed actions just as request ingress does. Keep the
+        # envelope validation, but leave action validation to the parser.
+        fields = msgspec.msgpack.decode(message)
+        if not isinstance(fields, dict):
+            raise
+        actions = fields.pop("actions", None)
+        if not isinstance(actions, list) or len(actions) > _MAX_ISOLATED_ACTIONS:
+            raise
+        envelope = msgspec.convert({**fields, "actions": []}, type=KvHintsEnvelope)
+        envelope.actions.extend(
+            _HintAction(*map(action.get, _HintAction.__struct_fields__))
+            if isinstance(action, dict)
+            else action
+            for action in actions
+        )
+        return envelope
 
 
 def _warn_handler_error(action_type: str, phase: str) -> None:

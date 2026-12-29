@@ -1555,7 +1555,10 @@ def test_kvcr_deliver_timeout_probes_source_before_finishing(source_responsive):
 
 @pytest.mark.parametrize("source", ["answers", "answers_late", "silent", "unreachable"])
 @pytest.mark.parametrize("acked_long_ago", [False, True])
-def test_quiet_source_must_answer_before_start_write(source, acked_long_ago, caplog):
+@pytest.mark.parametrize("shard", [False, True])
+def test_quiet_source_must_answer_before_start_write(
+    source, acked_long_ago, caplog, shard
+):
     """A dead source costs a miss by the deadline, not uncertain destinations."""
     caplog.set_level(logging.WARNING, logger="kvcr.runtime.core")
     errors = []
@@ -1576,6 +1579,10 @@ def test_quiet_source_must_answer_before_start_write(source, acked_long_ago, cap
     )
     kvcr._core._clock = lambda: now[0]
     endpoint, key = "tcp://source:1", BlockKey(b"k1")
+    if shard:
+        # A recent reply without a writer identity must not bypass the handshake.
+        kvcr._core._remote_fw_dram._sharded = True
+        kvcr._core._remote_fw_dram._source_answered(endpoint)
     if acked_long_ago:
         # A source that just answered gets its start_write without a round trip.
         primed, wire = _acked_deliver(control, kvcr, endpoint, BlockKey(b"k0"))

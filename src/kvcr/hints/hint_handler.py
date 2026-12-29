@@ -111,10 +111,17 @@ class _NoRetainHintHandler(_HintHandler):
         """Record standalone or piggybacked advice; a rule is just a hash."""
         if hint.no_retain is None:
             return
+        from ..runtime.instance import ShardChannel
+
+        # A broadcast fetch must set and clear the same owners as a standalone hint.
+        hashes = hint.block_hashes
+        control = core.framework_control
+        if isinstance(hint, _KVFetchHint) and isinstance(control, ShardChannel):
+            hashes = control.owned_hashes(hashes)
         if hint.no_retain:
-            core._no_retain.update(hint.block_hashes)
+            core._no_retain.update(hashes)
         else:
-            core._no_retain.difference_update(hint.block_hashes)
+            core._no_retain.difference_update(hashes)
 
 
 @dataclass
@@ -138,7 +145,7 @@ class _IndependentHintHandler(_HintHandler):
 
     def __init__(self, core: _KVCRCore) -> None:
         self._core = core
-        self._received: deque[_KeysToFetch] = deque()
+        self._received: deque[_KeysToFetch | bytes] = deque()
         # Layout fetches share one receipt and completion count per hint.
         self._pending_operations: dict[OpHandle, _HintFetch] = {}
 
@@ -230,13 +237,19 @@ class _IndependentHintHandler(_HintHandler):
 
     # Destination: the request's recipient.
 
-    def receive(self, request: _KeysToFetch) -> None:
+    def receive(self, request: _KeysToFetch | bytes) -> None:
         """Queue a source's request; ``poll`` starts it outside the state lock."""
         self._received.append(request)
 
     def poll(self) -> None:
         while self._received:
-            self.requested(self._received.popleft())
+            request = self._received.popleft()
+            if isinstance(request, bytes):
+                from .dispatcher import decode_hint_envelope
+
+                self._core._hints_dispatcher.submit(decode_hint_envelope(request), None)
+            else:
+                self.requested(request)
 
     def register_fetch(self, handle: OpHandle, fetch: _HintFetch) -> None:
         # Admission can publish evictions before core.fetch returns.

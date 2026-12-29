@@ -30,6 +30,7 @@ from ..runtime.control_channels import (
     KVCRMsgFramingError,
     KVCRServiceError,
 )
+from ..runtime.instance import InstanceEndpoint
 from ..runtime.progress import _STARTUP_TIMEOUT_SECONDS
 from . import memmap
 from .guard import _Guard, _Lease, _Phase
@@ -102,11 +103,13 @@ class _PoolRegistry:
         compatibility_digest: str,
         heartbeat_timeout_seconds: float | None = None,
         startup_timeout_seconds: int | None = None,
+        instance: InstanceEndpoint | None = None,
     ) -> None:
         self._pool_dir = Path(pool_dir).resolve()
         if not self._pool_dir.is_dir():
             raise ValueError(f"KVCR pool directory does not exist: {self._pool_dir}")
         self._guard_count = guard_count
+        self.shard_layout = instance.shard_layout if instance else msgspec.UNSET
         self._guards: dict[int, _Guard] = {}
         self._refusing = threading.Event()
         # Stand-in until the owning server takes over; only it can stop the service.
@@ -133,6 +136,7 @@ class _PoolRegistry:
                         functools.partial(self._guard_failed, rank),
                         compatibility_digest=compatibility_digest,
                         guard_index=rank,
+                        instance=instance,
                         pool_sizes_bytes=pool_sizes_bytes,
                         owner=owner,
                         refusing=self._refusing.is_set,
@@ -512,6 +516,8 @@ class _ThreadingUnixServer(
             raise KVCRServiceError(
                 "KVCR compatibility digest does not match the service"
             )
+        if request.tier_config.rank_layout != self.registry.shard_layout:
+            raise KVCRServiceError("KVCR Guard rank layout does not match the service")
         liveness.incarnation = request.incarnation
         # Retain the Guard across a concurrent close; claim validates the request.
         guard = self.registry._guards.get(request.guard_index)
@@ -580,6 +586,7 @@ class _KVCRService:
         journal_bytes: int = _DEFAULT_JOURNAL_BYTES,
         heartbeat_timeout_seconds: float | None = None,
         startup_timeout_seconds: int | None = None,
+        instance: InstanceEndpoint | None = None,
     ) -> None:
         try:
             probe_pidfd = os.pidfd_open(os.getpid())
@@ -588,6 +595,8 @@ class _KVCRService:
                 "KVCR-Service requires pidfd_open (Linux 5.3+)"
             ) from error
         os.close(probe_pidfd)
+        if instance is not None and instance.guard_count != guard_count:
+            raise ValueError("Guard count does not match endpoint")
         self.socket_path = Path(socket_path).resolve()
         if not self.socket_path.parent.is_dir():
             raise ValueError(
@@ -604,6 +613,7 @@ class _KVCRService:
             compatibility_digest,
             heartbeat_timeout_seconds,
             startup_timeout_seconds,
+            instance=instance,
         )
         try:
             self._server = _ThreadingUnixServer(
@@ -759,6 +769,16 @@ def _parse_pool_sizes_gb(value: str) -> tuple[int, ...]:
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse and validate the service's command line."""
     parser = argparse.ArgumentParser()
+    parser.add_argument("--instance-host", help="Peer control IPv4 address")
+    parser.add_argument("--instance-port", type=int, help="First rank port (17771)")
+    parser.add_argument("--private-base", type=int, help="Legacy reserved range")
+    parser.add_argument("--rank-local", action="store_true", help="One slice per Guard")
+    parser.add_argument(
+        "--rank-ports",
+        action="store_true",
+        default=os.getenv("KVCR_GUARD_RANK_PORTS") == "1",
+        help="Expose one peer port per Guard",
+    )
     parser.add_argument("--socket-path", required=True)
     parser.add_argument("--pool-dir", required=True)
     parser.add_argument("--guard-count", type=int, required=True)
@@ -801,6 +821,22 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=os.environ.get("KVCR_LOG_LEVEL", "INFO"),
     )
     args = parser.parse_args(argv)
+    args.instance = None
+    if args.rank_ports != (args.instance_host is not None):
+        parser.error("--instance-host and --rank-ports must be set together")
+    if args.rank_ports:
+        try:
+            args.instance = InstanceEndpoint(
+                args.instance_host,
+                args.instance_port if args.instance_port is not None else 17771,
+                args.private_base if args.private_base is not None else 27771,
+                args.guard_count,
+                rank_local=args.rank_local,
+            )
+        except ValueError as error:
+            parser.error(str(error))
+    elif args.rank_local or (args.instance_port, args.private_base) != (None, None):
+        parser.error("instance ports and --rank-local require --instance-host")
     if args.guard_count < 1:
         parser.error("--guard-count must be at least 1")
     if args.health_port is not None and not 1 <= args.health_port <= 65535:
@@ -867,6 +903,7 @@ def main() -> None:
                     args.socket_path,
                     args.pool_dir,
                     guard_count=args.guard_count,
+                    instance=args.instance,
                     pool_sizes_bytes=args.pool_sizes_bytes,
                     compatibility_digest=args.compatibility_digest,
                     heartbeat_timeout_seconds=(

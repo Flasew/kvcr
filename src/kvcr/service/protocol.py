@@ -84,6 +84,8 @@ class _TierConfig(
     remote_fw_dram_backend_options: dict[
         Annotated[str, msgspec.Meta(min_length=1)], str
     ] = msgspec.field(default_factory=dict)
+    # Old services refuse unknown tier fields. Omit it on every legacy claim.
+    rank_layout: tuple[str, int, int, bool] | msgspec.UnsetType = msgspec.UNSET
 
     def __post_init__(self) -> None:
         _validate_pool_layouts(self.pool_layouts)
@@ -289,6 +291,8 @@ class KVCRPoolHold:
     def release(self, *, activated: bool = True) -> None:
         """Stop local access before releasing the connection-scoped lease.
 
+        Stop native transfers first. A replacement can use the release to
+        certify to peers that the old primary can no longer write.
         ``activated=False`` tells the service this lease never served: the
         Guard it stood down may resume instead of leaving the pool group idle.
         """
@@ -320,6 +324,7 @@ class KVCRClient:
 
     def __init__(self, socket_path: str | os.PathLike[str]) -> None:
         self._socket_path = os.fspath(socket_path)
+        self._rank_layout: tuple[str, int, int, bool] | None = None
 
     def claim(
         self,
@@ -345,6 +350,7 @@ class KVCRClient:
         )
         # msgspec.convert validates where __init__ would not: bad pool layout,
         # port or G3 path fails here, not at the service.
+        extra = {} if self._rank_layout is None else {"rank_layout": self._rank_layout}
         request = msgspec.convert(
             {
                 "guard_index": guard_index,
@@ -354,6 +360,7 @@ class KVCRClient:
                     "g3": g3_config,
                     "remote_fw_dram_backend": remote_fw_dram_backend,
                     "remote_fw_dram_backend_options": dram_backend_options,
+                    **extra,
                 },
                 "control_host": control_bind[0],
                 "control_port": control_bind[1],

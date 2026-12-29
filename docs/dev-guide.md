@@ -272,6 +272,14 @@ The compatibility digest must match the service and change whenever the KV layou
 
 Pool mappings and the `KVCRPoolHold` must not be used by forked children; create the shareable framework-control listener after the final fork. The service requires `pidfd_open` (Linux 5.3+). On kernels without `SO_PEERPIDFD`, the worker passes its own pidfd over the claim socket. The service fences each group by the claimant's pidfd until process exit. Closing the claim socket, including across exec, does not release a live claimant's lease. `KVCRPoolHold.release()` unmaps the group locally, explicitly releases the lease, and waits for acknowledgement.
 
+#### One advertised address per replica
+
+For a replica with one Guard per worker, add `--rank-ports --instance-host HOST --instance-port P` to the service. Allow TCP ports `P` through `P + guard_count - 1` between peers. A launcher that already sets the host and port can opt in with `KVCR_GUARD_RANK_PORTS=1` instead of adding `--rank-ports`. Advertise only `tcp://HOST:P` to Dynamo. The legacy launcher’s `--private-base` range remains reserved for configuration validation. It carries no traffic in this mode.
+
+Use `ShardChannel(instance, rank)` with matching group widths and cache layouts. Use `--rank-local` when ranks hold different slices of a block. A fetch then reads the same slice on the source replica. If the bytes are identical on every rank, omit that flag and assign whole blocks by hash. Standalone hints enter at rank zero, which routes them to the owners. The progress thread forwards standalone hints. The owner applies them when it calls `poll_completed()`, so keep polling even when no requests are active. An incompatible peer cannot serve a read and the operation can time out. Upgrade both peers and the service together.
+
+Each worker buffers up to 256 standalone hints or 256 MiB for the owner to poll. If rank zero cannot queue its own part, it drops the hint before forwarding. Delivery remains best effort. An overloaded sibling can still drop its part independently.
+
 #### Crash recovery
 
 A `KVCRGuardConfig` opts into a service pool group and its Guard together; the framework control must support a shared listener or startup is refused. Without this configuration, KVCR neither contacts the service nor builds a Guard. Make the configured NIXL backends available in each process that uses them; availability is not checked across processes.
