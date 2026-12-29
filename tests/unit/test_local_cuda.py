@@ -242,7 +242,10 @@ def test_invalid_last_row_cannot_escape_registered_memory(runtime, gpu):
     runtime.cudaStreamCreateWithFlags.assert_not_called()
 
 
-def test_cuda_polling_returns_to_interruptible_waits(runtime, gpu, monkeypatch):
+@pytest.mark.parametrize("large", [False, True])
+def test_cuda_polling_returns_to_interruptible_waits(runtime, gpu, monkeypatch, large):
+    if large:
+        monkeypatch.setattr(progress_module, "_LARGE_COPY_BYTES", 4)
     host = ctypes.create_string_buffer(4)
     region = _region(ctypes.addressof(gpu), 1, label="")
     kvcr = _new_local_kvcr(FakeNixlAgent(), host, 1, framework_regions=[region])
@@ -265,7 +268,7 @@ def test_cuda_polling_returns_to_interruptible_waits(runtime, gpu, monkeypatch):
     monkeypatch.setattr(progress, "_wait_for_work", wait)
     runtime.first_stream_status = runtime.cudaError_t.cudaErrorNotReady
     _expect(kvcr, kvcr.deposit({A: [_mem_descriptor()]}), {A: True})
-    assert len(sleeps) == 2
+    assert len(sleeps) == (20 if large else 2)
     assert all(0 < seconds < interval for seconds in sleeps)
 
 
