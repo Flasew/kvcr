@@ -22,6 +22,8 @@ from types import FrameType
 from typing import Any
 from urllib.parse import urlsplit
 
+import msgspec
+
 from ..runtime.control_channels import (
     FramedConnection,
     KVCRGuardProtocolError,
@@ -54,6 +56,7 @@ from .protocol import (
     _Heartbeat,
     _PoolDescriptor,
     _Released,
+    _Retired,
     _TierConfig,
 )
 
@@ -68,6 +71,19 @@ _LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 # Matches names produced by memory._pool_filename: "kvcr-<pool_id>-<32 hex>".
 _ORPHANED_POOL_NAME = re.compile(rf"{re.escape(_POOL_PREFIX)}-.+-[0-9a-f]{{32}}")
 _GB = 1 << 30
+
+
+def _pool_nodes(count: int) -> tuple[int | None, ...]:
+    """Validate every node before the registry starts purging or allocating."""
+    value = os.getenv("KVCR_GUARD_NUMA_NODES")
+    if value is None:
+        return (None,) * count
+    parts = value.split(",")
+    if len(parts) != count or any(
+        not re.fullmatch("[0-9]{1,4}", node) or int(node) >= 1024 for node in parts
+    ):
+        raise ValueError("KVCR_GUARD_NUMA_NODES requires one node (0-1023) per Guard")
+    return tuple(map(int, parts))
 
 
 class _PoolRegistry:
@@ -97,6 +113,7 @@ class _PoolRegistry:
         self.on_uncontained_failure = functools.partial(
             logger.critical, "Uncontained KVCR pool failure: %s"
         )
+        nodes = _pool_nodes(guard_count)
         self._purge_orphaned_pools()
         mapping_bytes = journal_bytes + sum(pool_sizes_bytes)
         for rank in range(guard_count):
@@ -106,6 +123,7 @@ class _PoolRegistry:
                     pool_size_bytes=mapping_bytes,
                     journal_bytes=journal_bytes,
                     pool_dir=self._pool_dir,
+                    preferred_node=nodes[rank],
                 )
                 # Built with the group, not a claim: a Guard that cannot attach its
                 # allocation is better discovered at startup than when a worker dies.
@@ -350,18 +368,29 @@ class _RequestHandler(socketserver.BaseRequestHandler):
 
         guard_index, listener_fd, lease = grant
         try:
+            if request.accept_retired_batches and response.dead_incarnations:
+                try:
+                    FramedConnection._encode_frame(response)
+                except KVCRMsgFramingError:
+                    self._send_retired(response.dead_incarnations)
+                    response = msgspec.structs.replace(response, dead_incarnations=())
             pool_fd = _open_pool_fd(response.spec)
-        except Exception:  # noqa: BLE001 - nothing sent yet: take the grant back
-            logger.exception("KVCR could not open the pool for a claimant")
+        except Exception:  # noqa: BLE001 - no pool sent yet: take the grant back
+            logger.exception("KVCR could not prepare a pool grant")
             os.close(listener_fd)
             self._release_or_fail(guard_index, lease, activated=False)
-            self._send_error(KVCRServiceError("KVCR could not open the pool"))
+            self._send_error(KVCRServiceError("KVCR could not prepare a pool grant"))
             return
         try:
             # No timeout: a held connection must wait as long as the lease lives.
             # Inside the try: shutdown may have landed; listener_fd closes either way.
             self.request.settimeout(None)
             self.channel.send_with_fd(response, pool_fd, listener_fd)
+        except KVCRMsgFramingError as error:
+            # Encoding failed before sendmsg, so neither descriptor crossed.
+            if self._release_or_fail(guard_index, lease, activated=False):
+                self._send_error(error)
+            return
         # The lease is already granted and the send may have partially
         # crossed: releasing could double-grant a pool a claimant just mapped.
         # Hold it instead, under the same fencing as any lease: the claimant's
@@ -375,6 +404,18 @@ class _RequestHandler(socketserver.BaseRequestHandler):
                 with contextlib.suppress(OSError):
                     os.close(file_descriptor)
         self._await_release(guard_index, lease)
+
+    def _send_retired(self, identities: tuple[str, ...]) -> None:
+        """Split an oversized history before encoding it again."""
+        size = (len(identities) + 1) // 2
+        for start in range(0, len(identities), size):
+            page = identities[start : start + size]
+            try:
+                self.channel.send(_Retired(page))
+            except KVCRMsgFramingError:
+                if len(page) == 1:
+                    raise
+                self._send_retired(page)
 
     def _await_release(self, guard_index: int, lease: "_Lease") -> None:
         """Keep the lease alive with heartbeats until its release.

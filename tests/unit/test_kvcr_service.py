@@ -271,6 +271,26 @@ def test_socket_is_private(tmp_path: Path) -> None:
         assert stat.S_IMODE(harness.server.socket_path.stat().st_mode) == 0o600
 
 
+def test_claim_keeps_retired_sources_beyond_one_control_frame(tmp_path):
+    retired = tuple(f"{i:032x}" for i in range(33_000))
+    with _running_server(tmp_path) as harness:
+        harness.server._registry._guards[0]._dead_incarnations.update(retired)
+        # No pages for an older client, and neither refusal can leave a lease.
+        worker = _FakeLiveness()
+        with patch.object(PidfdLiveness, "from_peer_socket", return_value=worker):
+            response = _send_raw_request(harness.server.socket_path, _claim_request())
+            assert isinstance(response, _Error) and "too large" in response.message
+        args = (0, _TEST_POOL_LAYOUTS, _TEST_DIGEST, _control_bind())
+        with patch.object(guard_protocol.uuid, "uuid4", return_value=uuid.UUID(int=1)):
+            with pytest.raises(
+                guard_protocol.KVCRGuardProtocolError, match="active claimant"
+            ):
+                harness.client.claim(*args)
+        hold = harness.client.claim(*args)
+        hold.release()
+        assert hold._dead_incarnations == retired
+
+
 def test_client_claims_with_worker_pidfd_when_peer_option_is_unavailable(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1023,6 +1043,15 @@ def test_startup_rollback_gives_back_every_pool_but_a_wedged_one(
     # whose mapping would not close keeps its file for the next start's purge.
     attached[1].close.assert_called_once_with()
     assert [path.name.split("-")[1] for path in tmp_path.iterdir()] == ["pool_0"]
+
+
+@pytest.mark.parametrize("nodes", ["0", "1,-1", "0,1024", "1,"])
+def test_invalid_guard_numa_nodes_rejected_before_purge(tmp_path, monkeypatch, nodes):
+    monkeypatch.setenv("KVCR_GUARD_NUMA_NODES", nodes)
+    with patch.object(_PoolRegistry, "_purge_orphaned_pools") as purge:
+        with pytest.raises(ValueError, match="KVCR_GUARD_NUMA_NODES"):
+            _new_registry(tmp_path, guard_count=2)
+        purge.assert_not_called()
 
 
 def test_startup_allocation_failure_rolls_back_before_listener(
