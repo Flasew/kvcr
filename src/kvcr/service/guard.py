@@ -26,7 +26,12 @@ from ..config import (
     LocalDramOptions,
     RemoteFWDramOptions,
 )
-from ..runtime.control_channels import KVCRServiceError, ZmqPeerControlChannel
+from ..runtime.control_channels import (
+    InstanceEndpoint,
+    KVCRServiceError,
+    ShardChannel,
+    ZmqPeerControlChannel,
+)
 from ..runtime.core import _BlockRecord, _KVCRCore
 from ..types import BlockKey, PoolBlockLayouts
 from .memory import (
@@ -372,6 +377,7 @@ class _Guard:
         *,
         compatibility_digest: str,
         guard_index: int = 0,
+        instance: InstanceEndpoint | None = None,
         pool_sizes_bytes: tuple[int, ...],
         owner: _KVCRPoolOwner | None = None,
         refusing: Callable[[], bool] = lambda: False,
@@ -382,6 +388,7 @@ class _Guard:
             _MIN_HEARTBEAT_TIMEOUT_SECONDS <= heartbeat_timeout_seconds < float("inf")
         ):
             raise ValueError("KVCR Guard heartbeat timeout must be at least 1 s")
+        self._instance = instance
         self._spec = spec
         self._guard_index = guard_index
         # Owned here, not by the registry: one thread owns one pool group, so a
@@ -448,6 +455,9 @@ class _Guard:
         # Attaching is not thread-affine; done here so a failure surfaces
         # directly, with nothing to tear down.
         self._recovery.prepare()
+        # Reserve each rank's peer port before accepting claims.
+        if self._instance is not None:
+            self._pool_lease.bind(self._instance.private_address(self._guard_index))
         self._thread.start()
 
     def claim(
@@ -776,7 +786,12 @@ class _Guard:
             # from_shared_listener detaches its argument; give it a duplicate.
             duplicate = socket.socket(fileno=os.dup(listener.fileno()))
             try:
-                control = ZmqPeerControlChannel.from_shared_listener(duplicate)
+                if self._instance:
+                    control = ShardChannel(self._instance, self._guard_index)
+                    control.adopt_listener(duplicate.fileno())
+                    duplicate.detach()
+                else:
+                    control = ZmqPeerControlChannel.from_shared_listener(duplicate)
             except BaseException:
                 duplicate.close()
                 raise

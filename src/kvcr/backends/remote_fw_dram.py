@@ -23,6 +23,8 @@ import msgspec
 
 from .. import _nvtx
 from ..config import RemoteFWDramOptions
+from ..hints.hint_types import _HintFrame
+from ..runtime.control_channels import ShardChannel
 from ..runtime.core import (
     DURATION_METRIC,
     TRANSFER_BYTES_METRIC,
@@ -192,6 +194,7 @@ class _RemoteFWDram:
         self._dangling_ops = _DanglingOps(self)
         self._next_source_op_id = 1
         self._control = kvcr.framework_control
+        self._sharded = isinstance(self._control, ShardChannel)
 
     # -------------------------------------------------------------------------
     # Backend interface used by KVCR.
@@ -599,8 +602,10 @@ class _RemoteFWDram:
                 self._kvcr._invalidation_handler.submit(
                     item.keys, key_layout=item.key_layout
                 )
-            elif isinstance(item, _KeysToFetch):
-                # A source resolved its hashes; fetch them once outside the lock.
+            elif isinstance(item, (_KeysToFetch, _HintFrame)):
+                # Resolve independent work outside the state lock.
+                if isinstance(item, _HintFrame):
+                    self._control.release_hint(item)
                 self._kvcr._independent_hint_handler.receive(item)
             elif isinstance(item, _TargetLayoutProbeOp):
                 self._finish_layout_probe(item)
@@ -840,6 +845,10 @@ class _RemoteFWDram:
             return False
         handled = False
         for message, received_at in messages:
+            if isinstance(message, _HintFrame):
+                self._progress_outbound.append(message)
+                handled = True
+                continue
             try:
                 payload = _CONTROL_DECODER.decode(message)
             except msgspec.ValidationError as error:
@@ -1375,6 +1384,16 @@ class _RemoteFWDram:
     ) -> bool | None:
         """Return None to retry contention, False when caller work is needed."""
         local = self._kvcr._local_dram
+        # Large bursts can lose NIXL completion notices. Defer before pinning,
+        # using the existing retry path and original operation deadline.
+        if self._sharded and source_write.g2_only:
+            active = progress._active_transfers.values()
+            peer = source_write.remote_agent
+            if (
+                len(active) >= 8
+                and sum(t.remote_side_agent == peer for t in active) >= 8
+            ):
+                return None
         framework_pinning = self._framework_pinning and not source_write.g2_only
         # Until prepared, the unregistered write retains the original request.
         ordered_keys = source_write.source_keys

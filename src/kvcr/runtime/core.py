@@ -55,6 +55,7 @@ from ..types import (
     ReleaseHandle,
     ReleaseResult,
 )
+from .control_channels import ShardChannel
 from .invalidation import _InvalidationHandler
 from .policy_runtime import _PolicyInvoker
 from .progress import (
@@ -574,10 +575,16 @@ class _KVCRCore:
         groups: dict[tuple[tuple[str, ...], tuple[int, ...]], dict[BlockKey, int]] = {}
         failures: dict[int, str] = {}
         ready = defaultdict(dict)
+        # On a replica each worker sees the full hint, including other ranks' keys.
+        channel = self.framework_control
+        broadcast = (
+            isinstance(channel, ShardChannel) and channel.instance.guard_count > 1
+        )
         for block_hash in hashes:
             key = self._block_hash_map.get(block_hash)
             if key is None:
-                failures[block_hash] = "not_found"
+                if not broadcast:
+                    failures[block_hash] = "not_found"
                 continue
             if isinstance(key, set):
                 matches, reason = key, "ambiguous_hash"

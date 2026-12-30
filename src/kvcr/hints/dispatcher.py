@@ -18,7 +18,9 @@ import msgspec
 from .hint_handler import _FetchHintHandler, _HintHandler, _NoRetainHintHandler
 from .hint_types import (
     HintType,
+    KvHintsEnvelope,
     _Hint,
+    _HintAction,
     _KVEvictOnFetchHint,
     _KVFetchHint,
     _KVInvalidateHint,
@@ -71,13 +73,53 @@ KV_INVALIDATE = HintType(
 )
 
 # The supported hint types. Every dispatcher builds one handler per entry.
-_HINT_TYPES: tuple[HintType, ...] = (
-    KV_FETCH, KV_EVICT_ON_FETCH, KV_PREFETCH, KV_MOVE, KV_NO_RETAIN, KV_INVALIDATE,
-)  # fmt: skip
+_STANDALONE = (KV_PREFETCH, KV_MOVE, KV_NO_RETAIN, KV_INVALIDATE)
+_HINT_TYPES = (KV_FETCH, KV_EVICT_ON_FETCH, *_STANDALONE)
+_TYPES = {t.action_type: t for t in _HINT_TYPES}
+_STANDALONE_TYPES = tuple(t.action_type for t in _STANDALONE)
 
 logger = logging.getLogger(__name__)
 # Handlers run on hot paths; warn once per (phase, action type) about errors.
 _LOGGED_HANDLER_ERRORS: set[str] = set()
+
+
+_RAW_MESSAGE_BYTES = 16 << 20
+_ENVELOPE_DECODER = msgspec.msgpack.Decoder(KvHintsEnvelope)
+# Isolating malformed actions costs per action, however few bytes each takes.
+_MAX_ISOLATED_ACTIONS = 1 << 13
+
+
+def decode_hint_envelope(message: bytes) -> KvHintsEnvelope:
+    """Decode a MessagePack envelope; action validation is ``parse_hints``'s."""
+    try:
+        return _ENVELOPE_DECODER.decode(message)
+    except msgspec.ValidationError:
+        # A malformed action must not discard valid neighbors.
+        fields = msgspec.msgpack.decode(message, type=dict)
+        actions = fields.pop("actions", None)
+        if not isinstance(actions, list):
+            raise
+        envelope = msgspec.convert({**fields, "actions": []}, type=KvHintsEnvelope)
+        if len(actions) > _MAX_ISOLATED_ACTIONS:
+            return envelope  # Skip expensive isolation only for malformed batches.
+        for action in actions:
+            if isinstance(action, dict):
+                action = _HintAction(*map(action.get, _HintAction.__struct_fields__))
+            envelope.actions.append(action)
+        return envelope
+
+
+def _parse_action(hint, action):
+    parsed, _ = parse_hints(msgspec.structs.replace(hint, actions=[action]), _TYPES)
+    return parsed[0] if parsed else None
+
+
+def filter_hint_actions(hint: dict) -> dict:
+    """Keep valid actions in wire order when forwarding an envelope."""
+    decoded = decode_hint_envelope(msgspec.msgpack.encode(hint))
+    raw = hint["actions"]
+    valid = [raw[i] for i, a in enumerate(decoded.actions) if _parse_action(decoded, a)]
+    return hint if len(valid) == len(raw) else dict(hint, actions=valid)
 
 
 def _warn_handler_error(action_type: str, phase: str) -> None:
@@ -124,7 +166,9 @@ class HintDispatcher:
         hints, rejected = parse_hints(envelope, self._types)
         for result in rejected:
             self.report(msgspec.structs.replace(result, request_id=request_id))
-        message_id = hint_message_id(envelope)
+        self.dispatch(hints, request_id, hint_message_id(envelope))
+
+    def dispatch(self, hints, request_id, message_id):
         for hint in hints:
             handler = self._handlers[type(hint).ACTION_TYPE]
             self._submit_to_handler(handler, hint, request_id, message_id)
