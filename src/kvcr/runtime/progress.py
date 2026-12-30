@@ -13,6 +13,7 @@ import traceback
 from abc import ABC, abstractmethod
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from itertools import chain
 from multiprocessing.connection import Connection
@@ -44,6 +45,7 @@ _LAYOUT_MISMATCH_RESULT = OpEntryResult(
 )
 _IDLE_WAIT_SECONDS = 0.001
 _CUDA_POLL_SECONDS = 0.00005
+_CUDA_PROGRESS_SECONDS = 0.004
 # Bound latency for work without wakeup notifications.
 _IDLE_WAIT_MAX_SECONDS = 0.02
 _OP_CLEANUP_TIMEOUT_SECONDS = 5.0
@@ -99,20 +101,33 @@ class _DeliveryRow(msgspec.Struct, frozen=True, gc=False):
     index: int
     labels: tuple[str, ...]
 
-    def ref(self, label: str) -> _TransferRef:
-        return _TransferRef(self.endpoint, self.index, label)
-
     def __iter__(self):
-        return (self.ref(label) for label in self.labels)
+        return (_TransferRef(self.endpoint, self.index, label) for label in self.labels)
 
 
-class _DeliveryBatch(msgspec.Struct, frozen=True, gc=False):
-    """Ordered delivery destinations sharing one endpoint and layout."""
+class _CompactCopy(msgspec.Struct, frozen=True, gc=False):
+    """Uniform local DRAM <-> VRAM batch sharing one endpoint and label order."""
 
-    rows: tuple[_DeliveryRow, ...]
+    endpoint: str
+    labels: tuple[str, ...]
+    fw_indices: tuple[int, ...]
+    slot_rows: tuple[Sequence[tuple[str, int]], ...]
+    deliver: bool
 
-    def __iter__(self):
-        return chain.from_iterable(self.rows)
+    def expand_refs(self) -> tuple[tuple[_TransferRef, ...], tuple[_TransferRef, ...]]:
+        endpoint = self.endpoint
+        labels = self.labels
+        fw = tuple(
+            _TransferRef(endpoint, index, label)
+            for index in self.fw_indices
+            for label in labels
+        )
+        dram = tuple(
+            _TransferRef(endpoint, slot, label, framework=False)
+            for row in self.slot_rows
+            for label, slot in row
+        )
+        return (dram, fw) if self.deliver else (fw, dram)
 
 
 def _resolve_region(
@@ -214,7 +229,8 @@ class _KVCRProgress:
         self._nixl_agent: Any | None = None
         self._cuda: _CudaCopier | None = None
         self._logged_local_cuda = False
-        self._poll_cuda_soon = False
+        self._healthy_cuda_pending = False
+        self._cuda_poll_until = 0.0
         self._active_transfers: dict[int, _TransferState] = {}
         self._disconnected_remote_agents: set[str] = set()
         self._next_transfer_id = 0
@@ -294,23 +310,28 @@ class _KVCRProgress:
                 # An error can be from earlier asynchronous work. Only a
                 # successful query proves these buffers can be returned.
                 if state.outcome is not False:
-                    logger.warning("CUDA copy progress failed", exc_info=True)
+                    with suppress(Exception):
+                        logger.warning("CUDA copy progress failed", exc_info=True)
                 state.outcome = False
                 return None
             if not done:
-                if state.outcome is None and time.monotonic() < stream.fast_poll_until:
-                    self._poll_cuda_soon = True
+                if state.outcome is None:
+                    self._healthy_cuda_pending = True
                 return None
             del self._active_transfers[transfer_id]
             if state.outcome is False:
                 return False, None
+            # A completed copy frees bandwidth for remaining streams.
+            if self._active_transfers:
+                self._cuda_poll_until = time.monotonic() + _CUDA_PROGRESS_SECONDS
             if not self._logged_local_cuda:
                 self._logged_local_cuda = True
-                logger.info(
-                    "KVCR local cudaMemcpyBatchAsync completed agent=%s device=%d",
-                    state.remote_side_agent,
-                    stream.device,
-                )
+                with suppress(Exception):
+                    logger.info(
+                        "KVCR local cudaMemcpyBatchAsync completed agent=%s device=%d",
+                        state.remote_side_agent,
+                        stream.device,
+                    )
             return True, None
         agent = self.nixl_agent
         outcome = state.outcome
@@ -324,7 +345,8 @@ class _KVCRProgress:
                     # cancels any request still queued on the failed endpoint.
                     require_completion = False
                 if state.outcome is not False:
-                    logger.warning("NIXL transfer progress failed", exc_info=True)
+                    with suppress(Exception):
+                        logger.warning("NIXL transfer progress failed", exc_info=True)
                 xfer_state = "ERR"
             if (
                 state.trace is not None
@@ -351,44 +373,46 @@ class _KVCRProgress:
                 try:
                     state.telemetry = get_telemetry(state.handle)
                 except Exception:
-                    logger.debug("NIXL telemetry failed", exc_info=True)
+                    with suppress(Exception):
+                        logger.debug("NIXL telemetry failed", exc_info=True)
             state.capture_telemetry = False
         if not self._release_transfer(transfer_id, state):
             return None
         return bool(outcome), state.telemetry
 
     @property
-    def supports_delivery_batch(self) -> bool:
+    def supports_compact_copy(self) -> bool:
         return self._cuda is not None
 
     def submit_local_copy(
         self,
         src: Sequence[_TransferRef],
-        dst: Sequence[_TransferRef] | _DeliveryBatch,
+        dst: Sequence[_TransferRef],
         *,
         clock: Callable[[], float],
         deadline: float,
+        compact: _CompactCopy | None = None,
     ) -> tuple[int, bool] | None:
         """Return None if the local copy could not be submitted."""
         batch = None
         cuda = self._cuda
         if cuda is not None:
-            if isinstance(dst, _DeliveryBatch):
-                batch = cuda.prepare_delivery_batch(dst.rows, src)
+            if compact is not None:
+                batch = cuda.prepare_compact_batch(compact)
             else:
                 batch = cuda.prepare_batch(src, dst)
         # Only unsupported batches fall back. Retrying a CUDA runtime error
         # could start a new transfer after the operation deadline.
         if batch is None:
-            compact = isinstance(dst, _DeliveryBatch)
-            destinations = tuple(dst) if compact else dst
+            if compact is not None:
+                src, dst = compact.expand_refs()
             # Both CUDA preparation and rebuilding the references take time.
-            if (cuda is not None or compact) and clock() >= deadline:
+            if (cuda is not None or compact is not None) and clock() >= deadline:
                 return None
             return self.submit_transfer(
                 "WRITE",
                 src,
-                destinations,
+                dst,
                 remote_side_agent=self.nixl_agent_name,
                 backend=self._local_dram_backend,
             )
@@ -403,14 +427,17 @@ class _KVCRProgress:
             if cuda.submit(
                 stream, sources, destinations, sizes, clock=clock, deadline=deadline
             ):
-                stream.fast_poll_until = time.monotonic() + _IDLE_WAIT_SECONDS
+                self._cuda_poll_until = time.monotonic() + _CUDA_PROGRESS_SECONDS
                 return transfer_id, True
         except _CudaContextUnavailable:
-            logger.warning("CUDA context activation failed", exc_info=True)
+            with suppress(Exception):
+                logger.warning("CUDA context activation failed", exc_info=True)
         except Exception:
             # A copy may have launched. Drain the stream before releasing buffers.
-            logger.warning("CUDA copy submission failed", exc_info=True)
             state.outcome = False
+            # A user log handler must not prevent returning the drain handle.
+            with suppress(Exception):
+                logger.warning("CUDA copy submission failed", exc_info=True)
             return transfer_id, False
 
         del self._active_transfers[transfer_id]
@@ -476,12 +503,16 @@ class _KVCRProgress:
             if post_state in ("DONE", "ERR"):
                 state.outcome = post_state == "DONE"
             elif not submitted:
-                logger.warning("NIXL transfer returned unexpected state %r", post_state)
+                with suppress(Exception):
+                    logger.warning(
+                        "NIXL transfer returned unexpected state %r", post_state
+                    )
         except Exception as error:
             if isinstance(error, nixlRemoteDisconnectError):
                 self._disconnected_remote_agents.add(state.remote_side_agent)
             submitted = False
-            logger.warning("NIXL transfer submission was ambiguous", exc_info=True)
+            with suppress(Exception):
+                logger.warning("NIXL transfer submission was ambiguous", exc_info=True)
         if trace is not None:
             if not submitted:
                 trace.failure_reason = (
@@ -628,11 +659,12 @@ class _KVCRProgress:
             released = False
             now = time.monotonic()
             if now >= state.next_release_log_at:
-                logger.warning(
-                    "NIXL transfer release failed for %r",
-                    state.handle,
-                    exc_info=True,
-                )
+                with suppress(Exception):
+                    logger.warning(
+                        "NIXL transfer release failed for %r",
+                        state.handle,
+                        exc_info=True,
+                    )
                 state.next_release_log_at = now + _RELEASE_LOG_INTERVAL_SECONDS
         if not released:
             if state.trace is not None:
@@ -790,15 +822,18 @@ class _KVCRProgress:
             self._ready.set()
             idle_wait = _IDLE_WAIT_SECONDS
             while not self._stop_requested:
-                self._poll_cuda_soon = False
+                self._healthy_cuda_pending = False
                 if self._run_one_iteration():
                     idle_wait = _IDLE_WAIT_SECONDS
                     continue
                 if self._stop_requested:
                     break
-                if self._poll_cuda_soon:
+                if (
+                    self._healthy_cuda_pending
+                    and time.monotonic() < self._cuda_poll_until
+                ):
                     # CUDA cannot wake the input pollers, which use whole
-                    # milliseconds. Yield briefly during the first poll interval.
+                    # milliseconds. Yield briefly while copies make progress.
                     time.sleep(_CUDA_POLL_SECONDS)
                     continue
                 if (
@@ -817,7 +852,8 @@ class _KVCRProgress:
             self._failure = error
         finally:
             self._prepare_ready.set()
-            self._log_startup_stage("cleanup")
+            with suppress(Exception):
+                self._log_startup_stage("cleanup")
             failure = self._failure
             for cleanup in (
                 self._close_progress_ops,

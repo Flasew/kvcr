@@ -18,7 +18,7 @@ import msgspec
 import numpy as np
 
 from ..backends.local_disk import _G3, _G3Residency
-from ..backends.local_dram import _LocalDram, _NamedSource
+from ..backends.local_dram import _CompactDepositSources, _LocalDram, _NamedSource
 from ..backends.local_dram_pools import (
     _label_index,
     _layout_indices,
@@ -78,6 +78,12 @@ if TYPE_CHECKING:
     from ..hints.hint_handler import _HintFetch
 
 logger = logging.getLogger(__name__)
+
+_QUERY_HIT = QueryStatus.HIT, CacheTier.LOCAL_G2
+_QUERY_FETCHING = QueryStatus.FETCHING, CacheTier.LOCAL_G2
+_QUERY_REMOTE = QueryStatus.FETCHABLE, CacheTier.REMOTE_G2
+_QUERY_G3 = QueryStatus.FETCHABLE, CacheTier.G3
+_QUERY_MISS = QueryStatus.MISS, None
 
 DURATION_METRIC = "kvcr_duration_seconds"
 TRANSFER_BYTES_METRIC = "kvcr_transfer_bytes"
@@ -617,18 +623,21 @@ class _KVCRCore:
         A remote selection persists until a fetch leaves the full key locally
         ready or the caller discards the hint.
         """
+        records = self._block_record_map
+        filling = _LocalDramState.FILLING
+        ready = _LocalDramState.READY
         statuses = []
         remote_keys = self._remote_delivery_keys.get(request_id, ())
         for key in keys:
-            record = self._block_record_map.get(key)
+            record = records.get(key)
             if record is not None and record.pending_invalidation:
-                statuses.append((QueryStatus.MISS, None))
+                statuses.append(_QUERY_MISS)
                 continue
             residency = record.local_dram if record is not None else None
             if key in remote_keys:
                 fetching_locally = (
                     residency is not None
-                    and residency.state is _LocalDramState.FILLING
+                    and residency.state is filling
                     and any(
                         op_id[0] == "fetch"
                         and (op := self._local_dram._pending_residency_ops.get(op_id))
@@ -640,27 +649,27 @@ class _KVCRCore:
                 )
                 if not fetching_locally:
                     if self._remote_fw_dram.query(key, request_id):
-                        statuses.append((QueryStatus.FETCHABLE, CacheTier.REMOTE_G2))
+                        statuses.append(_QUERY_REMOTE)
                         continue
                     if not self._is_complete_local_residency(residency):
-                        statuses.append((QueryStatus.MISS, None))
+                        statuses.append(_QUERY_MISS)
                         continue
-            if residency is not None and residency.state is _LocalDramState.READY:
-                statuses.append((QueryStatus.HIT, CacheTier.LOCAL_G2))
-            elif residency is not None and residency.state is _LocalDramState.FILLING:
-                statuses.append((QueryStatus.FETCHING, CacheTier.LOCAL_G2))
+            if residency is not None and residency.state is ready:
+                statuses.append(_QUERY_HIT)
+            elif residency is not None and residency.state is filling:
+                statuses.append(_QUERY_FETCHING)
             elif record is not None and record.g3 is not None:
-                statuses.append((QueryStatus.FETCHABLE, CacheTier.G3))
+                statuses.append(_QUERY_G3)
             # Remote hints are request-scoped and advisory, not block residency.
             elif request_id is not None and self._remote_fw_dram.query(key, request_id):
-                statuses.append((QueryStatus.FETCHABLE, CacheTier.REMOTE_G2))
+                statuses.append(_QUERY_REMOTE)
                 if not remote_keys:
                     remote_keys = self._remote_delivery_keys.setdefault(
                         request_id, set()
                     )
                 remote_keys.add(key)
             else:
-                statuses.append((QueryStatus.MISS, None))
+                statuses.append(_QUERY_MISS)
         if self._query_diagnostics is not None:
             self._log_query_diagnostics(statuses, request_id)
         return statuses
@@ -759,10 +768,7 @@ class _KVCRCore:
         deadline = self._operation_deadline()
         local_dram = self._local_dram
         normalized: Mapping[BlockKey, list[_TransferRef] | _DeliveryRow]
-        if (
-            isinstance(blocks, MemoryRefBatch)
-            and self._progress.supports_delivery_batch
-        ):
+        if isinstance(blocks, MemoryRefBatch) and self._progress.supports_compact_copy:
             rows, labels = self._validated_batch_rows(blocks)
             normalized = {
                 key: _DeliveryRow(blocks.end_point_name, index, labels)
@@ -867,36 +873,46 @@ class _KVCRCore:
                 self._complete(op_handle, dict.fromkeys(keys, _FAILED_RESULT))
             return op_handle
 
-        normalized = self._normalize_blocks(blocks)
+        normalized: Mapping[BlockKey, list[_TransferRef]]
+        if isinstance(blocks, MemoryRefBatch) and self._progress.supports_compact_copy:
+            batch_rows, batch_labels = self._validated_batch_rows(blocks)
+            normalized = _CompactDepositSources(
+                blocks.end_point_name, batch_labels, batch_rows
+            )
+        else:
+            normalized = self._normalize_blocks(blocks)
         if local_layout is not None:
+            label_rows: Iterable[Collection[str]]
+            if isinstance(normalized, _CompactDepositSources):
+                label_rows = (normalized.labels,) if normalized.labels else ()
+            else:
+                rows: Iterable[list[_TransferRef]] = normalized.values()
+                if isinstance(blocks, MemoryRefBatch):
+                    # Every batch row has the same ordered labels.
+                    rows = islice(rows, 1)
+                label_rows = ([ref.label for ref in refs] for refs in rows)
             indices = _label_index(local_layout)
-            rows: Iterable[list[_TransferRef]] = normalized.values()
-            if isinstance(blocks, MemoryRefBatch):
-                # Every batch row has the same ordered labels.
-                rows = islice(rows, 1)
             if any(
-                _layout_indices(
-                    local_layout,
-                    [ref.label for ref in refs],
-                    indices_by_label=indices,
-                )
+                _layout_indices(local_layout, row_labels, indices_by_label=indices)
                 is None
-                for refs in rows
+                for row_labels in label_rows
             ):
                 raise ValueError("deposit pieces must belong to the local key layout")
         with self._state_lock:
             local_dram._pools._drain_source_completions()
             self._drain_invalidation()
             if self._g3 is not None:
-                for key, refs in normalized.items():
+                for key in normalized:
                     if self._g3.is_ready(key):
                         record = self._block_record_map[key]
                         if declaration is not None:
                             layout = declaration
                         elif record.local_dram is not None:
                             layout = record.local_dram.key_layout
+                        elif isinstance(normalized, _CompactDepositSources):
+                            layout = normalized.labels
                         else:
-                            layout = tuple(ref.label for ref in refs)
+                            layout = tuple(ref.label for ref in normalized[key])
                         if not self._g3.is_ready(key, layout):
                             raise ValueError(
                                 "deposit layout must match existing G3 key layout"
@@ -1346,11 +1362,11 @@ class _KVCRCore:
                     self.nixl_agent_name,
                     len(statuses),
                     ordinal,
-                    statuses.count((QueryStatus.HIT, CacheTier.LOCAL_G2)),
-                    statuses.count((QueryStatus.FETCHING, CacheTier.LOCAL_G2)),
-                    statuses.count((QueryStatus.FETCHABLE, CacheTier.G3)),
-                    statuses.count((QueryStatus.FETCHABLE, CacheTier.REMOTE_G2)),
-                    statuses.count((QueryStatus.MISS, None)),
+                    statuses.count(_QUERY_HIT),
+                    statuses.count(_QUERY_FETCHING),
+                    statuses.count(_QUERY_G3),
+                    statuses.count(_QUERY_REMOTE),
+                    statuses.count(_QUERY_MISS),
                     remote._options.opportunistic_query,
                     hint is not None,
                     hint.failed if hint is not None else None,
