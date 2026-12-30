@@ -122,9 +122,7 @@ class _Claim(msgspec.Struct, frozen=True, tag="claim"):
 
 class _Release(msgspec.Struct, frozen=True, tag="release"):
     version: ProtocolVersion
-    # False when the claimant never served this lease: the grant arrived but
-    # mapping, adoption, or startup failed. Local access has already stopped
-    # by the time any release is sent, so the service may act on it.
+    # Failed startup rolls back the claim. Either way, local access has stopped.
     activated: bool = True
 
 
@@ -286,8 +284,9 @@ class KVCRPoolHold:
     def release(self, *, activated: bool = True) -> None:
         """Stop local access before releasing the connection-scoped lease.
 
-        ``activated=False`` tells the service this lease never served: the
-        Guard it stood down may resume instead of leaving the pool group idle.
+        Stop native transfers first. A replacement can use the release to
+        certify to peers that the old primary can no longer write.
+        Pass ``activated=False`` on failed startup so a displaced Guard can resume.
         """
         if self._release_attempted:
             return

@@ -227,7 +227,7 @@ class _PoolRegistry:
         self._guard(guard_index).heartbeat(lease)
 
     def abort_grant(self, guard_index: int, lease: "_Lease") -> None:
-        """Take back a grant its claimant declared it never served."""
+        """Take back a grant when the claimant cannot finish startup."""
         self._guard(guard_index).abort_grant(lease)
 
     def refuse_claims(self) -> None:
@@ -409,8 +409,6 @@ class _RequestHandler(socketserver.BaseRequestHandler):
             if activated:
                 self.server.registry.release(guard_index, lease)
             else:
-                # The claimant declared it never served this lease; the Guard
-                # it stood down may resume serving.
                 self.server.registry.abort_grant(guard_index, lease)
         except KVCRServiceError as error:
             # Registry closing: claimant learns the release did not commit; not fatal.

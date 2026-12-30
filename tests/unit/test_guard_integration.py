@@ -13,6 +13,7 @@ from collections.abc import Callable, Iterator
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import msgspec
 import pytest
@@ -741,8 +742,22 @@ def test_replacement_primary_takes_the_cache_back_from_a_guard(
     _wait_until(lambda: first_guard._serving, timeout=_TIMEOUT_SECONDS)
     assert first_guard._core._block_record_map == {}
 
-    # A stale peer's request gets a terminal refusal, not silence. It runs
-    # in its own process, as a real peer does.
+    # Even if a replacement fails after starting progress, the Guard must
+    # resume answering peers while they wait for the next claimant.
+    with (
+        patch(
+            "kvcr.service.recovery_journal.clear_recovery_snapshot",
+            side_effect=OSError("snapshot cleanup failed"),
+        ),
+        pytest.raises(OSError, match="snapshot cleanup failed"),
+    ):
+        _make_kvcr(
+            str(service.socket_path),
+            str(g3_path),
+            control_port,
+            "retry",
+            agent=_FileBackedNixlAgent(),
+        )
     peer = spawn("_stale_peer_child", control_port, free_port())
     _await_marker(peer, "refused")
     peer.wait(timeout=_TIMEOUT_SECONDS)

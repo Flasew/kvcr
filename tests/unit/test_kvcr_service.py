@@ -1400,6 +1400,8 @@ def test_a_failed_release_reports_promptly_and_fences_the_pool_first(
     liveness = _FakeLiveness()
     try:
         _spec, lease = _claim(registry, 0, liveness)
+        guard._instance = Mock()
+        lease.incarnation = "primary"
 
         started = time.monotonic()
         with pytest.raises(type(failure), match="hand-back") as raised:
@@ -1410,6 +1412,7 @@ def test_a_failed_release_reports_promptly_and_fences_the_pool_first(
         assert time.monotonic() - started < 2
         # Reported while the pool was already fenced, so nothing could claim it.
         assert claimable_when_reported == [False]
+        assert guard.dead_incarnations == ()
         assert guard._phase is _Phase.FAILED
         with pytest.raises(type(failure), match="hand-back"):
             _claim(registry, 0, _FakeLiveness())
@@ -1552,7 +1555,17 @@ def test_rank_listeners_require_an_explicit_opt_in(tmp_path, monkeypatch) -> Non
             with pytest.raises(KVCRServiceError, match="rank layout"):
                 harness.client.claim(*claim)
         harness.client._rank_layout = (uri, 0, 2, True)
-        harness.client.claim(*claim).release()
+        first = harness.client.claim(*claim)
+        first.release()
+        second = harness.client.claim(*claim)
+        second.release(activated=False)
+        assert second._dead_incarnations == (first._incarnation,)
+        third = harness.client.claim(*claim)
+        third.release()
+        assert set(third._dead_incarnations) == {
+            first._incarnation,
+            second._incarnation,
+        }
 
 
 def test_service_log_level_accepts_cli_and_environment(monkeypatch) -> None:
