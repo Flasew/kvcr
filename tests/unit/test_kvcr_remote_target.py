@@ -57,6 +57,7 @@ from kvcr.types import (
     BlockKey,
     CacheTier,
     InventoryEvent,
+    MemoryRefBatch,
     OpEntryResult,
     OpEntryStatus,
     PlacementAction,
@@ -461,6 +462,10 @@ def test_remote_subset_fetch_preserves_source(pair, request_both_first):
         both = target.kvcr.fetch([key], "req", expected_layout=layout)
     subset = ["!:a", ":b", "!:c"]
     fetch = target.kvcr.fetch([key], "req", expected_layout=subset)
+    assert target.kvcr.query([key], "req", [":a"]) == remote
+    assert target.kvcr.query([key], "req", [":b"]) == [
+        (QueryStatus.FETCHING, CacheTier.LOCAL_G2)
+    ]
     pair.until(lambda: fetch in target.results and pair.idle())
     if request_both_first:
         assert target.results[both][key].reason == "layout_mismatch"
@@ -468,6 +473,15 @@ def test_remote_subset_fetch_preserves_source(pair, request_both_first):
     assert result.success and result.descriptors == [target.ref(0, ":b")]
     assert target.local.raw[:16] == source.pieces.raw[16:]
     assert target.kvcr.query([key], "req") == remote
+    whole_layout = [":a", ":b", ":c"]
+    assert target.kvcr.query([key], expected_layout=whole_layout) == [
+        (QueryStatus.MISS, None)
+    ]
+    assert target.kvcr.query([key], "req", whole_layout) == remote
+    requested = subset if request_both_first else [":b"]
+    assert target.kvcr.query([key], expected_layout=requested) == [
+        (QueryStatus.HIT, CacheTier.LOCAL_G2)
+    ]
     if request_both_first:
         # With b local, the same layout now asks the peer for just c.
         retry = target.kvcr.fetch([key], "req", expected_layout=layout)
@@ -514,19 +528,21 @@ def test_remote_subset_outcome_preserves_other_local_pieces(peer, outcome):
     target, agent = peer.kvcr, peer.agent
     agent.state = "DONE"
     key = BlockKey(b"partial")
-    first = target.deposit(
-        {key: [peer.ref(0, ":a")]}, expected_layout=[":a", ":b", ":c"]
-    )
+    layout = [":a", ":b", ":c"]
+    first = target.deposit({key: [peer.ref(0, ":a")]}, expected_layout=layout)
     assert dict(_poll_until(target, bool))[first][key].success
     target.submit_hint(_router_hint(_SOURCE_ENDPOINT), "req")
     remote = target.fetch([key], "req", expected_layout=["!:a", ":b", "!:c"])
     handle = _start_write_sent(peer.control)["op_handle"]
+    assert target.query([key], expected_layout=layout) == [(QueryStatus.MISS, None)]
 
     peer.now = 0.75
     agent.state = "PROC"
     peer.pieces[:16] = b"c" * 16
     deposit = target.deposit({key: [peer.ref(0, ":c")]})
     _wait_until(lambda: len(agent.transfers) == 2)
+    fetching = [(QueryStatus.FETCHING, CacheTier.LOCAL_G2)]
+    assert target.query([key], expected_layout=layout) == fetching
     local = target.fetch([key], "req", expected_layout=["!:a", "!:b", ":c"])
     success = outcome is OpEntryStatus.SUCCESS
     reply = _write_done_notification(handle, success=success)
@@ -537,6 +553,9 @@ def test_remote_subset_outcome_preserves_other_local_pieces(peer, outcome):
         _wait_until(lambda: not target._core._progress._completed.empty())
     peer.now = 1.25
     results = dict(_poll_until(target, bool))
+    assert target.query([key], expected_layout=layout) == (
+        fetching if success else [(QueryStatus.MISS, None)]
+    )
     cached = target.fetch([key], expected_layout=[":a", "!:b", "!:c"])
     ready = dict(target.poll_completed())
     agent.state = "DONE"
@@ -575,6 +594,8 @@ def test_remote_failure_preserves_a_claimed_fetch_result(peer):
     layout = [":a", ":b"]
     refs = [peer.ref(0, ":a"), peer.ref(1, ":b")]
     kvcr.submit_hint(_router_hint("tcp://source:1"), "req")
+    fetchable = (QueryStatus.FETCHABLE, CacheTier.REMOTE_G2)
+    assert kvcr.query((key, other), "req", layout) == [fetchable, fetchable]
     first = kvcr.deposit({key: refs[:1]}, expected_layout=layout)
     peer.now = 0.5
     fetch = kvcr.fetch([key, other], "req", expected_layout=layout)
@@ -582,10 +603,15 @@ def test_remote_failure_preserves_a_claimed_fetch_result(peer):
     peer.agent.state = "DONE"
     assert not dict(_poll_until(kvcr, bool))[first][key].success
     remote = _start_write_sent(peer.control)["op_handle"]
+    after_timeout = kvcr.query((key, other), "req", layout)
     full = kvcr.deposit({key: refs}, expected_layout=layout)
     assert dict(_poll_until(kvcr, bool))[full][key].success
+    statuses = kvcr.query((key, other), expected_layout=layout)
     peer.agent.notifs["source"] = [_write_done_notification(remote, success=False)]
     results = dict(_poll_until(kvcr, bool))[fetch]
+    fetching = (QueryStatus.FETCHING, CacheTier.LOCAL_G2)
+    assert after_timeout == [fetchable, fetching]
+    assert statuses == [(QueryStatus.HIT, CacheTier.LOCAL_G2), fetching]
     assert results[other].status is OpEntryStatus.FAILED
     assert results[key].success and results[key].descriptors == refs
     handle = results[key].release_handle
@@ -1043,6 +1069,8 @@ def test_kvcr_deliver_propagates_source_pin_miss():
     _wait_until(lambda: bool(target_control.sent))
     frame = _decode_control_message(target_control.sent[0][1])
     assert frame["type"] == "layout_probe" and frame["keys"] == [other_group]
+    # A late reply from a previous process must not upgrade the legacy source.
+    target_control.incoming.append(source_control.sent[0][1])
     target_control.incoming.append(_layout_ack(probe, other_group))
     expected = _op_entries(
         {key: (OpEntryStatus.UNAVAILABLE, "remembered_miss"), other_group: True}
@@ -1050,9 +1078,15 @@ def test_kvcr_deliver_propagates_source_pin_miss():
     assert _poll_until(target, bool) == [(probe, expected)]
     target_control.sent.clear()
 
-    other_destination = [_mem_descriptor(8)]
+    # This source acknowledged metadata without advertising batch support.
     mixed_handle = target.deliver(
-        {key: [_mem_descriptor()], other_group: other_destination}, request_id="req"
+        MemoryRefBatch(
+            end_point_name="target",
+            keys=[key, other_group],
+            labels=[""],
+            element_indices=[0, 8],
+        ),
+        request_id="req",
     )
     _wait_until(lambda: bool(target_control.sent))
     message = _decode_control_message(target_control.sent[0][1])
@@ -1287,11 +1321,8 @@ def test_kvcr_metadata_ack_retry_lifecycle():
     _wait_until(lambda: len(control.sent) == 2)
     assert len(control.sent) == 2
     control.sent = []
-    control.incoming.append(
-        msgspec.msgpack.encode(
-            {"type": "target_metadata_ack", "sender_control_endpoint": source}
-        )
-    )
+    ack = {"type": "target_metadata_ack", "sender_control_endpoint": source}
+    control.incoming.append(msgspec.msgpack.encode(ack))
     _wait_until(lambda: not control.incoming)
 
     kvcr.submit_hint(_router_hint(source), request_id="acked")
@@ -1319,7 +1350,10 @@ def test_kvcr_metadata_ack_retry_lifecycle():
 
     # The failed send dropped the source's answer, so a delivery waits for a new one.
     control.recv = Mock(wraps=control.recv)
-    reconnected = kvcr.deliver({key: [_mem_descriptor()]}, request_id="reconnect")
+    batch = MemoryRefBatch(
+        end_point_name="target", keys=[key], labels=[""], element_indices=[0]
+    )
+    reconnected = kvcr.deliver(batch, request_id="reconnect")
     received = control.recv.call_count
     # A receive is counted when it starts, and the pass that picks up the delivery
     # receives before progressing it; the third receive follows that whole pass.
@@ -1327,14 +1361,24 @@ def test_kvcr_metadata_ack_retry_lifecycle():
     assert [
         _decode_control_message(message)["type"] for _, message in control.sent
     ] == ["target_metadata"]
-    control.incoming.append(
-        msgspec.msgpack.encode(
-            {"type": "target_metadata_ack", "sender_control_endpoint": source}
-        )
-    )
+    # A delayed ACK advertises batch support after the source rolled back.
+    ack["supports_batch"] = True
+    control.incoming.append(msgspec.msgpack.encode(ack))
     start_write = _start_write_sent(control)
-    agent.notifs["source"] = [_write_done_notification(start_write["op_handle"])]
-    assert _poll_until(kvcr, bool) == [(reconnected, _op_entries({key: True}))]
+    agent.notifs["source"] = [
+        _write_done_notif(start_write["op_handle"], False, reason="malformed")
+    ]
+    assert _poll_until(kvcr, bool) == [
+        (reconnected, _op_entries({key: (OpEntryStatus.FAILED, "malformed")}))
+    ]
+    assert isinstance(start_write["dst_descriptors"], dict)
+
+    kvcr.submit_hint(_router_hint(source), request_id="next")
+    handle = kvcr.deliver(batch, request_id="next")
+    next_write = _start_write_sent(control, 1)
+    agent.notifs["source"] = [_write_done_notification(next_write["op_handle"])]
+    assert _poll_until(kvcr, bool) == [(handle, _op_entries({key: True}))]
+    assert isinstance(next_write["dst_descriptors"], list)
 
 
 @pytest.mark.parametrize("terminal,success", [(True, True), (False, False)])
@@ -2165,6 +2209,12 @@ def test_kvcr_request_scoped_sources_survive_local_deposits(
     if fail_remote:
         kvcr.submit_hint(_router_hint("tcp://different:1"), request_id="req-b")
         assert kvcr.query([key], "req-b") == [(QueryStatus.HIT, CacheTier.LOCAL_G2)]
+        assert kvcr.query([key], "req-b", expected_layout=[":a", ":b"]) == [
+            (QueryStatus.HIT, CacheTier.LOCAL_G2)
+        ]
+        assert kvcr.query([key], "req-b", expected_layout=[":c"]) == [
+            (QueryStatus.MISS, None)
+        ]
         fallback_probe = kvcr.probe((key,), "req-b", expected_layout=[":a", ":b"])
         assert dict(kvcr.poll_completed())[fallback_probe] == _op_entries({key: True})
         framework[:] = b"\0" * 32
@@ -2436,8 +2486,8 @@ class _Peer:
 class _Pair:
     """Use real buffers; forward control and completed fake-native notifications."""
 
-    def __init__(self, source_config=None):
-        self.source = _Peer("source", config=source_config)
+    def __init__(self, source_config=None, *, source_slots=2):
+        self.source = _Peer("source", slots=source_slots, config=source_config)
         self.target = _Peer("target")
         self.offsets = [[0, 0], [0, 0]]
         self.delivered = set()
@@ -2490,6 +2540,38 @@ def pair():
     yield pair
     pair.source.agent.state = pair.target.agent.state = "DONE"
     pair.until(pair.idle)
+
+
+def test_remote_batch_preserves_key_and_piece_order():
+    pair = _Pair(source_slots=4)
+    source, target = pair.source, pair.target
+    source.agent.state = "DONE"
+    hashes = (123, 456)
+    keys = tuple(BlockKey(h.to_bytes(8, "big")) for h in hashes)
+    deposit = source.kvcr.deposit(
+        {
+            keys[0]: [source.ref(0), source.ref(0, ":part")],
+            keys[1]: [source.ref(1, ":part"), source.ref(1)],
+        }
+    )
+    pair.until(lambda: deposit in source.results)
+    assert all(entry.success for entry in source.results[deposit].values())
+
+    target.kvcr.submit_hint(_router_hint(source.control.endpoint, hashes), "req")
+    batch = MemoryRefBatch(
+        end_point_name="target", keys=keys, labels=[":part", ""], element_indices=[1, 0]
+    )
+    delivery = target.kvcr.deliver(batch, "req")
+    batch.element_indices.clear()
+    pair.until(lambda: delivery in target.results and pair.idle())
+    assert _start_write_sent(target.control)["dst_descriptors"] == {
+        "endpoint": "target",
+        "labels": [":part", ""],
+        "indices": [1, 0],
+    }
+    assert all(entry.success for entry in target.results[delivery].values())
+    assert target.pieces.raw == b"y" * 16 + b"x" * 16
+    assert target.primary.raw == b"b" * 16 + b"a" * 16
 
 
 def test_expired_fetch_does_not_evict_another_cached_key(pair):
@@ -2874,6 +2956,10 @@ def test_probe_verifies_local_and_remote_layouts_without_transfer(pair):
     pair.until(lambda: delivery in target.results)
     assert target.results[delivery] == _op_entries({partial_key: True})
     assert target.pieces.raw[:16] == tail_bytes
+    hit = (QueryStatus.HIT, CacheTier.LOCAL_G2)
+    assert target.kvcr.query(
+        (partial_key, local_only, partial_key), expected_layout=[":tail"]
+    ) == [hit, (QueryStatus.MISS, None), hit]
     assert len(source.agent.xfers) == xfers_before
 
 

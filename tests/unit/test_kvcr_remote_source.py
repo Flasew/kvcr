@@ -49,6 +49,7 @@ from kvcr.runtime.core import _BlockRecord, _KVCRCore
 from kvcr.runtime.progress import (
     _IDLE_WAIT_SECONDS,
     _STOP,
+    _DeliveryBatch,
     _TransferRef,
     _wait_for_wake,
 )
@@ -264,10 +265,16 @@ def test_pinless_write_validates_only_claimed_destinations(
         _start_write_message(12, b"local", target_agent="target")
     )
     payload["keys"] = [b"missing", b"local"][:keys]
-    payload["dst_descriptors"] = [[_TransferRef("target", i)] for i in range(keys)]
-    payload["dst_descriptors"][invalid_index] = [
-        _TransferRef("target", 1024, invalid_pool)
-    ]
+    rows = [(_TransferRef("target", i),) for i in range(keys)]
+    rows[invalid_index] = (_TransferRef("target", 1024, invalid_pool),)
+    if invalid_pool:
+        payload["dst_descriptors"] = rows
+    else:
+        payload["dst_descriptors"] = {
+            "endpoint": "target",
+            "labels": [""],
+            "indices": [ref.element_index for (ref,) in rows],
+        }
     with patch.object(
         source._core, "_validate_descriptors", wraps=source._core._validate_descriptors
     ) as validate:
@@ -290,9 +297,7 @@ def test_pinless_write_validates_only_claimed_destinations(
             assert _failed_result("invalid_result") == OpEntryResult(
                 OpEntryStatus.FAILED, reason="invalid_result"
             )
-        assert [call.args[0] for call in validate.call_args_list] == [
-            tuple(payload["dst_descriptors"][validated])
-        ]
+        assert [call.args[0] for call in validate.call_args_list] == [rows[validated]]
         assert len(agent.xfers) == (2 if accepted else 1)  # Deposit [+ one WRITE].
     _poll_until(source, lambda _: not _has_outstanding_operations(source))
     assert residency.source_readers == 0
@@ -1099,6 +1104,8 @@ def test_kvcr_close_cleans_pending_pin_operations():
         ("keys", ["k0"]),
         ("dst_descriptors", []),
         ("dst_descriptors", "invalid"),
+        ("dst_descriptors", {"endpoint": "target", "labels": [""], "indices": [-1]}),
+        ("dst_descriptors", {"endpoint": "target", "labels": [""], "indices": [0, 1]}),
         ("framework", 1),
         ("label", 1),
         ("element_index", -1),
@@ -1237,8 +1244,16 @@ def test_kvcr_notification_send_failure_is_logged(kvcr_caplog):
 def test_kvcr_source_transfer_error_notifies_failure_and_cleans_up(
     failure: str,
     local_source: bool,
+    monkeypatch,
 ) -> None:
     """Every source-transfer failure reports failure and releases its state."""
+
+    if failure == "exception":
+        # A failed warning must not turn an ambiguous write into a creation error.
+        monkeypatch.setattr(
+            "kvcr.backends.remote_ops.logger.warning",
+            Mock(side_effect=[OSError("log full"), None]),
+        )
 
     class FailingTransferAgent(FakeNixlAgent):
         def initialize_xfer(self, *args, **kwargs):
@@ -1532,8 +1547,15 @@ def test_abandoned_source_keeps_local_slot_claimed_until_quiescence(mixed):
         assert _poll_until(source, bool) == [(deposit, _op_entries({key: True}))]
         agent.state = "PROC"
         keys = (key, missing, framework_hit) if mixed else (key,)
-        control.incoming.append(_start_write_message(12, *keys, target_agent="target"))
+        message = _start_write_message(12, *keys, target_agent="target")
+        if mixed:
+            payload = _decode_control_message(message)
+            payload["dst_descriptors"] = _DeliveryBatch("target", ("",), (2, 1, 0))
+            message = msgspec.msgpack.encode(payload)
+        control.incoming.append(message)
         _poll_until(source, lambda _: len(agent.xfers) == 2)
+        if mixed:
+            assert agent.xfers[-1][3] == [(128 + 16 * i, 16, 0) for i in (2, 0)]
         now = 5.0
         assert _poll_until(source, lambda _: bool(errors)) == []
         assert [error.state for error in errors] == ["uncertain"]
