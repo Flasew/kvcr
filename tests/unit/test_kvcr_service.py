@@ -273,6 +273,27 @@ def test_socket_is_private(tmp_path: Path) -> None:
         assert stat.S_IMODE(harness.server.socket_path.stat().st_mode) == 0o600
 
 
+def test_claim_keeps_retired_writers_beyond_one_control_frame(tmp_path):
+    retired = tuple(f"{i:032x}" for i in range(33_000))
+    with _running_server(tmp_path) as harness:
+        harness.server._registry._guards[0]._dead_incarnations.update(retired)
+        # The old client cannot read batches. Refusal must leave the pool free.
+        with patch.object(
+            PidfdLiveness, "from_peer_socket", return_value=_FakeLiveness()
+        ):
+            response = _send_raw_request(harness.server.socket_path, _claim_request())
+        assert isinstance(response, _Error) and "too large" in response.message
+        claim = (0, _TEST_POOL_LAYOUTS, _TEST_DIGEST, _control_bind())
+        with patch.object(guard_protocol.uuid, "uuid4", return_value=uuid.UUID(int=1)):
+            with pytest.raises(
+                guard_protocol.KVCRGuardProtocolError, match="active claimant"
+            ):
+                harness.client.claim(*claim)
+        hold = harness.client.claim(*claim)
+        hold.release()
+        assert hold._dead_incarnations == retired
+
+
 def test_client_claims_with_worker_pidfd_when_peer_option_is_unavailable(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

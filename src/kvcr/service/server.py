@@ -22,6 +22,8 @@ from types import FrameType
 from typing import Any
 from urllib.parse import urlsplit
 
+import msgspec
+
 from ..runtime.control_channels import (
     FramedConnection,
     InstanceEndpoint,
@@ -55,6 +57,7 @@ from .protocol import (
     _Heartbeat,
     _PoolDescriptor,
     _Released,
+    _Retired,
     _TierConfig,
 )
 
@@ -354,12 +357,15 @@ class _RequestHandler(socketserver.BaseRequestHandler):
 
         guard_index, listener_fd, lease = grant
         try:
+            response = self._prepare_grant(request, response)
             pool_fd = _open_pool_fd(response.spec)
-        except Exception:  # noqa: BLE001 - nothing sent yet: take the grant back
-            logger.exception("KVCR could not open the pool for a claimant")
+        except Exception as error:  # noqa: BLE001 - no pool sent yet
+            logger.exception("KVCR could not prepare a pool grant")
             os.close(listener_fd)
-            self._release_or_fail(guard_index, lease, activated=False)
-            self._send_error(KVCRServiceError("KVCR could not open the pool"))
+            if self._release_or_fail(guard_index, lease, activated=False):
+                if not isinstance(error, KVCRMsgFramingError):
+                    error = KVCRServiceError("KVCR could not prepare the pool grant")
+                self._send_error(error)
             return
         try:
             # No timeout: a held connection must wait as long as the lease lives.
@@ -379,6 +385,30 @@ class _RequestHandler(socketserver.BaseRequestHandler):
                 with contextlib.suppress(OSError):
                     os.close(file_descriptor)
         self._await_release(guard_index, lease)
+
+    def _prepare_grant(self, request: _Claim, grant: _Granted) -> _Granted:
+        """Check framing while it is still safe to roll back without a release."""
+        try:
+            FramedConnection._encode_frame(grant)
+            return grant
+        except KVCRMsgFramingError:
+            if not request.accept_retired_batches or not grant.dead_incarnations:
+                raise
+        final = msgspec.structs.replace(grant, dead_incarnations=())
+        FramedConnection._encode_frame(final)
+        self._send_retired(grant.dead_incarnations)
+        return final
+
+    def _send_retired(self, identities: tuple[str, ...]) -> None:
+        """Split only frames that exceed the byte limit. Writer IDs vary in size."""
+        try:
+            self.channel.send(_Retired(identities))
+        except KVCRMsgFramingError:
+            middle = len(identities) // 2
+            if not middle:
+                raise
+            self._send_retired(identities[:middle])
+            self._send_retired(identities[middle:])
 
     def _await_release(self, guard_index: int, lease: "_Lease") -> None:
         """Keep the lease alive with heartbeats until its release.
