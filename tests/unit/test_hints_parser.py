@@ -8,6 +8,7 @@ import msgspec
 import pytest
 from _kvcr_test_utils import _HintAction, _HintEnvelope, _router_hint
 
+from kvcr.hints import dispatcher
 from kvcr.hints.dispatcher import KV_FETCH, KV_INVALIDATE, KV_NO_RETAIN
 from kvcr.hints.hint_types import HintType, _Hint, _KVFetchHint, _KVInvalidateHint
 from kvcr.hints.parser import _LOGGED_HINT_ISSUES, parse_hints
@@ -63,6 +64,21 @@ def test_parse_hints_returns_every_valid_action_in_order():
     assert [r.action_type for r in rejected] == [
         "kv.future_action", "kv.fetch", "kv.no_retain",
     ]  # fmt: skip
+
+    wire = msgspec.to_builtins(hint)
+    first, _, _, second, _, clear = wire["actions"]
+    assert dispatcher.filter_hint_actions(wire)["actions"] == [first, second, clear]
+
+
+def test_request_action_limit_applies_only_to_malformed_envelopes():
+    wire = msgspec.to_builtins(_router_hint("tcp://source:1"))
+    actions = wire["actions"]
+    actions *= dispatcher._MAX_ISOLATED_ACTIONS + 1
+    assert dispatcher.filter_hint_actions(wire) == wire
+    actions[0] = None
+    assert not dispatcher.filter_hint_actions(wire)["actions"]
+    actions.pop()
+    assert dispatcher.filter_hint_actions(wire)["actions"] == actions[1:]
 
 
 def test_parse_hints_rejects_invalid_actions_and_payloads():

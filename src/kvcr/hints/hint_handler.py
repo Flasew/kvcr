@@ -13,6 +13,7 @@ import msgspec
 
 from .hint_types import (
     _Hint,
+    _HintFrame,
     _KVFetchHint,
     _KVInvalidateHint,
     _KVNoRetainHint,
@@ -138,7 +139,7 @@ class _IndependentHintHandler(_HintHandler):
 
     def __init__(self, core: _KVCRCore) -> None:
         self._core = core
-        self._received: deque[_KeysToFetch] = deque()
+        self._received: deque[_KeysToFetch | _HintFrame] = deque()
         # Layout fetches share one receipt and completion count per hint.
         self._pending_operations: dict[OpHandle, _HintFetch] = {}
 
@@ -217,6 +218,8 @@ class _IndependentHintHandler(_HintHandler):
                     source_control_endpoint=hint.destination_endpoint,
                 )
             )
+        if not groups and not failures:
+            return  # No local work on this rank, including pending move targets.
         core._hints_dispatcher.report(
             HintResult(
                 action_id=hint.action_id,
@@ -230,13 +233,19 @@ class _IndependentHintHandler(_HintHandler):
 
     # Destination: the request's recipient.
 
-    def receive(self, request: _KeysToFetch) -> None:
+    def receive(self, request: _KeysToFetch | _HintFrame) -> None:
         """Queue a source's request; ``poll`` starts it outside the state lock."""
         self._received.append(request)
 
     def poll(self) -> None:
         while self._received:
-            self.requested(self._received.popleft())
+            request = self._received.popleft()
+            if isinstance(request, _HintFrame):
+                self._core._hints_dispatcher.dispatch(
+                    request.hints, None, request.message_id
+                )
+            else:
+                self.requested(request)
 
     def register_fetch(self, handle: OpHandle, fetch: _HintFetch) -> None:
         # Admission can publish evictions before core.fetch returns.

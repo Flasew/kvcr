@@ -285,6 +285,7 @@ class _TargetPullOp(_RemoteOp):
     success: bool = False
     completed_keys: set[BlockKey] = field(default_factory=set)
     probe_sent: bool = False
+    retry_probe_at: float = float("-inf")
     source_incarnation: str | None = None
     uncertain: bool = False
     retried: bool = False
@@ -376,9 +377,11 @@ class _TargetPullOp(_RemoteOp):
                 self._record_unserved(scope)
                 return True, True
             sent = False
-            # start_write lets the source write into the destinations, so a source
-            # that may be gone must answer first.
-            if backend._source_quiet(self.remote_ctrl_ep, now):
+            # A recent refusal proves the peer answered, but a shared endpoint
+            # also needs the writer's identity to prove quiescence after handoff.
+            if backend._source_quiet(self.remote_ctrl_ep, now) or (
+                backend._sharded and self.source_incarnation is None
+            ):
                 awaiting = self._await_source(progress, now)
                 if awaiting is not None:
                     return awaiting

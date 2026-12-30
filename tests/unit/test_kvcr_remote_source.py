@@ -738,6 +738,36 @@ def test_local_source_waits_for_declared_pieces(
     ] == ([len(rejected)] if rejected else [])
 
 
+def test_prefetch_limit_defers_only_the_saturated_peer():
+    source, agent, control, _memory = _dram_source()
+    source._core._remote_fw_dram._sharded = True
+    agent.state = "DONE"
+    source.deposit({b"key": [_mem_descriptor(end_point_name="source")]})
+    _poll_until(source, bool)
+
+    def prefetch(i, peer):
+        raw = _start_write_message(i, b"key", target_agent=peer)
+        request = _decode_control_message(raw)
+        request["g2_only"] = True
+        request["dst_descriptors"][0][0]["element_index"] = i
+        return msgspec.msgpack.encode(request)
+
+    def submitted():
+        return [_decode_notif(x[-1])["op_handle"] for x in agent.xfers[1:]]
+
+    agent.state = "PROC"
+    try:
+        control.incoming.extend(
+            [prefetch(i, "busy") for i in range(9)] + [prefetch(9, "other")]
+        )
+        _wait_until(lambda: len(agent.xfers) >= 10)
+        assert submitted() == [*range(8), 9]
+    finally:
+        agent.state = "DONE"
+    _wait_until(lambda: len(agent.released_xfers) == 11)
+    assert submitted() == [*range(8), 9, 8]
+
+
 @pytest.mark.parametrize(
     "outcome", ["write", "framework", "deadline", "cancel", "route", "shutdown"]
 )

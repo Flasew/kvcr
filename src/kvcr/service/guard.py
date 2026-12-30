@@ -26,7 +26,12 @@ from ..config import (
     LocalDramOptions,
     RemoteFWDramOptions,
 )
-from ..runtime.control_channels import KVCRServiceError, ZmqPeerControlChannel
+from ..runtime.control_channels import (
+    InstanceEndpoint,
+    KVCRServiceError,
+    ShardChannel,
+    ZmqPeerControlChannel,
+)
 from ..runtime.core import _BlockRecord, _KVCRCore
 from ..types import BlockKey, PoolBlockLayouts
 from .memory import (
@@ -372,6 +377,7 @@ class _Guard:
         *,
         compatibility_digest: str,
         guard_index: int = 0,
+        instance: InstanceEndpoint | None = None,
         pool_sizes_bytes: tuple[int, ...],
         owner: _KVCRPoolOwner | None = None,
         refusing: Callable[[], bool] = lambda: False,
@@ -382,6 +388,7 @@ class _Guard:
             _MIN_HEARTBEAT_TIMEOUT_SECONDS <= heartbeat_timeout_seconds < float("inf")
         ):
             raise ValueError("KVCR Guard heartbeat timeout must be at least 1 s")
+        self._instance = instance
         self._spec = spec
         self._guard_index = guard_index
         # Owned here, not by the registry: one thread owns one pool group, so a
@@ -436,7 +443,7 @@ class _Guard:
 
     @property
     def dead_incarnations(self) -> tuple[str, ...]:
-        """Snapshot confirmed deaths for a replacement primary's claim."""
+        """Snapshot sources fenced by process death or quiescent shutdown."""
         with self._phase_lock:
             return tuple(sorted(self._dead_incarnations))
 
@@ -448,6 +455,9 @@ class _Guard:
         # Attaching is not thread-affine; done here so a failure surfaces
         # directly, with nothing to tear down.
         self._recovery.prepare()
+        # Reserve each rank's peer port before accepting claims.
+        if self._instance is not None:
+            self._pool_lease.bind(self._instance.private_address(self._guard_index))
         self._thread.start()
 
     def claim(
@@ -477,7 +487,7 @@ class _Guard:
             self._last_heartbeat = time.monotonic()
 
     def abort_grant(self, lease: "_Lease") -> None:
-        """Roll back a lease its claimant declared it never served.
+        """Roll back a claim that failed during startup.
         Sent only after the claimant stopped local access, so a stood-down
         serving Guard may resume; otherwise an ordinary release.
         """
@@ -630,13 +640,17 @@ class _Guard:
                 self._observe_holder()
                 draining = self._poll()
                 continue
+            retiring = None
             if command.operation in ("release", "abort"):
                 with self._phase_lock:
-                    current = self._pool_lease.current is command.args[0]
+                    lease = command.args[0]
+                    current = self._pool_lease.current is lease
                     if current:
                         # A promotion in flight owns the reservation, so _end_lease
                         # queued this command without taking one.
                         self._reserved = _Phase.RELEASING
+                        if self._instance is not None:
+                            retiring = lease.incarnation
                 if not current:
                     command.future.set_result(None)
                     continue
@@ -651,6 +665,10 @@ class _Guard:
                 command.future.set_exception(error)
             else:
                 with self._phase_lock:
+                    # Even a failed startup can serve peers before rollback.
+                    # Publish retirement only after the lease ends successfully.
+                    if retiring:
+                        self._dead_incarnations.add(retiring)
                     self._reserved = None
                 command.future.set_result(result)
             if command.operation == "close":
@@ -776,7 +794,12 @@ class _Guard:
             # from_shared_listener detaches its argument; give it a duplicate.
             duplicate = socket.socket(fileno=os.dup(listener.fileno()))
             try:
-                control = ZmqPeerControlChannel.from_shared_listener(duplicate)
+                if self._instance:
+                    control = ShardChannel(self._instance, self._guard_index)
+                    control.adopt_listener(duplicate.fileno())
+                    duplicate.detach()
+                else:
+                    control = ZmqPeerControlChannel.from_shared_listener(duplicate)
             except BaseException:
                 duplicate.close()
                 raise
@@ -832,10 +855,7 @@ class _Guard:
             self._phase = _Phase.IDLE
 
     def _abort(self, lease: "_Lease") -> None:
-        """Undo a grant its claimant declared unserved: resume, or release.
-        Resume is safe: the claimant stopped local access for good, the mirror
-        holds the handback, the journal is reset -- promotion serves it back.
-        """
+        """Resume a displaced Guard, replaying any writes made during startup."""
         if self._resumable and not self._serving and self._recovery.mirror is not None:
             try:
                 self._promote_for(lease)
@@ -1101,6 +1121,11 @@ class _Guard:
             raise RecoveryMirrorError("a serving Guard has no state to hand back")
         self._log_promotion_stage("handback_start")
         core.close()
+        if self._instance is not None:
+            # A peer can still probe this Guard's writes after handback.
+            incarnation = core._remote_fw_dram._dangling_ops.incarnation
+            with self._phase_lock:
+                self._dead_incarnations.add(incarnation)
         self._log_promotion_stage("core_closed")
         self._recovery.hand_back(core._block_record_map)
         self._log_promotion_stage("handback_done")

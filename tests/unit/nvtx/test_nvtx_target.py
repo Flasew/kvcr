@@ -361,7 +361,7 @@ def test_public_mixed_delivery_waits_for_both_branches(
 
 def test_timeout_quarantine_and_late_quiescence_have_distinct_events(recording):
     test_kvcr_remote_target.test_kvcr_deliver_timeout_probes_source_before_finishing(
-        False
+        False, shard=False
     )
     for name in ("target.cancel_requested", "target.quarantined", "target.quiesced"):
         assert len(payloads(recording, name)) == 1

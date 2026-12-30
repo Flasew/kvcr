@@ -22,8 +22,11 @@ from types import FrameType
 from typing import Any
 from urllib.parse import urlsplit
 
+import msgspec
+
 from ..runtime.control_channels import (
     FramedConnection,
+    InstanceEndpoint,
     KVCRGuardProtocolError,
     KVCRMsgFramingError,
     KVCRServiceError,
@@ -54,6 +57,7 @@ from .protocol import (
     _Heartbeat,
     _PoolDescriptor,
     _Released,
+    _Retired,
     _TierConfig,
 )
 
@@ -86,11 +90,13 @@ class _PoolRegistry:
         compatibility_digest: str,
         heartbeat_timeout_seconds: float | None = None,
         startup_timeout_seconds: int | None = None,
+        instance: InstanceEndpoint | None = None,
     ) -> None:
         self._pool_dir = Path(pool_dir).resolve()
         if not self._pool_dir.is_dir():
             raise ValueError(f"KVCR pool directory does not exist: {self._pool_dir}")
         self._guard_count = guard_count
+        self.shard_layout = instance.shard_layout if instance else None
         self._guards: dict[int, _Guard] = {}
         self._refusing = threading.Event()
         # Stand-in until the owning server takes over; only it can stop the service.
@@ -115,6 +121,7 @@ class _PoolRegistry:
                         functools.partial(self._guard_failed, rank),
                         compatibility_digest=compatibility_digest,
                         guard_index=rank,
+                        instance=instance,
                         pool_sizes_bytes=pool_sizes_bytes,
                         owner=owner,
                         refusing=self._refusing.is_set,
@@ -223,7 +230,7 @@ class _PoolRegistry:
         self._guard(guard_index).heartbeat(lease)
 
     def abort_grant(self, guard_index: int, lease: "_Lease") -> None:
-        """Take back a grant its claimant declared it never served."""
+        """Take back a grant when the claimant cannot finish startup."""
         self._guard(guard_index).abort_grant(lease)
 
     def refuse_claims(self) -> None:
@@ -350,12 +357,15 @@ class _RequestHandler(socketserver.BaseRequestHandler):
 
         guard_index, listener_fd, lease = grant
         try:
+            response = self._prepare_grant(request, response)
             pool_fd = _open_pool_fd(response.spec)
-        except Exception:  # noqa: BLE001 - nothing sent yet: take the grant back
-            logger.exception("KVCR could not open the pool for a claimant")
+        except Exception as error:  # noqa: BLE001 - no pool sent yet
+            logger.exception("KVCR could not prepare a pool grant")
             os.close(listener_fd)
-            self._release_or_fail(guard_index, lease, activated=False)
-            self._send_error(KVCRServiceError("KVCR could not open the pool"))
+            if self._release_or_fail(guard_index, lease, activated=False):
+                if not isinstance(error, KVCRMsgFramingError):
+                    error = KVCRServiceError("KVCR could not prepare the pool grant")
+                self._send_error(error)
             return
         try:
             # No timeout: a held connection must wait as long as the lease lives.
@@ -375,6 +385,30 @@ class _RequestHandler(socketserver.BaseRequestHandler):
                 with contextlib.suppress(OSError):
                     os.close(file_descriptor)
         self._await_release(guard_index, lease)
+
+    def _prepare_grant(self, request: _Claim, grant: _Granted) -> _Granted:
+        """Check framing while it is still safe to roll back without a release."""
+        try:
+            FramedConnection._encode_frame(grant)
+            return grant
+        except KVCRMsgFramingError:
+            if not request.accept_retired_batches or not grant.dead_incarnations:
+                raise
+        final = msgspec.structs.replace(grant, dead_incarnations=())
+        FramedConnection._encode_frame(final)
+        self._send_retired(grant.dead_incarnations)
+        return final
+
+    def _send_retired(self, identities: tuple[str, ...]) -> None:
+        """Split only frames that exceed the byte limit. Writer IDs vary in size."""
+        try:
+            self.channel.send(_Retired(identities))
+        except KVCRMsgFramingError:
+            middle = len(identities) // 2
+            if not middle:
+                raise
+            self._send_retired(identities[:middle])
+            self._send_retired(identities[middle:])
 
     def _await_release(self, guard_index: int, lease: "_Lease") -> None:
         """Keep the lease alive with heartbeats until its release.
@@ -405,8 +439,6 @@ class _RequestHandler(socketserver.BaseRequestHandler):
             if activated:
                 self.server.registry.release(guard_index, lease)
             else:
-                # The claimant declared it never served this lease; the Guard
-                # it stood down may resume serving.
                 self.server.registry.abort_grant(guard_index, lease)
         except KVCRServiceError as error:
             # Registry closing: claimant learns the release did not commit; not fatal.
@@ -471,6 +503,8 @@ class _ThreadingUnixServer(
             raise KVCRServiceError(
                 "KVCR compatibility digest does not match the service"
             )
+        if request.tier_config.rank_layout != self.registry.shard_layout:
+            raise KVCRServiceError("KVCR Guard rank layout does not match the service")
         liveness.incarnation = request.incarnation
         # Retain the Guard across a concurrent close; claim validates the request.
         guard = self.registry._guards.get(request.guard_index)
@@ -539,6 +573,7 @@ class _KVCRService:
         journal_bytes: int = _DEFAULT_JOURNAL_BYTES,
         heartbeat_timeout_seconds: float | None = None,
         startup_timeout_seconds: int | None = None,
+        instance: InstanceEndpoint | None = None,
     ) -> None:
         try:
             probe_pidfd = os.pidfd_open(os.getpid())
@@ -547,6 +582,8 @@ class _KVCRService:
                 "KVCR-Service requires pidfd_open (Linux 5.3+)"
             ) from error
         os.close(probe_pidfd)
+        if instance is not None and instance.guard_count != guard_count:
+            raise ValueError("Guard count does not match endpoint")
         self.socket_path = Path(socket_path).resolve()
         if not self.socket_path.parent.is_dir():
             raise ValueError(
@@ -563,6 +600,7 @@ class _KVCRService:
             compatibility_digest,
             heartbeat_timeout_seconds,
             startup_timeout_seconds,
+            instance=instance,
         )
         try:
             self._server = _ThreadingUnixServer(
@@ -718,6 +756,16 @@ def _parse_pool_sizes_gb(value: str) -> tuple[int, ...]:
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse and validate the service's command line."""
     parser = argparse.ArgumentParser()
+    parser.add_argument("--instance-host", help="Peer control IPv4 address")
+    parser.add_argument("--instance-port", type=int, help="First rank port (17771)")
+    parser.add_argument("--private-base", type=int, help="Legacy reserved range")
+    parser.add_argument("--rank-local", action="store_true", help="One slice per Guard")
+    parser.add_argument(
+        "--rank-ports",
+        action="store_true",
+        default=os.getenv("KVCR_GUARD_RANK_PORTS") == "1",
+        help="Expose one peer port per Guard",
+    )
     parser.add_argument("--socket-path", required=True)
     parser.add_argument("--pool-dir", required=True)
     parser.add_argument("--guard-count", type=int, required=True)
@@ -760,6 +808,21 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=os.environ.get("KVCR_LOG_LEVEL", "INFO"),
     )
     args = parser.parse_args(argv)
+    args.instance = None
+    port, private = args.instance_port, args.private_base
+    if args.rank_ports:
+        try:
+            args.instance = InstanceEndpoint(
+                args.instance_host,
+                17771 if port is None else port,
+                27771 if private is None else private,
+                args.guard_count,
+                rank_local=args.rank_local,
+            )
+        except ValueError as error:
+            parser.error(str(error))
+    elif args.rank_local or (args.instance_host, port, private) != (None, None, None):
+        parser.error("instance options require --rank-ports")
     if args.guard_count < 1:
         parser.error("--guard-count must be at least 1")
     if args.health_port is not None and not 1 <= args.health_port <= 65535:
@@ -826,6 +889,7 @@ def main() -> None:
                     args.socket_path,
                     args.pool_dir,
                     guard_count=args.guard_count,
+                    instance=args.instance,
                     pool_sizes_bytes=args.pool_sizes_bytes,
                     compatibility_digest=args.compatibility_digest,
                     heartbeat_timeout_seconds=(
