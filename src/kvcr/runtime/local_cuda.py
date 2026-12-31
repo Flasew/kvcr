@@ -2,22 +2,48 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """Optional CUDA 13 copies owned by the progress thread."""
 
+import ctypes
 import logging
 import os
 import time
+import weakref
 from collections.abc import Callable, Collection, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
+from functools import lru_cache
+from itertools import chain
+from operator import itemgetter
 from typing import TYPE_CHECKING, Any
+
+import numpy as np
 
 from ..types import RegionDescriptor
 
 if TYPE_CHECKING:
-    from .progress import _DeliveryRow, _RegionMaps, _TransferRef
+    from .progress import _CompactCopy, _RegionMaps, _TransferRef
+
+_ResolveRegion = Callable[["_TransferRef"], RegionDescriptor]
+_Vector = list[int] | np.ndarray
+_MAX_GEOMETRY_CACHE = 256
+_SLOT_INDEX = itemgetter(1)
 
 logger = logging.getLogger(__name__)
 
-_ResolveRegion = Callable[["_TransferRef"], RegionDescriptor]
+
+@dataclass(slots=True, frozen=True)
+class _CompactGeometry:
+    """Cached registration geometry for one (endpoint, labels) layout."""
+
+    device: int
+    vram_addrs: tuple[int, ...]
+    gpu_bases: np.ndarray
+    gpu_strides: np.ndarray
+    dram_bases: np.ndarray
+    dram_sizes: np.ndarray
+    dram_counts: np.ndarray
+    gpu_min_count: int
+    dram_min_count: int
+    sizes_list: list[int]
 
 
 class _CudaContextUnavailable(RuntimeError):
@@ -33,7 +59,6 @@ class _CudaStream:
     device: int
     handle: Any
     context: Any
-    fast_poll_until: float = 0.0
 
 
 class _CudaCopier:
@@ -51,12 +76,63 @@ class _CudaCopier:
         self._resolve_region = resolve_region
         self._idle: list[list[_CudaStream]] = [[] for _ in range(devices)]
         self._allocation_contexts: dict[int, Any] = {}
+        self._driver_copy = self._load_cu_memcpy_batch()
+        self_ref = weakref.ref(self)
+
+        @lru_cache(maxsize=_MAX_GEOMETRY_CACHE)
+        def _compact_geometry(
+            endpoint: str, labels: tuple[str, ...]
+        ) -> _CompactGeometry | None:
+            copier = self_ref()
+            return (
+                None
+                if copier is None
+                else copier._build_compact_geometry(endpoint, labels)
+            )
+
+        self._compact_geometry = _compact_geometry
         self._registered_pools: list[int] = []
         self._pool_context: Any = None
         self._attrs = runtime.cudaMemcpyAttributes()
         self._attrs.srcAccessOrder = (
             runtime.cudaMemcpySrcAccessOrder.cudaMemcpySrcAccessOrderStream
         )
+
+    def _load_cu_memcpy_batch(self) -> Any | None:
+        """Bind driver cuMemcpyBatchAsync_v2 (CUDA 13 8-arg ABI, no failIdx)."""
+        # TODO: replace ctypes once cuda-bindings 13.5+ NumPy buffer support stabilizes.
+        ptr, size = ctypes.c_void_p, ctypes.c_size_t
+        if ctypes.sizeof(ptr) != 8 or ctypes.sizeof(size) != 8:
+            return None
+        driver = self._driver
+        try:
+            cuda_ver = driver.CUDA_VERSION
+            if not isinstance(cuda_ver, int) or cuda_ver // 1000 != 13:
+                return None
+            err, drv_ver = driver.cuDriverGetVersion()
+            if err or int(drv_ver) < 13000:
+                return None
+            attrs_cls = (
+                getattr(driver, "CUmemcpyAttributes_v1", None)
+                or driver.CUmemcpyAttributes
+            )
+            dr_attrs = attrs_cls()
+            dr_attrs.srcAccessOrder = (
+                driver.CUmemcpySrcAccessOrder.CU_MEMCPY_SRC_ACCESS_ORDER_STREAM
+            )
+            attrs_ptr = dr_attrs.getPtr()
+            if not isinstance(attrs_ptr, int) or attrs_ptr <= 0:
+                return None
+            fn = ctypes.CDLL("libcuda.so.1").cuMemcpyBatchAsync_v2
+            fn.argtypes = (ptr, ptr, ptr, size, ptr, ctypes.POINTER(size), size, ptr)
+            fn.restype = ctypes.c_int
+        except Exception:
+            return None
+        # Keep the wrapper alive so _ct_attrs_ptr (from getPtr()) stays valid.
+        self._driver_attrs = dr_attrs
+        self._ct_attrs_ptr = attrs_ptr
+        self._ct_attr_idx = size(0)
+        return fn
 
     @classmethod
     def create(
@@ -139,7 +215,7 @@ class _CudaCopier:
         gpu, host = (dst, src) if deliver else (src, dst)
         device = None
         resolved: dict[str, tuple[RegionDescriptor, RegionDescriptor]] = {}
-        gpu_addrs, host_addrs, sizes = [], [], []
+        gpu_addrs, host_addrs, sizes, vram_addrs = [], [], [], []
         for gpu_ref, host_ref in zip(gpu, host):
             label = gpu_ref.label
             if label != host_ref.label or not gpu_ref.framework or host_ref.framework:
@@ -154,6 +230,7 @@ class _CudaCopier:
                     return None
                 vram, dram = resolved[label] = pair
                 device = vram.device_Id
+                vram_addrs.append(vram.addr)
             else:
                 vram, dram = pair
                 if (
@@ -169,57 +246,102 @@ class _CudaCopier:
             host_addrs.append(dram.addr + host_index * dram.size)
             sizes.append(vram.size)
         return self._finish_batch(
-            device, gpu_addrs, host_addrs, sizes, deliver, resolved.values()
+            device,
+            gpu_addrs,
+            host_addrs,
+            sizes,
+            deliver,
+            vram_addrs,
         )
 
-    def prepare_delivery_batch(
-        self,
-        rows: tuple["_DeliveryRow", ...],
-        host: Sequence["_TransferRef"],
-    ) -> tuple[_CudaStream, list[int], list[int], list[int]] | None:
-        """Build native arrays from the shared, ingress-validated delivery layout."""
-        if not rows or len(host) != len(rows) * len(rows[0].labels):
-            return None
-        first = rows[0]
+    def _build_compact_geometry(
+        self, endpoint: str, labels: tuple[str, ...]
+    ) -> _CompactGeometry | None:
+        from .progress import _TransferRef
+
         device = None
-        geometry = []
-        resolved = []
-        for label, ref in zip(first.labels, host):
-            if label != ref.label or ref.framework:
-                return None
-            pair = self._region_pair(first.ref(label), ref, device)
+        gpu_bases: list[int] = []
+        gpu_strides: list[int] = []
+        dram_bases: list[int] = []
+        dram_sizes: list[int] = []
+        gpu_counts: list[int] = []
+        dram_counts: list[int] = []
+        for label in labels:
+            pair = self._region_pair(
+                _TransferRef(endpoint, 0, label, True),
+                _TransferRef(endpoint, 0, label, False),
+                device,
+            )
             if pair is None:
                 return None
             vram, dram = pair
-            resolved.append(pair)
             device = vram.device_Id
-            geometry.append(
-                (
-                    label,
-                    vram.addr,
-                    vram.stride or vram.size,
-                    dram.addr,
-                    dram.size,
-                    dram.count,
-                )
-            )
-        gpu_addrs, host_addrs = [], []
-        host_refs = iter(host)
-        for row in rows:
-            index = row.index
-            for label, gpu_base, stride, host_base, size, count in geometry:
-                ref = next(host_refs)
-                if label != ref.label or ref.framework:
-                    return None
-                host_index = ref.element_index
-                if type(host_index) is not int or not 0 <= host_index < count:
-                    raise ValueError(
-                        "memory reference element_index is outside its region"
-                    )
-                gpu_addrs.append(gpu_base + index * stride)
-                host_addrs.append(host_base + host_index * size)
-        sizes = [vram.size for vram, _ in resolved] * len(rows)
-        return self._finish_batch(device, gpu_addrs, host_addrs, sizes, True, resolved)
+            gpu_bases.append(vram.addr)
+            gpu_strides.append(vram.stride or vram.size)
+            dram_bases.append(dram.addr)
+            dram_sizes.append(dram.size)
+            gpu_counts.append(vram.count)
+            dram_counts.append(dram.count)
+        assert device is not None
+        dram_sizes_arr = np.asarray(dram_sizes, dtype=np.uint64)
+        dram_sizes_arr.setflags(write=False)
+        return _CompactGeometry(
+            device=device,
+            vram_addrs=tuple(dict.fromkeys(gpu_bases)),
+            gpu_bases=np.asarray(gpu_bases, dtype=np.uint64),
+            gpu_strides=np.asarray(gpu_strides, dtype=np.uint64),
+            dram_bases=np.asarray(dram_bases, dtype=np.uint64),
+            dram_sizes=dram_sizes_arr,
+            dram_counts=np.asarray(dram_counts, dtype=np.int64),
+            gpu_min_count=min(gpu_counts),
+            dram_min_count=min(dram_counts),
+            sizes_list=dram_sizes,
+        )
+
+    def prepare_compact_batch(
+        self, compact: "_CompactCopy"
+    ) -> tuple[_CudaStream, _Vector, _Vector, _Vector] | None:
+        """Build batch addresses for H2D/D2H from cached region geometry."""
+        k = len(compact.fw_indices)
+        p = len(compact.labels)
+        total = k * p
+        if not total or len(compact.slot_rows) != k:
+            return None
+        geom = self._compact_geometry(compact.endpoint, compact.labels)
+        if geom is None:
+            return None
+        fw_idx = np.fromiter(compact.fw_indices, dtype=np.int64, count=k)
+        dram_2d = np.fromiter(
+            map(_SLOT_INDEX, chain.from_iterable(compact.slot_rows)),
+            dtype=np.int64,
+            count=total,
+        ).reshape(k, p)
+        if int(fw_idx.min()) < 0 or int(fw_idx.max()) >= geom.gpu_min_count:
+            raise ValueError("memory reference element_index is outside its region")
+        if int(dram_2d.min()) < 0 or (
+            int(dram_2d.max()) >= geom.dram_min_count
+            and bool(np.any(dram_2d >= geom.dram_counts))
+        ):
+            raise ValueError("memory reference element_index is outside its region")
+        fw_u = fw_idx.view(np.uint64)[:, None]
+        dram_u = dram_2d.view(np.uint64)
+        gpu_arr = (geom.gpu_bases + fw_u * geom.gpu_strides).ravel()
+        host_arr = (geom.dram_bases + dram_u * geom.dram_sizes).ravel()
+        if self._driver_copy is None:
+            gpu_arr, host_arr = gpu_arr.tolist(), host_arr.tolist()
+            sizes: _Vector = geom.sizes_list * k
+        elif k == 1:
+            sizes = geom.dram_sizes
+        else:
+            sizes = np.full((k, p), geom.dram_sizes, dtype=np.uint64).ravel()
+        return self._finish_batch(
+            geom.device,
+            gpu_arr,
+            host_arr,
+            sizes,
+            compact.deliver,
+            geom.vram_addrs,
+        )
 
     def _region_pair(
         self, gpu: "_TransferRef", host: "_TransferRef", device: int | None
@@ -235,19 +357,19 @@ class _CudaCopier:
     def _finish_batch(
         self,
         device: int | None,
-        gpu_addrs: list[int],
-        host_addrs: list[int],
-        sizes: list[int],
+        gpu_addrs: _Vector,
+        host_addrs: _Vector,
+        sizes: _Vector,
         deliver: bool,
-        resolved: Collection[tuple[RegionDescriptor, RegionDescriptor]],
-    ) -> tuple[_CudaStream, list[int], list[int], list[int]] | None:
+        vram_addrs: Collection[int],
+    ) -> tuple[_CudaStream, _Vector, _Vector, _Vector] | None:
         if device is None or not 0 <= device < len(self._idle):
             return None
         idle = self._idle[device]
         if not idle and not self._create_stream(device):
             return None
-        for vram, _ in resolved:
-            if not self._compatible(vram.addr, idle[-1]):
+        for addr in vram_addrs:
+            if not self._compatible(addr, idle[-1]):
                 return None
         stream = idle.pop()
         if deliver:
@@ -355,22 +477,43 @@ class _CudaCopier:
     def submit(
         self,
         stream: _CudaStream,
-        src: list[int],
-        dst: list[int],
-        sizes: list[int],
+        src: _Vector,
+        dst: _Vector,
+        sizes: _Vector,
         *,
         clock: Callable[[], float],
         deadline: float,
     ) -> bool:
         """Return False if the deadline passed before launch."""
+        native = self._driver_copy is not None and isinstance(src, np.ndarray)
+        if native and not (src.size == dst.size == sizes.size):
+            raise ValueError("mismatched batch descriptor array lengths")
         with self._activate(stream.context):
             if clock() >= deadline:
                 return False
-            (error,) = self._rt.cudaMemcpyBatchAsync(
-                dst, src, sizes, len(sizes), [self._attrs], [0], 1, stream.handle
-            )
+            if native:
+                error = self._driver_copy(
+                    dst.ctypes.data,
+                    src.ctypes.data,
+                    sizes.ctypes.data,
+                    sizes.size,
+                    self._ct_attrs_ptr,
+                    ctypes.byref(self._ct_attr_idx),
+                    1,
+                    int(stream.handle),
+                )
+            else:
+                (error,) = self._rt.cudaMemcpyBatchAsync(
+                    dst, src, sizes, len(sizes), [self._attrs], [0], 1, stream.handle
+                )
         if error:
-            raise RuntimeError(f"cudaMemcpyBatchAsync failed: {error}")
+            api = "cudaMemcpyBatchAsync"
+            if native:
+                api = "cuMemcpyBatchAsync_v2"
+                with suppress(Exception):
+                    res = self._driver.CUresult(error)
+                    error = getattr(res, "name", res)
+            raise RuntimeError(f"{api} failed: {error}")
         return True
 
     def poll(self, stream: _CudaStream) -> bool:
@@ -387,6 +530,7 @@ class _CudaCopier:
         self._idle[stream.device].append(stream)
 
     def close(self) -> None:
+        self._compact_geometry.cache_clear()
         for streams in self._idle:
             while streams:
                 stream = streams.pop()
@@ -394,9 +538,11 @@ class _CudaCopier:
                     with self._activate(stream.context):
                         (error,) = self._rt.cudaStreamDestroy(stream.handle)
                     if error:
-                        logger.warning("cudaStreamDestroy failed: %s", error)
+                        with suppress(Exception):
+                            logger.warning("cudaStreamDestroy failed: %s", error)
                 except Exception:
-                    logger.warning("cudaStreamDestroy failed", exc_info=True)
+                    with suppress(Exception):
+                        logger.warning("cudaStreamDestroy failed", exc_info=True)
 
         if not self._registered_pools:
             return

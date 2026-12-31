@@ -961,10 +961,14 @@ def test_g3_spill_deliver_and_fill_reuse_existing_progress(tmp_path) -> None:
     record = kvcr._core._block_record_map[first]
     assert record.local_dram is not None and record.g3 is not None
     assert [
-        (meta.access_count, meta.last_access)
+        (meta.access_count, meta.last_access, meta.resident_tiers)
         for meta, source in policy.scored
         if meta.block_key == first and source is CacheTier.G3
-    ] == [(0, 0.0), (1, 1.0), (2, 2.0)]
+    ] == [
+        (0, 0.0, {CacheTier.LOCAL_G2, CacheTier.G3}),
+        (1, 1.0, {CacheTier.G3}),
+        (2, 2.0, {CacheTier.LOCAL_G2, CacheTier.G3}),
+    ]
 
     stats = kvcr.get_stats()
     assert isinstance(stats, FakeTelemetryStats)
@@ -1562,10 +1566,14 @@ def test_waiting_g3_fetch_obeys_original_deadline(tmp_path) -> None:
     kvcr._core._clock = lambda: now[0]
     agent.state = "PROC"
     fetch = kvcr.fetch((first,))
+    spill = kvcr._core._g3._active[("g3_store", second)]
+    _wait_until(lambda: spill.transfer_id is not None)
     now[0] = 2.0
 
     result = dict(kvcr.poll_completed())
-    assert fetch in result and not result[fetch][first].success
+    _wait_until(lambda: spill.failure_latched)
+    agent.state = "DONE"
+    assert result[fetch][first].status is OpEntryStatus.TIMEOUT
     _poll_until(kvcr, lambda _: not _has_outstanding_operations(kvcr))
     assert kvcr.query((first,)) == [(QueryStatus.FETCHABLE, CacheTier.G3)]
     assert kvcr.query((second,)) == [(QueryStatus.MISS, None)]

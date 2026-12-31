@@ -467,7 +467,7 @@ def test_service_journal_is_attached_before_primary_start(
         "clear_recovery_snapshot",
         lambda _pool: events.append("clear"),
     )
-    primary_control = Mock()
+    primary_control = Mock(control_rank=1, control_group_size=2)
     primary_control.control_bind_address.return_value = ("127.0.0.1", 5555)
     primary_control.adopt_listener.side_effect = lambda fd: events.append(f"adopt:{fd}")
     g3_config = G3Options(
@@ -499,6 +499,8 @@ def test_service_journal_is_attached_before_primary_start(
         g3_config,
         "REMOTE",
         {"num_threads": "8"},
+        rank=1,
+        group_size=2,
     )
     assert constructor.call_args.args[1].framework_control is primary_control
     assert constructor.call_args.args[2].g3 is g3_config
@@ -1037,11 +1039,17 @@ def test_close_preserves_backends_when_progress_is_not_quiescent(
     )
     monkeypatch.setattr(core, "_progress", _StubProgress(error, quiescent=False))
 
+    kvcr._pool_hold = hold = Mock()
     expected = str(error) if error is not None else "not quiescent"
     for _ in range(2):
         with pytest.raises(RuntimeError, match=expected):
             kvcr.close()
     assert cleaned == []
+    hold.release.assert_not_called()
+
+    monkeypatch.setattr(core, "_progress", _StubProgress(None, quiescent=True))
+    kvcr.close()
+    hold.release.assert_called_once_with()
 
 
 def test_block_record_holds_no_set_while_no_operation_is_in_flight() -> None:
@@ -1156,7 +1164,8 @@ def test_named_reference_validation_and_address_reporting():
         "VRAM",
         3,
     )
-    assert core._descriptor_bytes([internal, internal]) == 32
+    refs = [internal, internal]
+    assert core._descriptor_bytes(refs) == core._descriptor_bytes(iter(refs)) == 32
     with pytest.raises(ValueError, match="element_index"):
         kvcr.deliver(
             {

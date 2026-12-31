@@ -78,21 +78,23 @@ def listening_socket(port: int = 0) -> Iterator[socket.socket]:
         yield listener
 
 
-def free_port() -> int:
-    """A port this suite can bind now and still find free in a moment."""
+def free_port(*, count: int = 1) -> int:
+    """Base of a consecutive range of ports this suite can bind."""
     ceiling = _ephemeral_floor() - 1
     floor = max(1024, ceiling // 2)
     for _ in range(50):
-        port = random.randint(floor, ceiling)
+        port = random.randint(floor, ceiling - count + 1)
+        ports = range(port, port + count)
         # Picking a port can repeat; a test that asks twice must not get one twice.
-        if port in _HANDED_OUT:
+        if not _HANDED_OUT.isdisjoint(ports):
             continue
-        with socket.socket() as probe:
-            try:
-                probe.bind(("127.0.0.1", port))
-            except OSError:
-                continue
-        _HANDED_OUT.add(port)
+        try:
+            for candidate in ports:
+                with socket.socket() as probe:
+                    probe.bind(("127.0.0.1", candidate))
+        except OSError:
+            continue
+        _HANDED_OUT.update(ports)
         return port
     raise RuntimeError(f"no free port in [{floor}, {ceiling}]")
 
@@ -351,6 +353,7 @@ class FakeNixlAgent:
         def selected(handle, indices):
             result = []
             for index in indices:
+                index = int(index)
                 for addr, size, device, stride, count in handle[1]:
                     if 0 <= index < count:
                         result.append((addr + index * stride, size, device))
@@ -593,6 +596,7 @@ def _new_kvcr(
     capacity_needed_callback=None,
     policy=None,
     on_resilience_event=None,
+    stats_factory=FakeTelemetryStats,
 ) -> KVCR:
     config = msgspec.structs.replace(
         config
@@ -618,7 +622,7 @@ def _new_kvcr(
                 capacity_needed_callback=capacity_needed_callback,
                 policy=policy,
                 on_resilience_event=on_resilience_event,
-                stats_factory=(FakeTelemetryStats if config.enable_telemetry else None),
+                stats_factory=stats_factory if config.enable_telemetry else None,
             ),
             KVCRBackendConfigs(
                 framework_regions=(

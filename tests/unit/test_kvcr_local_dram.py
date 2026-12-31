@@ -8,6 +8,7 @@ import hashlib
 import heapq
 import logging
 from contextlib import closing, suppress
+from itertools import count
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -186,17 +187,20 @@ def test_local_deposit_deduplicates_and_evicts_fifo(monkeypatch, caplog, history
         assert {r["event"] for r in records} >= {"ready", "inventory_accepted"}
 
 
-def test_completed_deposit_reuses_destination_descriptors(monkeypatch):
+@pytest.mark.parametrize("declared", [True, False])
+def test_completed_deposit_reuses_destination_descriptors(monkeypatch, declared):
     payload = b"a" * 8 + b"b" * 8 + b"c" * 8 + b"d" * 8 + b"e" * 8 + b"f" * 8
     primary = ctypes.create_string_buffer(payload, len(payload))
     local = ctypes.create_string_buffer(len(payload))
     agent = FakeNixlAgent()
     agent.state = "DONE"
+    policy = _RecordingFIFOPolicy()
     kvcr = _new_kvcr(
         agent,
         FakePrimaryPinning(),
         FakeBytesControl(),
         KVCRConfig(nixl_agent_name="target", pool_layouts=[("", 8)]),
+        policy=policy,
         local_dram=LocalDramOptions([("", ctypes.addressof(local), len(local))]),
         framework_regions=[_buffer_region(primary, 8, ":*")],
     )
@@ -217,7 +221,7 @@ def test_completed_deposit_reuses_destination_descriptors(monkeypatch):
 
     submit = Mock(wraps=kvcr._core._progress.submit)
     monkeypatch.setattr(kvcr._core._progress, "submit", submit)
-    deposit = kvcr.deposit(blocks, expected_layout=layout)
+    deposit = kvcr.deposit(blocks, expected_layout=layout if declared else None)
     copy = submit.call_args.args[0]
     assert dict(_poll_until(kvcr, bool))[deposit] == expected
     residency = kvcr._core._block_record_map[keys[1]].local_dram
@@ -225,10 +229,28 @@ def test_completed_deposit_reuses_destination_descriptors(monkeypatch):
         ref is dst
         for ref, dst in zip(residency.refs, copy.dst_descriptors[3:], strict=True)
     )
+    repeated = kvcr.deposit(invalid)
+    assert dict(kvcr.poll_completed())[repeated] == _op_entries(
+        {keys[0]: True, keys[1]: False}
+    )
     primary.raw = b"\0" * len(payload)
+    if not declared:
+        # Same request order, different stored orders.
+        blocks[keys[0]].reverse()
+    policy.scored.clear()
     delivery = kvcr.deliver(blocks)
     assert dict(_poll_until(kvcr, bool))[delivery] == expected
     assert primary.raw == payload
+
+    primary.raw = b"\0" * len(payload)
+    partial = kvcr.deliver({keys[1]: blocks[keys[1]][1:]})
+    assert dict(_poll_until(kvcr, bool))[partial][keys[1]].success
+    assert primary.raw == b"\0" * 32 + b"e" * 8 + b"f" * 8
+    assert [(meta.block_key, meta.access_count) for meta, _ in policy.scored] == [
+        (keys[0], 1),
+        (keys[1], 1),
+        (keys[1], 2),
+    ]
 
 
 def test_parallel_deposits_preserve_committed_pieces_and_claims(monkeypatch) -> None:
@@ -261,7 +283,10 @@ def test_parallel_deposits_preserve_committed_pieces_and_claims(monkeypatch) -> 
     assert kvcr.poll_completed() == []
     dram_pools = kvcr._core._local_dram._pools
     assert dram_pools.telemetry_state()["local_g2_allocated_slots"] == 3
-    assert kvcr.query([key]) == [(QueryStatus.FETCHING, CacheTier.LOCAL_G2)]
+    fetching = [(QueryStatus.FETCHING, CacheTier.LOCAL_G2)]
+    assert kvcr.query([key]) == fetching
+    assert kvcr.query([key], expected_layout=layout[:2]) == fetching
+    assert kvcr.query([key], expected_layout=layout) == [(QueryStatus.MISS, None)]
 
     # b finishes while a is still copying; the duplicate reuses b without a DMA.
     states[agent.transfers[1]] = "DONE"
@@ -308,6 +333,10 @@ def test_parallel_deposits_preserve_committed_pieces_and_claims(monkeypatch) -> 
     recovered = mirror.take_records()[key].local_dram
     assert recovered.slots == tuple(zip(layout, range(3)))
     assert recovered.key_layout == tuple(layout)
+    assert kvcr.query([key]) == [(QueryStatus.HIT, CacheTier.LOCAL_G2)]
+    assert kvcr.query([key], expected_layout=layout) == [
+        (QueryStatus.HIT, CacheTier.LOCAL_G2)
+    ]
     assert not recovered.pending_labels
     published = journal.publish.call_count
     states[agent.transfers[0]] = "ERR"
@@ -367,6 +396,9 @@ def test_failed_labelled_deposit_keeps_previous_parts(monkeypatch, timeout) -> N
             _wait_until(lambda: len(agent.transfers) == 2)
             now = 5.0
         assert not dict(_poll_until(kvcr, bool))[failed][key].success
+        assert kvcr.query([key], expected_layout=["swa:b"]) == [
+            (QueryStatus.MISS, None)
+        ]
         if timeout:
             assert agent.transfers[-1] not in agent.released_xfers
             assert dram_pools.telemetry_state()["local_g2_free_slots"] == 1
@@ -394,12 +426,17 @@ def test_local_reads_wait_for_later_piece_and_release_claims(monkeypatch, case):
     kvcr._core._clock = lambda: now
     key = BlockKey(b"partial")
     pieces = [_mem_descriptor(0, "swa:a"), _mem_descriptor(1, "swa:b")]
-    first = kvcr.deposit({key: pieces[:1]}, expected_layout=["swa:a", "swa:b"])
+    layout = ["swa:a", "swa:b"]
+    first = kvcr.deposit({key: pieces[:1]}, expected_layout=layout)
     assert dict(_poll_until(kvcr, bool))[first][key].success
     initial_transfers = len(agent.transfers)
     dram_pools = kvcr._core._local_dram._pools
     assert dram_pools.telemetry_state()["local_g2_evictable_slots"] == 0
     assert kvcr.query([key]) == [(QueryStatus.HIT, CacheTier.LOCAL_G2)]
+    assert kvcr.query([key], expected_layout=layout) == [(QueryStatus.MISS, None)]
+    assert kvcr.query([key], expected_layout=layout[:1]) == [
+        (QueryStatus.HIT, CacheTier.LOCAL_G2)
+    ]
     other = BlockKey(b"other")
     blocked = kvcr.deposit({other: pieces})
     assert not dict(_poll_until(kvcr, bool))[blocked][other].success
@@ -407,12 +444,15 @@ def test_local_reads_wait_for_later_piece_and_release_claims(monkeypatch, case):
     if case == "pending":
         deposit = kvcr.deposit({key: [_mem_descriptor(1, "swa:b")]})
         _wait_until(lambda: len(agent.transfers) == initial_transfers + 1)
+        assert kvcr.query([key], expected_layout=layout) == [
+            (QueryStatus.FETCHING, CacheTier.LOCAL_G2)
+        ]
     delivery = kvcr.deliver({key: [_mem_descriptor(0, "swa:b")]})
     assert kvcr.poll_completed() == []
     assert len(agent.transfers) == initial_transfers + int(case == "pending")
     assert source.raw[8:16] == b"a" * 8
     assert dram_pools.telemetry_state()["local_g2_evictable_slots"] == 0
-    fetch = kvcr.fetch([key], expected_layout=["swa:a", "swa:b"])
+    fetch = kvcr.fetch([key], expected_layout=layout)
     subset = kvcr.fetch([key], expected_layout=["!swa:a", "swa:b"])
     assert kvcr.poll_completed() == []
     kvcr._core._key_adapter = SimpleNamespace(
@@ -436,6 +476,9 @@ def test_local_reads_wait_for_later_piece_and_release_claims(monkeypatch, case):
         agent.state = "DONE"
     completed = dict(_poll_until(kvcr, lambda done: len(done) == 4))
     assert completed[deposit][key].success and completed[delivery][key].success
+    assert kvcr.query([key], expected_layout=layout[::-1]) == [
+        (QueryStatus.HIT, CacheTier.LOCAL_G2)
+    ]
     assert source.raw[8:16] == b"b" * 8
     for handle, expected in ((fetch, pieces), (subset, pieces[1:])):
         result = completed[handle][key]
@@ -552,7 +595,7 @@ def test_multi_pool_residency_moves_and_evicts_as_one_key(labeled, monkeypatch) 
     _wait_until(lambda: bool(agent.transfers))
     local_dram = kvcr._core._local_dram
     residency = kvcr._core._block_record_map[first].local_dram
-    assert local_dram._pools._size_bytes(residency) == 32
+    assert residency.size_bytes == 32
     pool_counts = residency.pool_counts
     assert dict(pool_counts) == {"full": 1, "swa": 2}
     duplicate = kvcr.deposit({first: descriptors})
@@ -624,13 +667,14 @@ def test_multi_pool_residency_moves_and_evicts_as_one_key(labeled, monkeypatch) 
         assert source.raw == payload  # Repeated pools retain their original order.
         kvcr.release([result.release_handle])
     assert dram_pools.telemetry_state()["local_g2_evictable_slots"] == 3
+    assert not gc.is_tracked(residency.refs)
 
     source.raw = b"\x00" * len(source)
     matching = kvcr.deliver({first: descriptors})
     assert dict(_poll_until(kvcr, bool))[matching][first].success
     assert source.raw == payload
     assert make_ref.call_count == 3  # The full copy reuses those earlier parts.
-    assert not gc.is_tracked(residency.refs)
+    assert residency.refs is dram_pools.source_refs(residency, slice(None))
     operation = kvcr.deposit({second: descriptors})
     _poll_until(kvcr, lambda done: operation in dict(done))
     assert kvcr.query((first, second)) == [
@@ -831,7 +875,7 @@ def test_group_allocation_follows_pools_a_callback_changes(
     kvcr.release(claims)  # A claim on s1 is still valid.
     swa_held = sum(key not in evicted for key in (s1, s2, grouped))
     full_held = sum(key not in evicted for key in (f1, grouped))
-    assert dict(+dram._evictable_slots) == {"full": full_held, "swa": swa_held}
+    assert dram._evictable_slots == {"full": full_held, "swa": swa_held}
     assert dram._capacity_eviction_key is None
     assert [len(dram._free_slots[name]) for name in ("full", "swa")] == [0, 0]
 
@@ -905,7 +949,7 @@ def test_eviction_queue_merges_pool_heaps_in_score_order() -> None:
         (b"g_a", 0.0, full | swa),
         (b"f_b", 1.0, full),
     ):
-        # A fresh set per call, as _make_evictable builds one for every insert.
+        # Distinct layouts can use the same pools.
         assert queue.insert(BlockKey(name), score, frozenset(list(pools)))
     # Keys in one heap share its entry rather than each keeping a pool set.
     assert queue._partition[b"f_a"] is queue._partition[b"f_b"]
@@ -964,16 +1008,17 @@ def test_lru_float_score_uses_small_tail_first_bias() -> None:
 
 
 @pytest.mark.parametrize(
-    ("policy", "use_current_time", "keep_claim", "evicted_index"),
-    # use_current_time: None skips alignment; False uses newest access; True uses now.
+    ("policy", "alignment", "keep_claim", "evicted_index"),
     [
         (FIFOPolicy(), None, False, 1),
         (LRUPolicy(), None, False, 0),
         (None, None, False, 0),
-        (None, False, False, 1),
-        (None, True, False, 2),
-        (None, False, True, 0),
-        (FIFOPolicy(), False, False, 1),
+        (None, "latest", False, 1),
+        (None, "now", False, 2),
+        (None, "deliver", False, 1),
+        (None, "fetch", False, 1),
+        (None, "latest", True, 0),
+        (FIFOPolicy(), "latest", False, 1),
     ],
     ids=[
         "fifo",
@@ -981,13 +1026,15 @@ def test_lru_float_score_uses_small_tail_first_bias() -> None:
         "default-lru",
         "aligned",
         "current-time",
+        "aligned-delivery",
+        "aligned-fetch",
         "claimed",
         "aligned-fifo",
     ],
 )
 def test_builtin_policy_eviction_order(
     policy: FIFOPolicy | None,
-    use_current_time: bool | None,
+    alignment: str | None,
     keep_claim: bool,
     evicted_index: int,
 ) -> None:
@@ -1023,8 +1070,21 @@ def test_builtin_policy_eviction_order(
     kvcr.deposit({keys[2]: [_mem_descriptor(2)]})
     _poll_until(kvcr, bool)
     now = 4.0
-    if use_current_time is not None:
-        kvcr.align_sequence(keys[:2], use_current_time=use_current_time)
+    if alignment is not None:
+        kvcr.align_sequence(keys[:2], use_current_time=alignment != "latest")
+    if alignment in ("deliver", "fetch"):
+        # Equal recency evicts k1. Per-key timestamps evict k0, no refresh evicts k2.
+        kvcr._core._clock = count(now, 1e-6).__next__
+    if alignment == "deliver":
+        blocks = {key: [_mem_descriptor(i)] for i, key in enumerate(keys[:3])}
+        delivery = kvcr.deliver(blocks)
+        expected = _op_entries(dict.fromkeys(blocks, True))
+        assert _poll_until(kvcr, bool) == [(delivery, expected)]
+    elif alignment == "fetch":
+        fetch = kvcr.fetch(keys[:3])
+        results = dict(kvcr.poll_completed())[fetch]
+        claims = [results[key].release_handle for key in keys[:3]]
+        assert kvcr.release(claims) == [(claim, True) for claim in claims]
     kvcr.deposit({keys[3]: [_mem_descriptor(3)]})
     _poll_until(kvcr, bool)
 
@@ -1116,6 +1176,9 @@ def test_source_completions_refresh_lru_before_resuming_capacity_waiters(
     deposit = kvcr.deposit(blocks)
     assert list(kvcr.poll_completed()) == []
     local.retire_sources((retiring,))
+    assert kvcr.query([retiring], expected_layout=[""]) == [
+        (QueryStatus.HIT, CacheTier.LOCAL_G2)
+    ]
     if completion_order == "spill_first":
         local.release_sources((retiring,))
         kvcr.align_sequence([retiring])
@@ -1177,8 +1240,10 @@ def test_align_sequence_updates_policy_and_journal(
     )
     records = _g2_recovered(first=0, last=1)
     first, last = records
-    records[first].last_access = 3.0 if access_first else None
-    records[first].access_count = int(access_first)
+    if access_first:
+        # A newer peer read can be recorded while an older batch releases claims.
+        records[first].note_access(3.0)
+        records[first].note_access(2.0)
     install_recovery_records(kvcr._core, records)
     missing = BlockKey(b"missing")
     filling = BlockKey(b"filling")
@@ -1204,7 +1269,7 @@ def test_align_sequence_updates_policy_and_journal(
         (meta.block_key, meta.position, meta.last_access, meta.access_count)
         for meta in blocks
     ] == [
-        (first, 1, expected_time, int(access_first)),
+        (first, 1, expected_time, 2 if access_first else 0),
         (last, 3, expected_time, 0),
     ]
     assert set(kvcr._core._block_record_map) == {first, last, filling}
@@ -1744,10 +1809,10 @@ def test_a_recovered_pool_deposits_into_free_rows_then_evicts_to_admit_more() ->
         [(":first", 2)], _LocalDramState.READY, key_layout=(":first", "!peer:other")
     )
     residency = records[BlockKey(b"first")].local_dram
-    residency._cached_size = 8  # Cached with a different pool size.
+    residency.size_bytes = 8  # Recovered from a core with a different pool size.
     install_recovery_records(kvcr._core, records)
     assert residency.indices_by_label == {":first": 0}
-    assert local_dram._pools._size_bytes(residency) == 16
+    assert residency.size_bytes == 16
 
     fresh = (BlockKey(b"fresh0"), BlockKey(b"fresh1"))
     operation = kvcr.deposit(

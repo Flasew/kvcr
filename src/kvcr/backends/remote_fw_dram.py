@@ -14,15 +14,15 @@ Source: start_write -> local claim/framework pin -> write -> write_done.
 import logging
 import math
 import time
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
-from itertools import chain
 from typing import TYPE_CHECKING, Any, cast
 
 import msgspec
 
 from .. import _nvtx
 from ..config import RemoteFWDramOptions
+from ..hints.hint_types import _HintFrame
 from ..runtime.core import (
     DURATION_METRIC,
     TRANSFER_BYTES_METRIC,
@@ -34,6 +34,9 @@ from ..runtime.progress import (
     _LAYOUT_MISMATCH_RESULT,
     _NOT_RESIDENT_RESULT,
     _SUCCESS_RESULT,
+    _DeliveryBatch,
+    _DeliveryRow,
+    _Destinations,
     _KVCRProgress,
     _OpId,
     _RegionMaps,
@@ -60,6 +63,7 @@ from .remote_ops import (
     _NvtxState,
     _outcome,
     _PeerMessage,
+    _select_destinations,
     _SourceWriteOp,
     _SourceWriteState,
     _StartWrite,
@@ -176,14 +180,15 @@ class _RemoteFWDram:
         self._pending_local_sources: list[tuple[_SourceWriteOp, tuple[str, ...]]] = []
         self._progress_outbound: list[object] = []
         self._progress_metrics: list[tuple[str, str, int | float, tuple[str, ...]]] = []
-        self._telemetry_enabled = kvcr.config.enable_telemetry
+        self._telemetry_enabled = kvcr._stats is not None
         self._remote_agents_by_target: dict[str, tuple[bytes, str, _RegionMaps]] = {}
         # Bumped whenever a name's route is replaced: NIXL hands the same
         # handle back for a reused name, so queued operations from the dead
         # generation must be fenced by number, not by handle.
         self._route_generation: dict[str, int] = {}
         self._published_remote_count = 0
-        self._metadata_acked_sources: set[str] = set()
+        # An older source acknowledges metadata without advertising batch support.
+        self._metadata_acked_sources: dict[str, bool] = {}
         self._metadata_retry_after: dict[str, float] = {}
         # When each source last answered this target, pruned once stale.
         self._source_answered_at: dict[str, float] = {}
@@ -361,7 +366,7 @@ class _RemoteFWDram:
 
     def _start_target_pull(
         self,
-        blocks: Mapping[BlockKey, list[_TransferRef]],
+        blocks: Mapping[BlockKey, list[_TransferRef] | _DeliveryRow],
         request_id: str | None,
         deadline: float,
         op_handle: OpHandle,
@@ -422,6 +427,15 @@ class _RemoteFWDram:
                 key_layout = named_source.layout
             else:
                 key_layout = kvcr._block_record_map[keys[0]].local_dram.full_layout
+        first = blocks[keys[0]]
+        destinations: _Destinations
+        if isinstance(first, _DeliveryRow):
+            rows = cast(Mapping[BlockKey, _DeliveryRow], blocks)
+            destinations = _DeliveryBatch(
+                first.endpoint, first.labels, tuple(rows[key].index for key in keys)
+            )
+        else:
+            destinations = tuple(tuple(blocks[key]) for key in keys)
         op = _TargetPullOp(
             state=_TargetPullState.START_WRITE,
             local_fill=local_fill,
@@ -432,7 +446,7 @@ class _RemoteFWDram:
             remote_ctrl_ep=source,
             _backend=self,
             ordered_keys=keys,
-            dst_descriptors=tuple(tuple(blocks[key]) for key in keys),
+            dst_descriptors=destinations,
             # Explicit operations have no request advice to update on completion.
             request_id=request_id if current_hint is not None else None,
             fetch_hint=current_hint if local_fill else None,
@@ -471,7 +485,7 @@ class _RemoteFWDram:
                 op_handle,
                 source,
                 len(keys),
-                kvcr._descriptor_bytes(chain.from_iterable(op.dst_descriptors)),
+                kvcr._batch_descriptor_bytes(op.dst_descriptors),
             )
         try:
             if local_fill:
@@ -513,7 +527,7 @@ class _RemoteFWDram:
     def deliver(
         self,
         op_handle: OpHandle,
-        blocks: Mapping[BlockKey, list[_TransferRef]],
+        blocks: Mapping[BlockKey, list[_TransferRef] | _DeliveryRow],
         request_id: str | None,
         *,
         deadline: float,
@@ -599,8 +613,10 @@ class _RemoteFWDram:
                 self._kvcr._invalidation_handler.submit(
                     item.keys, key_layout=item.key_layout
                 )
-            elif isinstance(item, _KeysToFetch):
-                # A source resolved its hashes; fetch them once outside the lock.
+            elif isinstance(item, (_KeysToFetch, _HintFrame)):
+                # Resolve independent work outside the state lock.
+                if isinstance(item, _HintFrame):
+                    self._control.release_hint(item)
                 self._kvcr._independent_hint_handler.receive(item)
             elif isinstance(item, _TargetLayoutProbeOp):
                 self._finish_layout_probe(item)
@@ -751,7 +767,7 @@ class _RemoteFWDram:
                 if self._source_quiet(item.endpoint, self._kvcr._clock()):
                     # An old ack says nothing about whether the source still
                     # answers; ask again so the answer overlaps scheduling.
-                    self._metadata_acked_sources.discard(item.endpoint)
+                    self._metadata_acked_sources.pop(item.endpoint, None)
                 if (
                     item.endpoint in self._metadata_acked_sources
                     or self._kvcr._clock()
@@ -840,6 +856,10 @@ class _RemoteFWDram:
             return False
         handled = False
         for message, received_at in messages:
+            if isinstance(message, _HintFrame):
+                self._progress_outbound.append(message)
+                handled = True
+                continue
             try:
                 payload = _CONTROL_DECODER.decode(message)
             except msgspec.ValidationError as error:
@@ -907,24 +927,11 @@ class _RemoteFWDram:
             payload.sender_control_endpoint = sender_endpoint
         if not isinstance(payload, (_TargetMetadataAck, _LayoutProbeAck)):
             payload.source_control_endpoint = endpoint
+        # Only these messages can acknowledge metadata. Cleanup probes must
+        # never postpone a new read by resetting its metadata retry timer.
         includes_metadata = (
-            not isinstance(
-                payload,
-                (
-                    _TargetMetadataAck,
-                    _WriteRefused,
-                    _Invalidate,
-                    _KeysToFetch,
-                    _WriteAccepted,
-                    _LayoutProbe,
-                    _LayoutProbeAck,
-                ),
-            )
+            isinstance(payload, (_TargetMetadata, _StartWrite))
             and endpoint not in self._metadata_acked_sources
-            and (
-                isinstance(payload, (_TargetMetadata, _StartWrite))
-                or kvcr._clock() >= self._metadata_retry_after.get(endpoint, 0)
-            )
         )
         if includes_metadata:
             payload.target_agent_metadata = progress.nixl_agent_metadata
@@ -950,18 +957,24 @@ class _RemoteFWDram:
         return True
 
     def _invalidate_control_peer(self, endpoint: str) -> None:
-        self._metadata_acked_sources.discard(endpoint)
+        self._metadata_acked_sources.pop(endpoint, None)
         self._metadata_retry_after.pop(endpoint, None)
 
     def _source_answered(self, endpoint: str | None) -> None:
         if endpoint:
             self._source_answered_at[endpoint] = self._kvcr._clock()
 
-    def _source_quiet(self, endpoint: str, now: float) -> bool:
+    def _source_quiet(
+        self, endpoint: str, now: float, incarnation: str | None = None
+    ) -> bool:
         """Whether ``endpoint`` must answer before a start_write is sent to it."""
         if self._control is None or self._control.endpoint is None:
             # Without a return address of our own, no answer can arrive.
             return False
+        # A refusal may leave a recent reply but no writer identity. Handshake
+        # again before exposing buffers. Legacy peers can ack without an ID.
+        if incarnation is None and endpoint not in self._metadata_acked_sources:
+            return True
         # A metadata exchange counts as current for as long as it would go
         # without a resend.
         return (
@@ -1103,7 +1116,11 @@ class _RemoteFWDram:
                     and op.source_incarnation is None
                 ):
                     op.source_incarnation = incarnation
-        self._metadata_acked_sources.add(source_endpoint)
+        # Prefer the legacy format on conflicting ACKs during a rollback.
+        acked = self._metadata_acked_sources
+        acked[source_endpoint] = payload.supports_delivery_batch and acked.get(
+            source_endpoint, True
+        )
         self._metadata_retry_after.pop(source_endpoint, None)
 
     def _ack_target_metadata(
@@ -1122,6 +1139,7 @@ class _RemoteFWDram:
         response = _TargetMetadataAck(
             sender_control_endpoint=source_control_endpoint,
             op_handle=payload.op_handle if isinstance(payload, _StartWrite) else None,
+            supports_delivery_batch=True,
         )
         if not self._send_control(progress, target_control_endpoint, response):
             # Kept, route and cache both: an operation this start_write queued
@@ -1168,9 +1186,12 @@ class _RemoteFWDram:
         )
         deadline = received_at + remaining_timeout_ms / 1000
         try:
-            fallback_target = (
-                dst_descriptors[0][0].end_point_name if dst_descriptors[0] else None
-            )
+            if isinstance(dst_descriptors, _DeliveryBatch):
+                fallback_target = dst_descriptors.endpoint
+            else:
+                fallback_target = (
+                    dst_descriptors[0][0].end_point_name if dst_descriptors[0] else None
+                )
             target_agent, remote_agent = self._remote_agent(
                 progress, payload, fallback_target=fallback_target
             )
@@ -1246,7 +1267,7 @@ class _RemoteFWDram:
                 len(keys),
                 # Pinless destinations are validated later; don't inspect them.
                 (
-                    self._kvcr._descriptor_bytes(chain.from_iterable(dst_descriptors))
+                    self._kvcr._batch_descriptor_bytes(dst_descriptors)
                     if self._framework_pinning
                     else "unvalidated"
                 ),
@@ -1342,16 +1363,20 @@ class _RemoteFWDram:
         return observed_work
 
     def _validate_destinations(
-        self, target_agent: str, dst_descriptors: Iterable[Any]
+        self, target_agent: str, dst_descriptors: _Destinations
     ) -> None:
         regions = self._remote_agents_by_target[target_agent][2]
+        if isinstance(dst_descriptors, _DeliveryBatch):
+            # Wire decoding enforces nonnegative indices. All rows share labels.
+            last = max(dst_descriptors.element_indices)
+            dst_descriptors = (dst_descriptors.refs_for_element(last),)
         for descriptors in dst_descriptors:
             self._kvcr._validate_descriptors(
                 descriptors, regions=regions, agent_name=target_agent
             )
 
     def _pinless_destinations_valid(
-        self, op_handle: int, target_agent: str, dst_descriptors: Iterable[Any]
+        self, op_handle: int, target_agent: str, dst_descriptors: _Destinations
     ) -> bool:
         """Validate deferred pinless destinations; a bad peer is refused."""
         if self._framework_pinning:
@@ -1399,8 +1424,8 @@ class _RemoteFWDram:
         if selected is False:
             return False
         if source_write.evictions is not None:
-            for i, r, _ in selected:
-                if not r.is_partial_delivery(key_layout, len(dst_descriptors[i])):
+            for i, r, refs in selected:
+                if not r.is_partial_delivery(key_layout, len(refs)):
                     source_write.evictions.setdefault(r.key_layout, []).append(
                         ordered_keys[i]
                     )
@@ -1408,7 +1433,7 @@ class _RemoteFWDram:
         completed_indices = tuple(index for index, _, _ in selected)
         if len(selected) != len(ordered_keys):
             ordered_keys = tuple(ordered_keys[i] for i in completed_indices)
-            dst_descriptors = tuple(dst_descriptors[i] for i in completed_indices)
+            dst_descriptors = _select_destinations(dst_descriptors, completed_indices)
             source_write.keys = frozenset(ordered_keys)
         # Pinless start_write defers validation until readers are claimed: check
         # the claimed subset, or the whole request when nothing was claimed so a

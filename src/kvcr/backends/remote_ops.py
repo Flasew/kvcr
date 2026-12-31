@@ -4,7 +4,8 @@
 
 import logging
 from collections import Counter
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from itertools import chain
@@ -13,10 +14,17 @@ from typing import TYPE_CHECKING, Any
 import msgspec
 
 from .. import _nvtx
-from ..runtime.core import TRANSFER_BLOCKS_METRIC, UNSERVED_BLOCKS_METRIC, logger
+from ..runtime.core import (
+    TRANSFER_BLOCKS_METRIC,
+    TRANSFER_BYTES_METRIC,
+    UNSERVED_BLOCKS_METRIC,
+    logger,
+)
 from ..runtime.progress import (
     _FAILED_RESULT,
     _SUCCESS_RESULT,
+    _DeliveryBatch,
+    _Destinations,
     _KVCRProgress,
     _ProgressOp,
     _RegionMaps,
@@ -42,7 +50,7 @@ class _StartWrite(_PeerMessage, tag="start_write"):
     op_handle: OpHandle
     remaining_timeout_ms: float
     keys: tuple[BlockKey, ...]
-    dst_descriptors: tuple[tuple[_TransferRef, ...], ...]
+    dst_descriptors: _Destinations
     key_layout: tuple[str, ...] = ()
     source_incarnation: str | None = None
     move: bool = False
@@ -81,6 +89,7 @@ class _TargetMetadata(_PeerMessage, tag="target_metadata"):
 
 class _TargetMetadataAck(_PeerMessage, tag="target_metadata_ack"):
     op_handle: OpHandle | None = None
+    supports_delivery_batch: bool = msgspec.field(name="supports_batch", default=False)
 
 
 class _WriteRefused(_PeerMessage, tag="write_refused"):
@@ -135,6 +144,21 @@ _ControlMessage = (
     | _LayoutProbeAck
 )
 _CONTROL_DECODER = msgspec.msgpack.Decoder(_ControlMessage)
+
+
+def _select_destinations(
+    destinations: _Destinations, positions: Sequence[int]
+) -> _Destinations:
+    """Keep the selected rows in the same order as the source claims."""
+    if len(positions) == len(destinations):
+        return destinations
+    if isinstance(destinations, _DeliveryBatch):
+        return _DeliveryBatch(
+            destinations.endpoint,
+            destinations.labels,
+            tuple(destinations.element_indices[i] for i in positions),
+        )
+    return tuple(destinations[i] for i in positions)
 
 
 # Known reasons map identically for whole-write failures and unserved blocks.
@@ -274,7 +298,7 @@ class _TargetPullOp(_RemoteOp):
     _backend: "_RemoteFWDram" = field(repr=False, compare=False)
     # Keys sent to the source; keys also includes remembered misses.
     ordered_keys: tuple[BlockKey, ...] = ()
-    dst_descriptors: tuple[tuple[_TransferRef, ...], ...] = ()
+    dst_descriptors: _Destinations = ()
     request_id: str | None = None
     fetch_hint: "_RequestHint | None" = field(default=None, repr=False, compare=False)
     key_layout: tuple[str, ...] = ()
@@ -284,6 +308,7 @@ class _TargetPullOp(_RemoteOp):
     success: bool = False
     completed_keys: set[BlockKey] = field(default_factory=set)
     probe_sent: bool = False
+    retry_probe_at: float = float("-inf")
     source_incarnation: str | None = None
     uncertain: bool = False
     retried: bool = False
@@ -313,7 +338,7 @@ class _TargetPullOp(_RemoteOp):
             return False, False
         # The source acks only a target_metadata that carries metadata, and an
         # earlier ack may have gone stale before this operation resumed.
-        backend._metadata_acked_sources.discard(endpoint)
+        backend._metadata_acked_sources.pop(endpoint, None)
         if not backend._send_control(progress, endpoint, _TargetMetadata()):
             return None
         return False, True
@@ -349,7 +374,7 @@ class _TargetPullOp(_RemoteOp):
                 )
             else:
                 # A stale ACK from the dead peer may have re-acked the endpoint.
-                backend._metadata_acked_sources.discard(self.remote_ctrl_ep)
+                backend._metadata_acked_sources.pop(self.remote_ctrl_ep, None)
             if now >= self.deadline:
                 if self.awaiting_source:
                     logger.warning(
@@ -377,11 +402,19 @@ class _TargetPullOp(_RemoteOp):
             sent = False
             # start_write lets the source write into the destinations, so a source
             # that may be gone must answer first.
-            if backend._source_quiet(self.remote_ctrl_ep, now):
+            if backend._source_quiet(self.remote_ctrl_ep, now, self.source_incarnation):
                 awaiting = self._await_source(progress, now)
                 if awaiting is not None:
                     return awaiting
             else:
+                destinations = self.dst_descriptors
+                if isinstance(destinations, _DeliveryBatch) and not (
+                    backend._metadata_acked_sources.get(self.remote_ctrl_ep)
+                ):
+                    destinations = tuple(destinations)
+                    now = backend._kvcr._clock()
+                    if now >= self.deadline:
+                        return False, True
                 sent = backend._send_control(
                     progress,
                     self.remote_ctrl_ep,
@@ -390,7 +423,7 @@ class _TargetPullOp(_RemoteOp):
                         remaining_timeout_ms=(self.deadline - now) * 1000,
                         source_incarnation=self.source_incarnation,
                         keys=self.ordered_keys,
-                        dst_descriptors=self.dst_descriptors,
+                        dst_descriptors=destinations,
                         key_layout=self.key_layout if self.local_fill else (),
                         move=self.move,
                         g2_only=self.g2_only,
@@ -452,6 +485,7 @@ class _TargetPullOp(_RemoteOp):
                         ):
                             reason = Reason.DEADLINE
             invalid = type(event.get("success")) is not bool
+            completed_indices: Sequence[int] = ()
             try:
                 if invalid:
                     raise TypeError("invalid success flag")
@@ -459,17 +493,12 @@ class _TargetPullOp(_RemoteOp):
                     completed_indices = _notification_completed_indices(
                         event, len(self.ordered_keys)
                     )
-                    completed_keys = {
-                        self.ordered_keys[index] for index in completed_indices
-                    }
-                else:
-                    completed_keys = set()
             except TypeError:
                 success = False
                 invalid = True
-                completed_keys = set()
                 if trace is not None:
                     reason = Reason.INVALID_NOTIFICATION
+            completed_keys = {self.ordered_keys[i] for i in completed_indices}
             all_completed = success and completed_keys == self.keys
             self.success = success
             self.completed_keys = completed_keys
@@ -489,6 +518,11 @@ class _TargetPullOp(_RemoteOp):
                     else _known_reason(event.get("reason"))
                     or Reason.REMOTE_FAILURE.value
                 )
+                # A stale ACK may advertise batch support after a source rollback.
+                if self.failure_reason == Reason.MALFORMED.value and isinstance(
+                    self.dst_descriptors, _DeliveryBatch
+                ):
+                    backend._invalidate_control_peer(self.remote_ctrl_ep)
             unserved_counts = self._record_unserved(scope)
             # The most common unserved reason labels zero-block completions.
             dominant = (
@@ -496,6 +530,16 @@ class _TargetPullOp(_RemoteOp):
                 if success and unserved_counts
                 else None
             )
+            debug = logger.isEnabledFor(logging.DEBUG)
+            completed_bytes = 0
+            if completed_indices and (
+                backend._telemetry_enabled
+                or debug
+                or (trace is not None and trace.tracer.level == "medium")
+            ):
+                completed_bytes = backend._kvcr._batch_descriptor_bytes(
+                    self.dst_descriptors, completed_indices
+                )
             if trace is not None:
                 if not success and reason is Reason.REMOTE_FAILURE:
                     reason = _nvtx.reason_from_name(self.failure_reason)
@@ -503,13 +547,14 @@ class _TargetPullOp(_RemoteOp):
                         reason = Reason.REMOTE_FAILURE
                 elif success and not all_completed:
                     reason = _nvtx.reason_from_name(dominant)
-                trace.target_result(self, reason)
+                trace.target_result(self, reason, completed_bytes)
             self.state = _TargetPullState.FINISHED
-            if completed_keys:
+            if completed_keys and backend._telemetry_enabled:
                 backend._record_progress_counter(
-                    TRANSFER_BLOCKS_METRIC,
-                    len(completed_keys),
-                    (scope,),
+                    TRANSFER_BLOCKS_METRIC, len(completed_keys), (scope,)
+                )
+                backend._record_progress_counter(
+                    TRANSFER_BYTES_METRIC, completed_bytes, (scope,)
                 )
             result = (
                 "success"
@@ -521,7 +566,7 @@ class _TargetPullOp(_RemoteOp):
                 else _outcome(self.failure_reason)
             )
             backend._record_progress_duration(scope, self.started_at, result)
-            if logger.isEnabledFor(logging.DEBUG):
+            if debug:
                 logger.debug(
                     "KVCR_EVENT target_transfer_completed scope=%s request_id=%s "
                     "op=%d source=%s requested=%d blocks=%d bytes=%d result=%s "
@@ -532,14 +577,7 @@ class _TargetPullOp(_RemoteOp):
                     self.remote_ctrl_ep,
                     len(self.keys),
                     len(completed_keys),
-                    backend._kvcr._descriptor_bytes(
-                        descriptor
-                        for key, descriptors in zip(
-                            self.ordered_keys, self.dst_descriptors
-                        )
-                        if key in completed_keys
-                        for descriptor in descriptors
-                    ),
+                    completed_bytes,
                     result,
                     _format_counts(unserved_counts),
                 )
@@ -548,7 +586,7 @@ class _TargetPullOp(_RemoteOp):
         if self.state is _TargetPullState.QUARANTINED:
             # Retain this tombstone indefinitely until quiescence is proven;
             # elapsed time alone cannot make its destination safe to reuse.
-            return False, backend._dangling_ops.poll_target(progress, self)
+            return False, backend._dangling_ops.poll_target(progress, self, now)
 
         if self.state is _TargetPullState.WAITING_TERMINAL:
             if now >= self.deadline:
@@ -561,7 +599,7 @@ class _TargetPullOp(_RemoteOp):
                         reason=Reason.DEADLINE,
                         retain_cause=True,
                     )
-                backend._dangling_ops.poll_target(progress, self)
+                backend._dangling_ops.poll_target(progress, self, now)
                 backend._record_progress_duration(scope, self.started_at, "timeout")
                 # Quarantine only ever ends in quiescence, so count here.
                 self._record_unserved(scope)
@@ -649,7 +687,7 @@ class _SourceWriteOp(_RemoteOp):
     remote_agent: str
     op_handle: int
     source_keys: tuple[BlockKey, ...]
-    dst_descriptors: tuple[tuple[_TransferRef, ...], ...]
+    dst_descriptors: _Destinations
     _backend: "_RemoteFWDram" = field(repr=False, compare=False)
     src_descriptors: tuple[tuple[_TransferRef, ...], ...] = ()
     # Retain the source restriction across progress retries and owner admission.
@@ -774,7 +812,9 @@ class _SourceWriteOp(_RemoteOp):
                 transfer_id, submitted = progress.submit_transfer(
                     "WRITE",
                     tuple(chain.from_iterable(self.src_descriptors)),
-                    tuple(chain.from_iterable(self.dst_descriptors)),
+                    self.dst_descriptors
+                    if isinstance(self.dst_descriptors, _DeliveryBatch)
+                    else tuple(chain.from_iterable(self.dst_descriptors)),
                     remote_side_agent=self.remote_agent,
                     backend=backend._options.backend,
                     notif_msg=_write_done_notif(
@@ -801,10 +841,12 @@ class _SourceWriteOp(_RemoteOp):
                     "transfer_submit", submit_started_at, result
                 )
                 if not submitted:
-                    logger.warning(
-                        "KVCR start_write submission failed for op=%d",
-                        self.op_handle,
-                    )
+                    # Keep draining the write even if its warning fails.
+                    with suppress(Exception):
+                        logger.warning(
+                            "KVCR start_write submission failed for op=%d",
+                            self.op_handle,
+                        )
                 observed_work = True
             except Exception:
                 logger.warning(
@@ -917,9 +959,7 @@ class _SourceWriteOp(_RemoteOp):
             self.op_id[1],
             self.route[0],
             len(self.source_keys) if self.success else 0,
-            self._backend._kvcr._descriptor_bytes(
-                chain.from_iterable(self.src_descriptors)
-            )
+            self._backend._kvcr._batch_descriptor_bytes(self.src_descriptors)
             if self.success
             else 0,
             result,
